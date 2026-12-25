@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Scorpio · 期末竞赛</title>
+    <link rel="stylesheet" href="/static/race.css" />
+    <script src="/static/race.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <div class="shell bar">
+        <div class="brand">
+          <svg viewBox="0 0 36 32" aria-hidden="true">
+            <path d="M11 3H35L30 11H15L13 14H29L20 29H0L5 21H16L18 18H2Z" fill="currentColor" /></svg
+          >SCORPIO
+        </div>
+        <span class="divider"></span>
+        <h1>期末竞赛</h1>
+        <span class="mode"><i></i> 离线演练</span>
+        <a class="tools" href="/tools">设备与遥控 <span>↗</span></a>
+      </div>
+    </header>
+    <main class="shell">
+      <section class="control panel" aria-label="演练配置">
+        <div class="choice">
+          <label>目标车库</label>
+          <div class="group" id="bay">
+            <button data-bay="A" class="selected" aria-pressed="true">A 库</button
+            ><button data-bay="B" aria-pressed="false">B 库</button>
+          </div>
+        </div>
+        <label>演练情景<select id="scenario" aria-label="演练情景"></select></label>
+        <label>模拟倍速<select id="rate" aria-label="模拟倍速"></select></label>
+        <div class="buttons">
+          <button class="primary" id="start" disabled>开始演练</button>
+          <button id="next" disabled>下一目标</button>
+          <button id="finish" disabled>快速跑完</button>
+          <button class="danger" id="abort" disabled>终止</button>
+        </div>
+      </section>
+      <div id="notice" role="alert" hidden></div>
+      <div class="workspace">
+        <section class="panel map">
+          <div class="panelHead">
+            <h2>
+              <svg viewBox="0 0 24 24"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3ZM9 3v15m6-12v15" /></svg
+              >赛道预演
+            </h2>
+            <span id="mapStatus">读取本机地图…</span>
+            <button id="expand" title="放大赛道图" aria-label="放大赛道图">
+              <svg viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5M4 15v5h5m11-5v5h-5" /></svg>
+            </button>
+          </div>
+          <div class="plot">
+            <svg id="track" viewBox="0 0 760 550" role="img" aria-label="期末地图和模拟车辆位置">
+              <defs>
+                <pattern id="smallGrid" width="20" height="20" patternUnits="userSpaceOnUse">
+                  <path d="M20 0H0V20" fill="none" stroke="#1a2a36" stroke-width=".9" />
+                </pattern>
+                <pattern id="grid" width="80" height="80" patternUnits="userSpaceOnUse">
+                  <rect width="80" height="80" fill="url(#smallGrid)" />
+                  <path d="M80 0H0V80" fill="none" stroke="#253946" stroke-width="1.2" />
+                </pattern>
+              </defs>
+              <rect width="760" height="550" fill="url(#grid)" />
+              <g id="ground"></g>
+              <g id="underlay"></g>
+              <g id="routes"></g>
+              <g id="marks"></g>
+              <g id="car" visibility="hidden">
+                <circle r="22" fill="#ffaf45" opacity=".15" />
+                <circle r="18" fill="none" stroke="#ffbc5a" stroke-opacity=".55" />
+                <path d="M0 -24l-5 6h10Z" fill="#ffd393" />
+                <rect
+                  x="-9"
+                  y="-14"
+                  width="18"
+                  height="28"
+                  rx="5"
+                  fill="#ffad4a"
+                  stroke="#fff0d3"
+                  stroke-width="1.6"
+                />
+                <path d="M-6-8H6L5-2H-5ZM-5 7H5L6 10H-6Z" fill="#162637" />
+                <path d="M-10-8v6m20-6v6M-10 4v6m20-6v6" stroke="#06101a" stroke-width="3" />
+              </g>
+              <g transform="translate(23 516)" class="scale">
+                <path d="M0 0v7h81.6v-7M40.8 2v5" stroke="currentColor" fill="none" stroke-width="2" />
+                <text x="40" y="-6" text-anchor="middle">1 m</text>
+              </g>
+            </svg>
+            <div class="legend"><span>预演路线</span><span>已通过</span><span>倒车段</span></div>
+          </div>
+          <div class="metrics">
+            <div><span>模拟车速</span><strong id="speed">0.00</strong> <small>m/s</small></div>
+            <div><span>距当前目标</span><strong id="distance">—</strong> <small>m</small></div>
+            <div><span>车头朝向</span><strong id="yaw">0</strong> <small>°</small></div>
+            <div><span>倒车里程</span><strong id="reverse">0.00</strong> <small>m</small></div>
+          </div>
+        </section>
+        <section class="panel progress">
+          <div class="timer">
+            <div class="row"><span class="caption">模拟用时</span><span id="status">待发车</span></div>
+            <div class="time"><b id="time">00:00.0</b><span>/ 05:00</span></div>
+            <div class="rail"><div id="spent"></div></div>
+            <div class="row meta">
+              <span id="target">起始区</span><span id="remain">剩余 300.0 s</span>
+            </div>
+          </div>
+          <div class="panelHead">
+            <h2>
+              <svg viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h1M3 12h1M3 18h1" /></svg
+              >任务进度
+            </h2>
+            <span id="count">0 / 13 个目标</span>
+          </div>
+          <div id="stages"></div>
+          <div id="detail"></div>
+        </section>
+      </div>
+      <div class="records">
+        <section class="panel">
+          <div class="panelHead">
+            <h2>事件记录</h2>
+            <span id="eventCount"></span
+            ><a id="download" href="/api/race/export" download="scorpio-rehearsal.json">导出 JSON ↓</a>
+          </div>
+          <div id="events"></div>
+        </section>
+        <section class="panel">
+          <div class="panelHead">
+            <h2>最近三轮</h2>
+            <span>本次服务内</span>
+          </div>
+          <div id="history"></div>
+        </section>
+      </div>
+      <footer>
+        <span>模拟反馈 · 点位待标定 · 不向实车发指令</span><span>G6 已知低频 · 历史采样 2.89 Hz</span>
+      </footer>
+    </main>
+  </body>
+</html>

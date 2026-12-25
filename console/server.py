@@ -28,6 +28,11 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
+if __package__ in (None, ""):
+    sys.path.insert(0, str(ROOT))
+from console import race
+
+DESK = race.Desk()
 CONSOLE = Path(__file__).resolve().parent
 STATIC = CONSOLE / "static"
 JOBS = CONSOLE / "jobs"
@@ -854,6 +859,12 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         qs = parse_qs(parsed.query)
+        if path == "/api/race/course":
+            return self._send(200, json.dumps(race.geometry(), ensure_ascii=False, separators=(",", ":")))
+        if path == "/api/race/state":
+            return self._json(DESK.state())
+        if path == "/api/race/export":
+            return self._json(DESK.export())
         if path == "/api/health":
             return self._json({"ok": True, "ts": now_iso()})
         if path == "/api/status":
@@ -917,8 +928,8 @@ class Handler(BaseHTTPRequestHandler):
             ctype = {".css": "text/css", ".js": "application/javascript", ".svg": "image/svg+xml",
                      ".png": "image/png", ".html": "text/html"}.get(target.suffix, "application/octet-stream")
             return self._send(200, target.read_bytes(), ctype + "; charset=utf-8")
-        if path in ("/", "/index.html"):
-            target = STATIC / "index.html"
+        if path in ("/", "/index.html", "/tools", "/race"):
+            target = STATIC / ("index.html" if path == "/tools" else "race.html")
             if target.exists():
                 return self._send(200, target.read_bytes(), "text/html; charset=utf-8")
             return self._send(500, "console static files missing", "text/plain; charset=utf-8")
@@ -932,7 +943,7 @@ class Handler(BaseHTTPRequestHandler):
                 or self.headers.get_content_type() != "application/json"):
             return self._json({"error": "expected local JSON request"}, 403)
         parsed = urlparse(self.path)
-        if parsed.path not in ("/api/action", "/api/teleop/cmd", "/api/teleop/stop", "/api/teleop/save_map"):
+        if parsed.path not in ("/api/race", "/api/action", "/api/teleop/cmd", "/api/teleop/stop", "/api/teleop/save_map"):
             return self._json({"error": "not found"}, 404)
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -942,6 +953,8 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(body or "{}")
             if not isinstance(payload, dict):
                 raise ValueError("body must be object")
+            if parsed.path == "/api/race":
+                return self._json(DESK.command(payload))
             if parsed.path == "/api/teleop/cmd":
                 try:
                     linear = float(payload.get("linear", 0.0))

@@ -1,0 +1,52 @@
+Panels: []
+Preferences:
+  PromptSaveOnExit: false
+Visualization Manager:
+  Class: ""
+  Global Options:
+    Background Color: 9; 20; 31
+    Fixed Frame: view
+    Frame Rate: 12
+  Displays:
+    - Class: rviz/Grid
+      Name: Metric
+      Enabled: true
+      Value: true
+      Reference Frame: view
+      Plane: XY
+      Plane Cell Count: 64
+      Cell Size: 0.5
+      Color: 49; 80; 101
+      Alpha: 0.45
+      Line Style:
+        Value: Lines
+    - Class: rviz/MarkerArray
+      Name: Track
+      Enabled: true
+      Value: true
+      Marker Topic: /view/track
+    - Class: rviz/LaserScan
+      Name: G6
+      Enabled: true
+      Value: true
+      Topic: /view/scan
+      Queue Size: 2
+      Alpha: 1
+      Color Transformer: FlatColor
+      Color: 65; 248; 209
+      Decay Time: 0
+      Position Transformer: XYZ
+      Style: Points
+      Size (Pixels): 4
+      Use Fixed Frame: true
+  Enabled: true
+  Tools: []
+  Views:
+    Current:
+      Class: rviz/TopDownOrtho
+      Angle: 0
+      Scale: 100
+      X: 0
+      Y: 0
+      Target Frame: view
+  Value: true

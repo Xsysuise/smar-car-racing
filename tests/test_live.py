@@ -1,0 +1,192 @@
+"""Offline contract tests. No real ROS, Docker, SSH or movement."""
+
+from math import pi
+from unittest import TestCase
+from unittest.mock import patch
+
+from competition.course import START, Pose, traces
+from competition.observer import Observer, from_start, projection
+from console.live import Live
+from telemetry.view import Manual, ready, stamp_age
+
+
+def sample(**extra):
+    return dict(
+        {
+            "scan": {"mount": [-0.04, 0, 0], "mm": [1000], "seq": 12},
+            "scan_age": 0.1,
+            "odom_age": 0.1,
+            "odom": [4, 5, pi / 2],
+            "v": 0.0,
+            "w": 0.0,
+            "mapped": None,
+            "grid": None,
+            "method": None,
+            "bridge": True,
+            "conflict": False,
+            "connected": False,
+        },
+        **extra,
+    )
+
+
+class ObserverTests(TestCase):
+    def test_no_implicit_alignment(self):
+        t = Observer("official")
+        for f in [
+            sample(),
+            sample(grid="other", mapped=[1, 2, 3]),
+            sample(grid="official"),
+        ]:
+            s = t.update(f, 1)
+            self.assertIsNone(s["pose"])
+            self.assertIsNone(s["index"])
+        for f in [
+            sample(grid="other"),
+            sample(v=0.1),
+            sample(w=0.2),
+            sample(odom=None),
+        ]:
+            with self.assertRaises(ValueError):
+                t.align(f)
+        with self.assertRaises(ValueError):
+            Observer(None).align(sample())
+
+    def test_known_pose(self):
+        t = Observer("official")
+        message = sample(
+            grid="official", mapped=[START.x, START.y, START.yaw], method="TF"
+        )
+        self.assertIsNone(t.update(message, 1)["index"])
+        self.assertEqual(t.update(message, 1.4)["index"], 0)
+        self.assertIsNone(t.update(sample(grid="official"), 1.5)["pose"])
+        self.assertIsNone(t.update(sample(grid="other"), 1.6)["pose"])
+
+    def test_rotated_alignment(self):
+        p = from_start(Pose(0, 0, pi / 2), Pose(0, 1, pi / 2))
+        self.assertAlmostEqual(p.x, START.x + 1)
+        self.assertAlmostEqual(p.y, START.y)
+        self.assertEqual(projection(START, [p]), [[-0.0, 1.0]])
+        t = Observer("hash")
+        t.align(sample())
+        self.assertEqual(t.update(sample(), 1)["source"], "DR")
+        self.assertIsNone(t.update(sample(odom=[10, 0, 0]), 1.1)["pose"])
+        self.assertIsNone(t.update(sample(), 1.2)["pose"])
+
+    def test_estimation_overlaps_both_bays(self):
+        for bay in "AB":
+            t = Observer("map", bay)
+            now = 0.0
+            for i, path in enumerate(traces(bay)):
+                for p in path[::2]:
+                    now += 0.12
+                    current = t.classify(p, t.legs[i].speed, now)
+                self.assertEqual(current, i)
+            self.assertIsNone(t.classify(Pose(90, 90, 0), 0, now + 0.3))
+
+
+class ControlTests(TestCase):
+    def setUp(self):
+        self.now = 10.0
+        with patch("console.live.reference", return_value=("official", [])):
+            self.app = Live(
+                "127.0.0.1", "mock", "127.0.0.1", "shared", lambda: self.now
+            )
+        self.app.accept(sample(), self.now)
+
+    def send(self, action, **extra):
+        return self.app.command(
+            dict(action=action, revision=self.app.revision, **extra)
+        )
+
+    def arm(self):
+        return self.send("arm", confirm="shared")["token"]
+
+    def test_passive(self):
+        self.assertFalse(self.send("watch")["armed"])
+        self.assertEqual(self.app.control(self.now), dict(manual=False, key=""))
+        with self.assertRaises(ValueError):
+            self.send("arm", confirm="team")
+        self.app.manual = False
+        with self.assertRaises(ValueError):
+            self.arm()
+        self.app.manual = True
+        for f in (
+            sample(conflict=True),
+            sample(scan=None),
+            sample(bridge=False),
+            sample(v=0.1),
+            sample(odom=None),
+            sample(scan_age=1),
+        ):
+            self.app.accept(f, self.now)
+            with self.assertRaises(ValueError):
+                self.arm()
+
+    def test_token_sequence_timeout_and_old_browser(self):
+        token = self.arm()
+        self.assertFalse(self.app.control(self.now)["key"])
+        with self.assertRaises(ValueError):
+            self.arm()
+        self.app.accept(sample(connected=True), self.now)
+
+        def drive(key, n):
+            return self.send("drive", token=token, key=key, frame=self.app.count, n=n)
+
+        drive("wa", 1)
+        self.assertEqual(self.app.control(self.now)["key"], "wa")
+        drive("", 3)
+        with self.assertRaises(ValueError):
+            drive("s", 2)
+        self.assertFalse(self.app.control(self.now)["key"])
+        drive("w", 4)
+        self.now += 0.25
+        self.assertFalse(self.app.control(self.now)["manual"])
+        with self.assertRaises(ValueError):
+            drive("w", 5)
+
+    def test_stop_and_disconnect(self):
+        self.arm()
+        self.send("stop")
+        self.assertFalse(self.app.state()["armed"])
+        self.arm()
+        self.now += 1
+        s = self.app.state()
+        self.assertFalse(s["armed"])
+        self.assertIsNone(s["sample"])
+        self.assertIsNone(s["location"])
+
+    def test_frame_and_source(self):
+        self.app.renderer.picture = (1, b"jpg", self.now, 0, None)
+        self.assertEqual(self.app.state()["image"], 1)
+        self.send("profile", profile="team")
+        self.assertIsNone(self.app.state()["image"])
+        with self.assertRaises(ValueError):
+            self.app.command(dict(action="arm", revision=0, confirm="shared"))
+        self.assertFalse(ready(sample(scan_age=0.85)))
+        self.assertFalse(ready(sample(conflict=True)))
+        self.assertGreater(stamp_age(12, 10), 1)
+
+    def test_forward_reverse_steering(self):
+        sent = []
+        d = Manual(lambda v, w: sent.append((v, w)))
+        for key in ["wa", "wd", "sa", "sd"]:
+            d.update(key, True)
+        self.assertEqual(sent, [(0.1, 0.24), (0.1, -0.24), (-0.1, -0.24), (-0.1, 0.24)])
+
+    def test_vehicle_watchdog(self):
+        sent = []
+        d = Manual(lambda v, w: sent.append((v, w)), lambda: self.now)
+        d.update()
+        d.update("w", False)
+        d.update("invalid", True)
+        self.assertFalse(sent)
+        d.update("sa", True)
+        self.assertEqual(sent, [(-0.1, -0.24)])
+        self.now += 0.30
+        d.watchdog()
+        d.watchdog()
+        self.assertEqual(sent[1:], [(0, 0)])
+        d.update("w", True)
+        d.update("")
+        self.assertEqual(sent[-1], (0.0, 0.0))

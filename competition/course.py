@@ -1,0 +1,204 @@
+"""Independent, provisional landmarks on the supplied map. No hardware access."""
+
+from dataclasses import dataclass
+from functools import lru_cache
+from math import atan2, ceil, cos, floor, hypot, radians, sin
+from typing import Tuple
+
+from . import check_map
+
+RESOLUTION = 0.05
+ORIGIN = -10.0
+HEIGHT = 384
+LENGTH, WIDTH = 0.60, 0.30  # historical envelope, pending physical measurement
+CALIBRATED = False
+
+
+@dataclass(frozen=True)
+class Pose:
+    x: float
+    y: float
+    yaw: float
+
+    def distance(self, other):
+        return hypot(self.x - other.x, self.y - other.y)
+
+    def error(self, other):
+        delta = self.yaw - other.yaw
+        return abs(atan2(sin(delta), cos(delta)))
+
+    def pixel(self):
+        return ((self.x - ORIGIN) / RESOLUTION - 0.5, HEIGHT - 0.5 - (self.y - ORIGIN) / RESOLUTION)
+
+
+def landmark(u, v, deg):
+    return Pose(ORIGIN + (u + 0.5) * RESOLUTION, ORIGIN + (HEIGHT - 0.5 - v) * RESOLUTION, radians(deg))
+
+
+@dataclass(frozen=True)
+class Leg:
+    key: str
+    stage: str
+    name: str
+    target: Pose
+    speed: float
+    timeout: float
+    dwell: float = 0
+    tolerance: float = 0.10
+    heading: float = 0.20
+    retries: int = 1
+    handles: Tuple[float, float] = (0.0, 0.0)  # cubic preview handles, in map cells
+
+
+START = landmark(178, 75, 0)
+STAGES = ("装货", "过坡", "卸货", "绕障", "倒库", "出库", "返程")
+
+
+def course(bay):
+    if bay not in ("A", "B"):
+        raise ValueError("请指定 A 库或 B 库")
+    lane = 91.5 if bay == "A" else 78.5
+    turn = 72 if bay == "A" else 92.5
+    return (
+        Leg("load", "装货", "装货区停车", landmark(219, 126, -90), 0.16, 55, 2, handles=(28, 34)),
+        Leg(
+            "entry",
+            "过坡",
+            "坡前对正",
+            landmark(193, 178, 180),
+            0.14,
+            48,
+            tolerance=0.045,
+            heading=0.07,
+            handles=(32, 20),
+        ),
+        Leg("cross", "过坡", "直行离坡", landmark(158, 178, 180), 0.14, 24, retries=0),
+        Leg("unload", "卸货", "卸货区停车", landmark(131, 146, 90), 0.15, 35, 2, handles=(18, 20)),
+        Leg("outer", "绕障", "外侧绕行", landmark(143, 113, 0), 0.14, 35, handles=(19, 12)),
+        Leg("island", "绕障", "绕过隔板", landmark(155, 130, -90), 0.13, 25, handles=(9, 13)),
+        Leg("inner", "绕障", "穿过内场", landmark(182, 144, 30), 0.15, 32, handles=(15, 13)),
+        Leg("gate", "绕障", "进入库前通道", landmark(191, 113, 90), 0.15, 30, handles=(11, 14)),
+        Leg("turn", "倒库", "库前转向", landmark(156, turn, 180), 0.14, 45, handles=(23, 20)),
+        Leg(
+            "align",
+            "倒库",
+            "库口对正",
+            landmark(154, lane, 0),
+            0.10,
+            32,
+            tolerance=0.035,
+            heading=0.075,
+            handles=(13, 12) if bay == "A" else (12, 10),
+        ),
+        Leg(
+            "park",
+            "倒库",
+            bay + " 库倒车停车",
+            landmark(129, lane, 0),
+            -0.08,
+            32,
+            2,
+            tolerance=0.04,
+            heading=0.075,
+            retries=0,
+        ),
+        Leg("exit", "出库", "前驶出库", landmark(151, lane, 0), 0.10, 25, retries=0),
+        Leg("home", "返程", "回起点停车", START, 0.14, 32, 2, handles=(13, 13)),
+    )
+
+
+def preview_curve(start, leg):
+    """Only the offline driver follows this interpolation. ROS plans between goals."""
+    end = leg.target
+    if not any(leg.handles):
+        n = ceil(start.distance(end) / 0.0125)
+        return tuple(
+            Pose(start.x + (end.x - start.x) * i / n, start.y + (end.y - start.y) * i / n, end.yaw)
+            for i in range(n + 1)
+        )
+    a, b = (length * RESOLUTION for length in leg.handles)
+    points = [
+        (start.x, start.y),
+        (start.x + a * cos(start.yaw), start.y + a * sin(start.yaw)),
+        (end.x - b * cos(end.yaw), end.y - b * sin(end.yaw)),
+        (end.x, end.y),
+    ]
+    n = ceil(3 * max(hypot(x - u, y - v) for (x, y), (u, v) in zip(points, points[1:])) / 0.0125)
+    samples = []
+    for i in range(n + 1):
+        t, s = i / n, 1 - i / n
+        xy, tangent = [], []
+        for p, q, r, z in zip(*points):
+            xy.append(s**3 * p + 3 * s * s * t * q + 3 * s * t * t * r + t**3 * z)
+            tangent.append(s * s * (q - p) + 2 * s * t * (r - q) + t * t * (z - r))
+        samples.append(Pose(*xy, atan2(tangent[1], tangent[0])))
+    return tuple(samples)
+
+
+@lru_cache(maxsize=2)
+def traces(bay):
+    legs = course(bay)
+    return tuple(
+        preview_curve(a, leg) for a, leg in zip([START] + [step.target for step in legs], legs)
+    )
+
+
+def overlaps(pose, free):
+    """Separating axes of a cell and the rotated car, including unknown cells."""
+    u, v = pose.pixel()
+    a, b = LENGTH / (2 * RESOLUTION), WIDTH / (2 * RESOLUTION)
+    c, s = cos(pose.yaw), -sin(pose.yaw)
+    du, dv = a * abs(c) + b * abs(s), a * abs(s) + b * abs(c)
+    proj = 0.5 * (abs(c) + abs(s))
+    for i in range(floor(u - du - 0.5) + 1, ceil(u + du + 0.5)):
+        for j in range(floor(v - dv - 0.5) + 1, ceil(v + dv + 0.5)):
+            if (i, j) in free:
+                continue
+            x, y = i - u, j - v
+            if abs(x * c + y * s) < a + proj - 1e-8 and abs(y * c - x * s) < b + proj - 1e-8:
+                return True
+    return False
+
+
+def inspect(bay):
+    resolution, size, _, free = check_map.read_map()
+    if resolution != RESOLUTION or size != (384, HEIGHT):
+        raise ValueError("地图规格不符")
+    rows = []
+    for leg, path in zip(course(bay), traces(bay)):
+        hits = [p.pixel() for p in path if overlaps(p, free)]
+        length = sum(a.distance(b) for a, b in zip(path, path[1:]))
+        radius = min(
+            (a.distance(b) / a.error(b) for a, b in zip(path, path[1:]) if a.error(b) > 1e-7),
+            default=None,
+        )
+        rows.append(
+            dict(
+                key=leg.key,
+                length=round(length, 3),
+                samples=len(path),
+                radius=round(radius, 3) if radius is not None else None,
+                conflicts=len(hits),
+                first=hits[0] if hits else None,
+            )
+        )
+    return rows
+
+
+OBSTACLE = (164, 143, 2.5)  # synthetic disc for a reproducible replanning exercise
+
+
+def detour():
+    from dataclasses import replace
+
+    legs = course("A")
+    return preview_curve(legs[5].target, replace(legs[6], handles=(25, 22)))
+
+
+def check_detour():
+    _, _, _, free = check_map.read_map()
+    u, v, radius = OBSTACLE
+    available = {(x, y) for x, y in free if hypot(x - u, y - v) > radius}
+    return any(overlaps(p, available) for p in traces("A")[6]) and not any(
+        overlaps(p, available) for p in detour()
+    )

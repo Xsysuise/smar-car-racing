@@ -1,0 +1,259 @@
+"""Single-owner competition state machine. All times are monotonic seconds."""
+
+from dataclasses import dataclass
+from math import cos, isfinite, sin
+from typing import Protocol
+
+from .course import Pose, START, course
+
+LIMIT = 300
+TERMINAL = {"FINISHED", "FAILED", "ABORTED", "UNCONFIRMED"}
+
+
+class Navigation(Protocol):
+    def send(self, leg): ...
+    def result(self) -> str: ...
+    def cancel(self): ...
+
+
+@dataclass(frozen=True)
+class Reading:
+    pose: Pose
+    velocity: float
+    turn_rate: float
+    travel: float  # signed longitudinal odometry in metres
+    pose_age: float
+    scan_age: float
+    odom_age: float
+    owns_control: bool
+    map_matches: bool
+    avoidance_ready: bool
+    rear_clear: bool
+    blocked: bool = False
+
+    def issue(self):
+        if not all(
+            isfinite(x)
+            for x in (
+                self.pose.x,
+                self.pose.y,
+                self.pose.yaw,
+                self.velocity,
+                self.turn_rate,
+                self.travel,
+                self.pose_age,
+                self.scan_age,
+                self.odom_age,
+            )
+        ):
+            return "无效观测"
+        if not self.owns_control:
+            return "控制权丢失"
+        if not self.map_matches or not self.avoidance_ready:
+            return "地图或避障预检失败"
+        if not 0 <= self.scan_age <= 0.75:
+            return "激光数据过期"
+        if not 0 <= self.pose_age <= 0.5 or not 0 <= self.odom_age <= 0.5:
+            return "定位或里程计过期"
+        return ""
+
+    def stopped(self):
+        return (
+            0 <= self.odom_age <= 0.25 and abs(self.velocity) <= 0.015 and abs(self.turn_rate) <= 0.05
+        )
+
+
+class Mission:
+    def __init__(self, bay, navigator: Navigation):
+        self.bay, self.nav = bay, navigator
+        self.legs = course(bay)
+        self.index = 0
+        self.state = "IDLE"
+        self.events = []
+        self.reason = ""
+        self.started = self.last = self.deadline = 0.0
+        self.attempt = 0
+        self.last_pose = None
+        self.active = False
+        self.since = None
+        self.reverse = 0.0
+
+    @property
+    def leg(self):
+        return self.legs[self.index]
+
+    @property
+    def elapsed(self):
+        return self.last - self.started
+
+    def transition(self, state, message):
+        self.state, self.since = state, None
+        self.events.append(
+            dict(
+                t=round(self.elapsed, 2),
+                index=self.index,
+                state=state,
+                message=message,
+                attempt=self.attempt,
+            )
+        )
+
+    def start(self, now, reading):
+        if self.state != "IDLE":
+            raise ValueError("本轮已启动，请创建新一轮")
+        if not isfinite(now):
+            raise ValueError("时钟无效")
+        self.started = self.last = now
+        self.last_pose = reading.pose
+        self.transition("CHECK", "检查起点、定位和控制权")
+        issue = reading.issue()
+        if not issue and (
+            not reading.stopped()
+            or reading.pose.distance(START) > 0.12
+            or reading.pose.error(START) > 0.20
+        ):
+            issue = "起点位置、方向或停车状态不符"
+        if issue:
+            self.fail(issue)
+        else:
+            self.dispatch(reading)
+
+    def dispatch(self, r):
+        key = self.leg.key
+        if key in ("cross", "park", "exit"):
+            previous = self.legs[self.index - 1]
+            if not self.arrived(previous, r) or not r.stopped():
+                return self.fail("上一段未停稳对正")
+        if key == "park" and not r.rear_clear:
+            return self.fail("后向净空未确认")
+        if r.blocked:
+            return self.fail("通道被占用")
+        if self.attempt == 0:
+            self.deadline = self.last + self.leg.timeout
+        self.attempt += 1
+        self.origin = r.travel
+        self.active = True
+        try:
+            self.nav.send(self.leg)
+        except Exception as exc:
+            return self.fail("目标发送失败 " + type(exc).__name__)
+        self.transition("NAVIGATING", self.leg.name)
+
+    @staticmethod
+    def arrived(leg, r):
+        return r.pose.distance(leg.target) <= leg.tolerance and r.pose.error(leg.target) <= leg.heading
+
+    def fail(self, why, abort=False):
+        if self.state in TERMINAL or self.state == "STOPPING":
+            return
+        self.reason = why
+        self.outcome = "ABORTED" if abort else "FAILED"
+        self.stop_deadline = self.last + 3.0
+        self.transition("STOPPING", why + "，核实停车")
+        if self.active:
+            try:
+                self.nav.cancel()
+            except Exception:
+                self.transition("UNCONFIRMED", "取消异常，需人工确认停车")
+
+    def stationary(self, r, duration):
+        if not r.stopped():
+            self.since = None
+            return False
+        if self.since is None:
+            self.since = self.last
+        return self.last - self.since >= duration - 1e-8
+
+    def retry(self, why):
+        if self.attempt > self.leg.retries:
+            return self.fail(why + "，无可用重试")
+        self.transition("RETRY", why + "，停车后重新规划")
+
+    def tick(self, now, r, abort=False):
+        if self.state == "IDLE" or self.state in TERMINAL:
+            return
+        if not isfinite(now) or now < self.last:
+            return self.fail("时钟异常")
+        dt, self.last = now - self.last, now
+        if dt > 0.30:
+            self.since = None
+        if self.state == "STOPPING":
+            if self.active:
+                try:
+                    self.active = self.nav.result() not in (
+                        "SUCCEEDED",
+                        "ABORTED",
+                        "CANCELLED",
+                        "REJECTED",
+                    )
+                except Exception:
+                    self.active = True
+            if not self.active and self.stationary(r, 0.3):
+                self.transition(self.outcome, self.reason + "，已确认停稳")
+            elif now >= self.stop_deadline:
+                self.transition("UNCONFIRMED", "未确认停车，请人工核查")
+            return
+        if abort:
+            return self.fail("人工终止", abort=True)
+        if self.elapsed >= LIMIT:
+            return self.fail("比赛达到 300 秒")
+        if now >= self.deadline:
+            return self.fail("分段超时")
+        if dt > 0.75:
+            return self.fail("监测中断")
+        issue = r.issue()
+        if issue:
+            return self.fail(issue)
+        p = r.pose
+        if p.distance(self.last_pose) > 0.16 + 0.4 * dt or p.error(self.last_pose) > 0.38 + dt:
+            return self.fail("定位跳变")
+        self.last_pose = p
+        leg = self.leg
+        if leg.key in ("cross", "park", "exit"):
+            target = leg.target
+            cross = abs((p.x - target.x) * sin(target.yaw) - (p.y - target.y) * cos(target.yaw))
+            limit = 0.065 if leg.key == "cross" else 0.035
+            if cross > limit or p.error(target) > 0.12:
+                return self.fail("偏离坡道或库位轴线")
+        if leg.key == "park":
+            self.reverse = self.origin - r.travel
+            if not r.rear_clear or r.velocity > 0.015:
+                return self.fail("倒库方向或后向净空异常")
+        if leg.key in ("cross", "exit") and r.velocity < -0.015:
+            return self.fail("前进段出现反向运动")
+        if r.blocked:
+            return self.fail("通道被占用")
+        if self.state == "RETRY":
+            if self.stationary(r, 0.6):
+                self.dispatch(r)
+            return
+        if self.state == "NAVIGATING":
+            try:
+                result = self.nav.result()
+            except Exception as exc:
+                return self.fail("导航通信异常 " + type(exc).__name__)
+            if result == "ACTIVE":
+                return
+            if result in ("CANCELLED", "LOST"):
+                if result == "CANCELLED":
+                    self.active = False
+                return self.fail("目标被取消或失联")
+            if result not in ("SUCCEEDED", "ABORTED", "REJECTED"):
+                return self.fail("未知导航状态")
+            self.active = False
+            if result != "SUCCEEDED":
+                return self.retry("规划未完成")
+            self.transition("VERIFY", "核实位姿与停稳")
+        if not self.arrived(leg, r):
+            return self.retry("到点误差超限")
+        if leg.key == "park" and self.reverse < 1.10:
+            return self.fail("倒车里程不足")
+        if not self.stationary(r, max(0.3, leg.dwell)):
+            return
+        self.transition("REACHED", leg.name + "完成")
+        if self.index == len(self.legs) - 1:
+            self.transition("FINISHED", "返程停稳，整圈完成")
+            return
+        self.index += 1
+        self.attempt = 0
+        self.dispatch(r)

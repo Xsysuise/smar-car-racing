@@ -894,3 +894,19 @@ dialog p {
     order: 3;
   }
 }
+
+#frameAge {
+  font: 12px var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: #bfd5e4;
+}
+#scanStatus.lost {
+  color: var(--red);
+}
+#scope.frozen {
+  filter: saturate(0.5) brightness(0.63);
+}
+#scope.frozen ~ #empty {
+  color: #ffd6bd;
+  border: 1px solid #905f47;
+}

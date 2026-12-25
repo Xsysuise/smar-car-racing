@@ -1,5 +1,6 @@
 """One bounded SSH stream and one disposable, network-isolated RViz per local desk."""
 
+from collections import deque
 import ipaddress
 import json
 import os
@@ -11,6 +12,7 @@ import subprocess
 import threading
 import time
 
+from console.desktop import Desktop
 from competition.observer import Observer, reference, projection
 from telemetry.storage import PROFILES
 from telemetry.view import KEYS, ready
@@ -36,7 +38,9 @@ def close_child(proc):
 
 
 class Renderer:
-    def __init__(self):
+    def __init__(self, desktop):
+        self.desktop = Desktop(desktop)
+        self.recent = deque(maxlen=6)
         self.images = queue.Queue(maxsize=1)
         self.picture = None
         self.message = "正在启动 RViz"
@@ -48,7 +52,14 @@ class Renderer:
             pass
         self.images.put_nowait(item)
 
-    def run(self, active):
+    def jpeg(self, seq, revision):
+        # A new frame may be ready between the status request and the JPEG fetch.
+        return next(
+            (p[1] for p in self.recent.copy() if str(p[0]) == seq and p[3] == revision),
+            None,
+        )
+
+    def run(self, shutdown):
         folder = Path(__file__).resolve().parent / "rviz"
         cmd = [
             "docker",
@@ -66,22 +77,25 @@ class Renderer:
             "HOME=/tmp",
             "-v",
             str(folder) + ":/renderer:ro",
-            "--entrypoint",
-            "/bin/bash",
-            "ros-noetic-course:latest",
-            "/renderer/run.sh",
         ]
-        while active():
+        while not shutdown.is_set():
             proc = None
             try:
                 proc = subprocess.Popen(
-                    cmd,
+                    cmd
+                    + self.desktop.start()
+                    + [
+                        "--entrypoint",
+                        "/bin/bash",
+                        "ros-noetic-course:latest",
+                        "/renderer/run.sh",
+                    ],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
+                    stderr=None,
                 )
                 self.message = "正在启动 RViz"
-                while active():
+                while not shutdown.is_set():
                     try:
                         item = self.images.get(timeout=0.4)
                     except queue.Empty:
@@ -106,25 +120,32 @@ class Renderer:
                         if len(jpg) != size or not jpg.startswith(b"\xff\xd8"):
                             raise ValueError
                         if seq == item["id"]:
-                            self.picture = (
+                            picture = (
                                 seq,
                                 jpg,
                                 item["time"],
                                 item["revision"],
                                 item["source"],
                             )
+                            self.recent.append(picture)
+                            self.picture = picture
                             self.message = ""
                             break
             except (OSError, ValueError):
+                # A missing image or unavailable Docker must not repeatedly open windows.
+                self.desktop.enabled = False
                 self.message = "RViz 不可用，使用网页扫描图"
                 self.picture = None
-                time.sleep(2)
             finally:
                 close_child(proc)
+                self.desktop.close()
+            shutdown.wait(4)
 
 
 class Live:
-    def __init__(self, ip, key, driver=None, profile="team", clock=time.monotonic):
+    def __init__(
+        self, ip, key, driver=None, profile="team", clock=time.monotonic, desktop=False
+    ):
         self.ip = str(ipaddress.IPv4Address(ip)) if ip else None
         self.key = key
         self.manual = bool(
@@ -136,7 +157,8 @@ class Live:
         self.shutdown = threading.Event()
         self.digest, self.walls = reference()
         self.observer = Observer(self.digest)
-        self.renderer = Renderer()
+        self.renderer = Renderer(desktop)
+        self.view = None
         self.revision = self.count = 0
         self.watched = self.received = -1e9
         self.error = "正在连接车端" if self.ip else "未配置观测地址"
@@ -149,7 +171,9 @@ class Live:
         self.number = -1
         self.until = self.pressed = 0
 
-    def reset(self, bay=None):
+    def reset(self, bay=None, keep_view=False):
+        if not keep_view:
+            self.view = None
         self.release()
         self.observer = Observer(self.digest, bay or self.observer.bay)
         self.frame = self.location = self.last_scan = None
@@ -229,6 +253,7 @@ class Live:
                 if now - self.received > 0.25 or not self.frame:
                     raise ValueError("里程计未连接")
                 self.observer.align(self.frame)
+                self.view = None
                 self.location = self.last_scan = None
                 self.revision += 1
             elif action == "clear":
@@ -254,19 +279,49 @@ class Live:
             self.control(now)
             lag = now - self.received
             f = self.frame if lag < 0.5 else None
-            scan = f["scan"] if f and f["scan_age"] + lag <= 0.75 else None
+            scan = (
+                f["scan"]
+                if f
+                and f["scan_age"] + lag <= 0.75
+                and f["scan"]
+                and any(f["scan"]["mm"])
+                else None
+            )
             pos = self.location if f else None
+            # Display continuity never grants control. Only the original frame and
+            # its actual ROS age feed ready(), reason() and the manual lease.
+            view = self.view
             pic = self.renderer.picture
             image = None
-            if (
-                pic
-                and scan
-                and now - pic[2] < 0.75
-                and pic[3] == self.revision
-                and pos
-                and pic[4] == pos["source"]
-            ):
-                image = pic[0]
+            display = None
+            if view:
+                age = max(0.0, now - view["time"])
+                if age <= 12.0:
+                    status = (
+                        "lost"
+                        if not f or age > 2
+                        else "delayed"
+                        if not scan or age > 0.75
+                        else "live"
+                    )
+                    display = dict(
+                        id=view["id"],
+                        age=round(age, 3),
+                        status=status,
+                        scan=view["scan"] if not scan else None,
+                        pose=view["pose"],
+                    )
+                    if (
+                        pic
+                        and pic[3] == self.revision
+                        and pic[4] == view["source"]
+                        and pic[0] <= view["id"]
+                        and (
+                            view["time"] - pic[2] < 1.8 or now - view["received"] < 0.4
+                        )
+                    ):
+                        image = pic[0]
+                        display["imageAge"] = round(max(0.0, now - pic[2]), 3)
             return dict(
                 profile=self.profile,
                 bay=self.observer.bay,
@@ -280,7 +335,9 @@ class Live:
                 else None,
                 location=pos,
                 image=image,
-                renderer=self.renderer.message,
+                renderer=self.renderer.message or self.renderer.desktop.message,
+                desktop=self.renderer.desktop.running(),
+                display=display,
             )
 
     def accept(self, f, now):
@@ -293,12 +350,25 @@ class Live:
             self.release()
         self.control(now)
         scan = f["scan"]
-        if scan and scan["seq"] != self.last_scan:
+        if (
+            scan
+            and any(scan["mm"])
+            and (scan["seq"], self.revision, self.location["source"]) != self.last_scan
+        ):
             p = self.observer.previous
-            self.last_scan = scan["seq"]
+            self.last_scan = scan["seq"], self.revision, self.location["source"]
+            self.view = dict(
+                id=self.count,
+                scan=scan,
+                time=now - f["scan_age"],
+                received=now,
+                pose=self.location["pose"],
+                source=self.location["source"],
+            )
             self.renderer.submit(
                 dict(
                     id=self.count,
+                    profile=self.profile,
                     time=now - f["scan_age"],
                     revision=self.revision,
                     source=self.location["source"],
@@ -310,7 +380,9 @@ class Live:
 
     def active(self):
         return bool(
-            self.ip and not self.shutdown.is_set() and self.clock() - self.watched < 12
+            self.ip
+            and not self.shutdown.is_set()
+            and (self.renderer.desktop.running() or self.clock() - self.watched < 12)
         )
 
     def stream(self, profile):
@@ -358,7 +430,10 @@ class Live:
                 f = json.loads(proc.stdout.readline(131072))
                 now = self.clock()
                 if not first and now - sent > 0.28:
-                    raise OSError
+                    # A slow reply invalidates motion, not the entire SSH session.
+                    with self.lock:
+                        self.release()
+                    continue
                 first = False
                 with self.lock:
                     if self.profile != profile:
@@ -371,21 +446,29 @@ class Live:
                 )
         finally:
             with self.lock:
-                self.reset()
+                if self.profile == profile:
+                    self.reset(keep_view=True)
             close_child(proc)
 
     def loop(self):
-        thread = None
-        while not self.shutdown.wait(0.3):
-            if not self.active():
-                continue
-            if not thread or not thread.is_alive():
-                thread = threading.Thread(
-                    target=self.renderer.run, args=(self.active,), daemon=True
-                )
-                thread.start()
-            try:
-                self.stream(self.profile)
-            except (OSError, ValueError, KeyError, TypeError):
-                self.error = "未连接所选 ROS，自动重试中"
-                self.shutdown.wait(1.2)
+        # Warm up RViz immediately. Closing the desktop never tears down the web feed.
+        worker = threading.Thread(
+            target=self.renderer.run,
+            args=(self.shutdown,),
+            daemon=True,
+            name="race-rviz",
+        )
+        worker.start()
+        try:
+            while not self.shutdown.wait(0.25):
+                if not self.active():
+                    continue
+                try:
+                    self.stream(self.profile)
+                except (OSError, ValueError, KeyError, TypeError):
+                    self.error = "未连接所选 ROS，自动重试中"
+                    self.shutdown.wait(1.2)
+        finally:
+            self.shutdown.set()
+            worker.join(timeout=5)
+            self.renderer.desktop.close()

@@ -163,7 +163,8 @@ class Reader:
         scan, odom, amcl = self.last_scan, self.odom, self.amcl
         sa, oa = age(scan), age(odom)
         points = None
-        if sa <= 0.75:
+        # A late frame is useful for observation only. ready() independently gates motion.
+        if sa <= 3.0:
             mount, _ = self.transform("base_footprint", scan[0].frame_id.strip("/"))
             points = dict(scan[2], mount=mount)
         mapped, stamp = self.transform("map", "base_footprint")

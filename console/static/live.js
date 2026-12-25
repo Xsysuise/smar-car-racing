@@ -13,6 +13,7 @@
     onlyWeb = false,
     bitmap,
     imageId,
+    unstableUntil = 0,
     loading = false;
   let held = "",
     pointer = null,
@@ -159,10 +160,13 @@
       }
     }
   }
+  function visibleScan() {
+    return state?.display?.scan ?? state?.sample?.scan;
+  }
   function draw() {
     const { c, w, h } = surface($("scope"));
     if (!w || !h) return;
-    const scan = state?.sample?.scan,
+    const scan = visibleScan(),
       native = !!(scan && state.image && imageId === state.image && bitmap && !onlyWeb);
     const meter = Math.max(w / 11.2, h / 6.38) * zoom;
     c.translate(w / 2, h / 2);
@@ -195,7 +199,7 @@
         c.stroke();
       }
       if (scan?.mount) {
-        const pos = state.location?.pose;
+        const pos = state.display ? state.display.pose : state.location?.pose;
         if (pos && plan) {
           const [x, y, yaw] = pos,
             s = Math.sin(yaw),
@@ -232,22 +236,44 @@
     c.font = "11px monospace";
     c.textAlign = "center";
     for (let n = 1; n <= 5; n++) if (n * meter < w / 2 - 25) c.fillText(n + " m", n * meter, -7);
+    const display = state?.display;
+    const age = native ? display?.imageAge : display?.age;
+    const frozen = display?.status === "lost" || age > 2;
+    if (display?.status === "delayed" || age > 0.75) unstableUntil=performance.now()+1400;
+    const uneven = performance.now()<unstableUntil;
     text("renderer", native ? "RViz" : scan ? "Web" : "等待数据");
-    $("wallLabel").hidden = !scan?.mount || !state?.location?.pose;
+    mark(
+      "scanStatus",
+      !scan ? "等待扫描" : frozen ? "画面冻结" : uneven ? "间隔波动" : "实时扫描",
+      frozen ? "lost" : !scan || uneven ? "warn" : "good",
+    );
+    text("frameAge",Number.isFinite(age)?fmt(age,2)+" s":"");
+    $("frameAge").classList.toggle("warn", age>.75);
+    $("scope").classList.toggle("frozen", !!frozen);
+    $("wallLabel").hidden = !scan?.mount || !(display ? display.pose : state?.location?.pose);
     $("bodyLabel").hidden = $("front").hidden = !scan?.mount;
-    const status =
-      state?.message || (!scan ? "扫描已过期，等待新帧" : !scan.mount ? "雷达坐标系 · 缺少车体变换" : "");
+    const status = !scan
+      ? state?.message || "等待第一帧有效扫描"
+      : frozen
+        ? (state.message || "扫描中断") + " · 显示最后一帧"
+        : !scan.mount
+          ? "雷达坐标系 · 缺少车体变换"
+          : "";
     $("empty").hidden = !status;
     text("empty", status);
   }
   async function picture() {
     const id = state?.image;
-    if (!id || id === imageId || loading || onlyWeb) return;
+    if (!id || id === imageId || loading || onlyWeb || !state.sample) return;
     loading = true;
     try {
       const r = await fetch("/api/live/rviz.jpg?id=" + id, { signal: AbortSignal.timeout(900) });
       if (r.status !== 200) return draw();
       const next = await createImageBitmap(await r.blob());
+      if (state?.image !== id) {
+        next.close();
+        return;
+      }
       bitmap?.close();
       bitmap = next;
       imageId = id;
@@ -265,18 +291,17 @@
   function render() {
     const f = state.sample,
       loc = state.location,
-      scan = f?.scan,
+      scan = visibleScan(),
       leg = plan?.routes[state.bay]?.[loc?.index];
     $("profile").value = state.profile;
     $("profile").disabled = state.armed;
     mark("status", f ? "实车在线" : "未连接", f ? "good" : "warn");
-    mark("scanStatus", scan ? "实时扫描" : "等待扫描", scan ? "good" : "warn");
     text("beam", scan ? scan.mm.filter(Boolean).length + " 点" : "—");
     text("speed", fmt(f?.v));
     text("turn", fmt(f?.w));
     text("hz", fmt(f?.hz, 1));
     text("age", f?.scan_age < 60 ? Math.round(f.scan_age * 1000) : "—");
-    $("age").classList.toggle("warn", !scan);
+    $("age").classList.toggle("warn", !f?.scan);
     text("distance", fmt(loc?.distance));
     text("task", leg?.name || (loc?.pose ? loc.info : "等待定位"));
     all("#stages li").forEach((li) => {
@@ -336,7 +361,7 @@
     controls.forEach((b) => (b.disabled = !mine || !f?.connected));
     drawTrack();
     // Keep the current RViz image during the local JPEG fetch.
-    if (!state.image || !bitmap || onlyWeb || imageId === state.image) draw();
+    if (!state.sample || !state.image || !bitmap || onlyWeb || imageId === state.image) draw();
     picture();
   }
   async function choose(action, extra = {}) {
@@ -545,6 +570,30 @@
       drawTrack();
     })
     .catch(() => notify("期末赛道图读取失败"));
+  function unavailable() {
+    drop();
+    if (!state) return text("empty", "本机服务未连接，重试中");
+    const elapsed = (performance.now() - latest) / 1000;
+    const prior = state.display;
+    const scan = visibleScan();
+    const age = prior ? prior.age + elapsed : Infinity;
+    latest = performance.now();
+    const display =
+      scan && age <= 12
+        ? { ...prior, scan, age, imageAge: (prior.imageAge ?? prior.age) + elapsed, status: "lost" }
+        : null;
+    state = {
+      ...state,
+      sample: null,
+      display,
+      image: display ? state.image : null,
+      location: null,
+      message: "本机服务未连接",
+      armed: false,
+      blocked: "等待重连",
+    };
+    render();
+  }
   async function watch() {
     if (!document.hidden) {
       try {
@@ -558,19 +607,7 @@
           render();
         }
       } catch {
-        drop();
-        if (state) {
-          state = {
-            ...state,
-            sample: null,
-            image: null,
-            location: null,
-            message: "本机服务未连接",
-            armed: false,
-            blocked: "等待重连",
-          };
-          render();
-        } else text("empty", "本机服务未连接，重试中");
+        unavailable();
       }
     }
     setTimeout(watch, document.hidden ? 600 : 100);

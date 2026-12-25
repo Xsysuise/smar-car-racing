@@ -56,7 +56,10 @@
           </div>
           <div class="scene" id="scene">
             <canvas id="scope" role="img" aria-label="实时激光扫描，车头朝上，距离环每格一米"></canvas>
-            <div class="hud"><span class="dot" id="scanStatus">等待扫描</span><span id="beam">—</span></div>
+            <div class="hud">
+              <span class="dot" id="scanStatus">等待扫描</span><span id="beam">—</span
+              ><span id="frameAge" title="屏幕上这帧扫描的年龄"></span>
+            </div>
             <div class="front" id="front">▴ 前方</div>
             <div class="zoom">
               <button id="plus" aria-label="放大扫描">＋</button

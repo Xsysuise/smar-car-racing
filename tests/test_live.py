@@ -174,6 +174,63 @@ class ControlTests(TestCase):
         self.assertFalse(ready(sample(conflict=True)))
         self.assertGreater(stamp_age(12, 10), 1)
 
+    def test_display_keeps_scan_without_renewing_motion(self):
+        self.arm()
+        self.app.renderer.picture = (1, b"jpg", self.now - 0.1, 0, None)
+        self.now += 0.95
+        self.app.accept(sample(scan=None, scan_age=1.05), self.now)
+        s = self.app.state()
+        self.assertEqual(s["display"]["status"], "delayed")
+        self.assertEqual(s["display"]["scan"]["mm"], [1000])
+        self.assertEqual(s["display"]["age"], 1.05)
+        self.assertEqual(s["image"], 1)
+        self.assertIsNone(s["sample"]["scan"])
+        self.assertFalse(s["armed"])
+        with self.assertRaises(ValueError):
+            self.arm()
+        self.now += 1.4
+        self.assertEqual(self.app.state()["display"]["status"], "lost")
+        self.now += 11
+        self.assertIsNone(self.app.state()["display"])
+        self.assertIsNone(self.app.state()["image"])
+
+    def test_late_new_frame_displays_but_cannot_arm(self):
+        f = sample(scan_age=1.15)
+        f["scan"].update(seq=13, mm=[1300])
+        self.app.accept(f, self.now)
+        self.assertFalse(ready(f))
+        self.assertEqual(self.app.state()["display"]["scan"]["mm"], [1300])
+        with self.assertRaises(ValueError):
+            self.arm()
+        self.now += 0.2
+        f = sample()
+        f["scan"]["seq"] = 14
+        self.app.accept(f, self.now)
+        self.assertEqual(self.app.state()["display"]["status"], "live")
+        self.assertFalse(self.app.state()["armed"])
+
+    def test_cached_images_tolerate_race_but_never_mix_profiles(self):
+        r = self.app.renderer
+        for i in range(1, 8):
+            r.recent.append((i, b"sample", self.now, 0, None))
+        self.assertIsNone(r.jpeg("1", 0))
+        self.assertEqual(r.jpeg("6", 0), b"sample")
+        self.assertIsNone(r.jpeg("6", 1))
+        self.app.reset(keep_view=True)
+        self.assertEqual(self.app.state()["display"]["status"], "lost")
+        self.send("profile", profile="team")
+        self.assertIsNone(self.app.state()["display"])
+
+    def test_desktop_or_browser_keeps_one_observer_running(self):
+        self.assertFalse(self.app.active())
+        with patch.object(self.app.renderer.desktop, "running", return_value=True):
+            self.assertTrue(self.app.active())
+            self.assertFalse(self.app.control(self.now)["manual"])
+        self.send("watch")
+        self.assertTrue(self.app.active())
+        self.now += 13
+        self.assertFalse(self.app.active())
+
     def test_forward_reverse_steering(self):
         sent = []
         d = Manual(lambda v, w: sent.append((v, w)))

@@ -15,6 +15,7 @@ import tf2_ros
 from geometry_msgs.msg import Point, TransformStamped
 from visualization_msgs.msg import Marker, MarkerArray
 from sensor_msgs.msg import LaserScan
+from std_msgs.msg import String
 from PyQt5.QtCore import QByteArray, QBuffer, QIODevice
 from PyQt5.QtWidgets import QApplication, QToolBar
 from rviz import bindings as rviz
@@ -118,6 +119,9 @@ def publish(data):
     msg.range_min, msg.range_max = 0.001, 100.0
     msg.ranges = [r / 1000.0 if r else math.inf for r in scan["mm"]]
     laser.publish(msg)
+    timing.publish(
+        String(data=json.dumps([data["time"], data["profile"], data["source"]]))
+    )
     walls = data["walls"] if mount else []
     track.publish(
         MarkerArray(
@@ -167,7 +171,8 @@ if __name__ == "__main__":
     frame.setGeometry(0, 0, 1120, 638)
     rospy.init_node("view_pipe", disable_signals=True)
     tf = tf2_ros.StaticTransformBroadcaster()
-    laser = rospy.Publisher("/view/scan", LaserScan, queue_size=1)
+    laser = rospy.Publisher("/view/scan", LaserScan, queue_size=1, latch=True)
+    timing = rospy.Publisher("/view/timing", String, queue_size=1, latch=True)
     track = rospy.Publisher("/view/track", MarkerArray, queue_size=1, latch=True)
     base = guides()
     rings = base[:7]

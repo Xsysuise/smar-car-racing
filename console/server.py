@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -863,10 +864,8 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = parse_qs(parsed.query)
         if path == "/api/live/rviz.jpg":
-            picture = LIVE.renderer.picture
-            if not picture or str(picture[0]) != qs.get("id", [""])[0] or LIVE.state()["image"] != picture[0]:
-                return self._send(204, b"", "image/jpeg")
-            return self._send(200, picture[1], "image/jpeg")
+            picture = LIVE.renderer.jpeg(qs.get("id", [""])[0], LIVE.revision)
+            return self._send(200 if picture else 204, picture or b"", "image/jpeg")
         if path == "/api/telemetry":
             return self._json(EXCHANGE.status())
         if path == "/api/telemetry/history":
@@ -1030,6 +1029,7 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8091)
     ap.add_argument("--open", action="store_true")
+    ap.add_argument("--no-rviz-window", action="store_true")
     args = ap.parse_args()
     if args.host != "127.0.0.1" or args.port == 8090:
         ap.error("请用回环地址，保留 8090 给现有控制台")
@@ -1058,8 +1058,11 @@ def main():
     def setting(name, default=None):
         return os.environ.get(name) or settings.get(name) or default
     LIVE = live.Live(setting("SCORPIO_VIEW_IP", log_ip), SSH_KEY,
-                     setting("SCORPIO_DRIVER_IP"), setting("SCORPIO_VIEW_ROS", "team"))
-    threading.Thread(target=LIVE.loop, daemon=True, name="race-view").start()
+                     setting("SCORPIO_DRIVER_IP"), setting("SCORPIO_VIEW_ROS", "team"),
+                     desktop=not args.no_rviz_window and setting("SCORPIO_RVIZ_WINDOW","1")!="0")
+    live_thread = threading.Thread(target=LIVE.loop, daemon=True, name="race-view")
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    live_thread.start()
     EXCHANGE = exchange.Exchange(ROOT/"run"/"telemetry", log_ip, ssh_run)
     threading.Thread(target=EXCHANGE.loop, daemon=True, name="log-exchange").start()
     url = "http://%s:%d/" % (args.host, args.port)
@@ -1075,6 +1078,7 @@ def main():
         EXCHANGE.shutdown.set()
         EXCHANGE.wake.set()
         httpd.server_close()
+        live_thread.join(timeout=6)
 
 
 if __name__ == "__main__":

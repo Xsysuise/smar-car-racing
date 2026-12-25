@@ -33,11 +33,13 @@ rospack find scorpio_navigation
 | 车端位置 | 用途 |
 | --- | --- |
 | ~/xsysuise_racing/git/team.git | 本组 Git 接收端 |
-| ~/xsysuise_racing/repo | 本组源码，origin 指向本机车端裸仓库，github 指向公开仓库 |
+| ~/xsysuise_racing/repo | 本组源码，origin 指向车端本组裸仓库，github 指向公开仓库 |
 | ~/xsysuise_racing/catkin_ws | 原厂源码、编译缓存和链接到本组仓库的 ROS 包 |
 | ~/xsysuise_racing/run | ROS 缓存、日志、地图、实验、调试记录 |
 
 构建要求车上已有平台仓库及 ROS Noetic 依赖。首次只从平台固定提交 `0703d212d97256c266e453cdce4f42141b539ee2` 提取指定包，另核验底盘校准文件。平台与硬件配置保留在设备上。导航的地图路径为 `~/xsysuise_racing/run/maps/competition/map.yaml`，须另行提供，缺失时不选择共享地图。
+
+银色车体模型通过 ydlidar_g2 引用雷达的 URDF，实际驱动为 G6。构建结束会离线解析四份 launch 文件。原厂 TEB 基线的 `include_costmap_obstacles` 为 false。完成避障参数核验与测试前，不把这个构建当作可直接参赛的配置。
 
 本组 ROS master 使用 127.0.0.1:11321，遥控使用 127.0.0.1:8180。仅在专用终端加载环境，不改全局 shell 配置。路径和端口隔离不能独占物理设备，同一 Linux 账号也无法提供账号间的私密性。实车操作前确认设备已交接，避免重复打开串口、激光雷达或相机。构建后默认保持未启动，定位、避障和车身参数需场地验证。
 

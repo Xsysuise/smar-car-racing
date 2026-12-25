@@ -22,6 +22,11 @@ if [[ ! -e "$ws" ]]; then
     echo "$revision" > "$ws/PLATFORM-REVISION"
 fi
 [[ "$(cat "$ws/PLATFORM-REVISION")" == "$revision" && ! -L "$ws/src" ]]
+# The silver model includes the G2 lidar URDF even when the driver is G6.
+geometry=src/scorpio_driver/lidar/ydlidar_g2
+if [[ ! -d "$ws/$geometry" ]]; then
+    git -C "$HOME/scorpio" archive "$revision" "$geometry" | tar -x -C "$ws"
+fi
 # Only the device calibration is outside the platform commit.
 cfg=src/scorpio_driver/base/scorpio_base/cfg/device_config.yaml
 if [[ ! -e "$ws/$cfg" ]]; then
@@ -42,8 +47,13 @@ env -i HOME="$HOME" USER="$USER" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 
         nice -n 15 catkin_make -DCMAKE_BUILD_TYPE=Release -DCATKIN_ENABLE_TESTING=OFF -j1 -l1 --no-color
     '
 source "$repo/scripts/team_env.bash"
-for pkg in scorpio_web_teleop scorpio_navigation scorpio_base scorpio_bringup ydlidar_ros_driver; do
+for pkg in scorpio_web_teleop scorpio_navigation scorpio_base scorpio_bringup ydlidar_g2 ydlidar_ros_driver; do
     dir=$(rospack find "$pkg")
     [[ "$(realpath "$dir")" == "$base/"* ]] || exit 1
     printf "%s -> %s\n" "$pkg" "$dir"
+done
+# Parse the complete include chains offline, without starting any ROS node.
+for file in driver_g6 web_teleop mapping_nodes nav_nodes; do
+    roslaunch --nodes scorpio_web_teleop "$file.launch" > "$base/run/logs/$file.nodes"
+    echo "$file.launch parsed"
 done

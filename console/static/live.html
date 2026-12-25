@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Scorpio · 赛道操作台</title>
+    <link rel="stylesheet" href="/static/live.css" />
+    <script defer src="/static/live.js"></script>
+    <script defer src="/static/log-link.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="shell top">
+        <div class="brand">
+          <svg viewBox="0 0 36 32">
+            <path d="M11 3H35L30 11H15L13 14H29L20 29H0L5 21H16L18 18H2Z" fill="currentColor" /></svg
+          >SCORPIO
+        </div>
+        <nav>
+          <a href="/" aria-current="page">赛道操作台</a><a href="/race">离线演练</a
+          ><a href="/telemetry" id="log-link">实车日志</a><a href="/tools">设备工具</a>
+        </nav>
+        <div class="connect">
+          <span id="status" class="dot">连接中</span
+          ><select aria-label="观测来源" id="profile" disabled>
+            <option value="shared">共享 ROS · 11311</option>
+            <option value="team">本组 ROS · 11321</option>
+          </select>
+        </div>
+      </div>
+    </header>
+    <main class="shell">
+      <section class="flow panel">
+        <div class="summary"><small>本机阶段估计</small><strong id="task">等待定位</strong></div>
+        <ol id="stages" aria-label="任务阶段"></ol>
+        <div class="bay" aria-label="目标车库">
+          <button data-bay="A">A 库</button><button data-bay="B">B 库</button>
+        </div>
+      </section>
+      <div class="grid">
+        <section class="panel main" id="main">
+          <div class="head">
+            <h1>
+              <svg viewBox="0 0 24 24">
+                <path d="M21.6 9.3A10 10 0 1 1 14.7 2.4M17.7 11a5.8 5.8 0 1 1-4.6-4.7 M12 12l9-9" />
+                <circle cx="12" cy="12" r="1" /></svg
+              >激光扫描与定位
+            </h1>
+            <span id="renderer">RViz</span>
+            <div class="right">
+              <button id="view" title="切换 RViz 与网页扫描图">网页视图</button>
+              <button id="expand" class="icon" title="全屏观察" aria-label="全屏观察">
+                <svg viewBox="0 0 24 24"><path d="M4 9V4H9M15 4H20V9M20 15V20H15M9 20H4V15" /></svg>
+              </button>
+            </div>
+          </div>
+          <div class="scene" id="scene">
+            <canvas id="scope" role="img" aria-label="实时激光扫描，车头朝上，距离环每格一米"></canvas>
+            <div class="hud"><span class="dot" id="scanStatus">等待扫描</span><span id="beam">—</span></div>
+            <div class="front" id="front">▴ 前方</div>
+            <div class="zoom">
+              <button id="plus" aria-label="放大扫描">＋</button
+              ><button id="center" aria-label="重置缩放">1×</button
+              ><button id="minus" aria-label="缩小扫描">−</button>
+            </div>
+            <div id="empty" role="status">正在连接车辆…</div>
+            <div class="legend">
+              <span>雷达点</span><span id="bodyLabel">车体示意</span
+              ><span id="wallLabel" hidden>地图障碍</span><b>每环 1 m</b>
+            </div>
+          </div>
+          <div class="metrics">
+            <div><small>实测车速</small><strong id="speed">—</strong> m/s</div>
+            <div><small>角速度</small><strong id="turn">—</strong> rad/s</div>
+            <div><small>扫描频率</small><strong id="hz">—</strong> Hz</div>
+            <div><small>扫描帧龄</small><strong id="age">—</strong> ms</div>
+            <div><small>距当前目标</small><strong id="distance">—</strong> m</div>
+          </div>
+        </section>
+        <aside>
+          <section class="panel map">
+            <div class="head">
+              <h2>
+                <svg viewBox="0 0 24 24"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3ZM9 3v15m6-12v15" /></svg
+                >赛道位置
+              </h2>
+              <span class="right" id="position">等待定位</span>
+              <button id="mapExpand" class="icon" title="放大赛道图" aria-label="放大赛道图">
+                <svg viewBox="0 0 24 24"><path d="M4 9V4H9M15 4H20V9M20 15V20H15M9 20H4V15" /></svg>
+              </button>
+            </div>
+            <div class="plot">
+              <canvas id="map" role="img" aria-label="期末赛道示意图及估计车位"></canvas>
+            </div>
+            <div class="coords">
+              <span id="coords">尚无有效地图位姿</span><button id="align" disabled>起点对齐</button>
+            </div>
+          </section>
+          <section class="panel drive">
+            <div class="head">
+              <h2>
+                <svg viewBox="0 0 24 24">
+                  <circle cx="12" cy="12" r="9" />
+                  <circle cx="12" cy="12" r="2" />
+                  <path d="M3 11h7m4 0h7m-9 3v7M5 7h14" /></svg
+                >手动遥控
+              </h2>
+              <span id="authority" class="right dot">只读观察</span>
+            </div>
+            <div class="pad">
+              <button data-key="wa" aria-label="左前"><b>↖</b>WA</button>
+              <button data-key="w" aria-label="前进"><b>↑</b>W</button>
+              <button data-key="wd" aria-label="右前"><b>↗</b>WD</button>
+              <button data-key="sa" aria-label="左后"><b>↙</b>SA</button>
+              <button data-key="s" aria-label="后退"><b>↓</b>S</button>
+              <button data-key="sd" aria-label="右后"><b>↘</b>SD</button>
+            </div>
+            <p id="hint">按住行驶，松开停车 · 0.10 m/s</p>
+            <div class="buttons">
+              <button id="arm" class="primary" disabled>接管实车</button
+              ><button id="stop" disabled>
+                <svg viewBox="0 0 24 24">
+                  <rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" /></svg
+                >停止 <kbd>空格</kbd>
+              </button>
+            </div>
+          </section>
+        </aside>
+      </div>
+      <footer><span id="info">等待车端数据</span><span>停车仅作用于本页遥控，不能取消导航目标</span></footer>
+    </main>
+    <dialog id="dialog">
+      <form method="dialog">
+        <h2 id="title"></h2>
+        <p id="description"></p>
+        <div class="buttons">
+          <button value="cancel" autofocus>取消</button
+          ><button value="ok" class="primary" id="confirm">确认</button>
+        </div>
+      </form>
+    </dialog>
+    <div role="alert" id="notice" hidden></div>
+  </body>
+</html>

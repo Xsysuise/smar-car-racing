@@ -73,6 +73,13 @@ class ObserverTests(TestCase):
         self.assertIsNone(t.update(sample(odom=[10, 0, 0]), 1.1)["pose"])
         self.assertIsNone(t.update(sample(), 1.2)["pose"])
 
+    def test_lost_odometry_cannot_reuse_alignment(self):
+        t = Observer("hash")
+        t.align(sample())
+        self.assertIsNotNone(t.update(sample(), 1)["pose"])
+        self.assertIsNone(t.update(sample(odom=None), 1.1)["pose"])
+        self.assertIsNone(t.update(sample(), 1.2)["pose"])
+
     def test_estimation_overlaps_both_bays(self):
         for bay in "AB":
             t = Observer("map", bay)

@@ -6,7 +6,7 @@
 #   scripts/scorpio_console.sh --no-open    # 只启动服务
 #   scripts/scorpio_console.sh --port 8091
 #
-# 控制台只调用既有脚本的白名单动作；遥控通过车端 web_teleop 转发，不直接发布 /cmd_vel。
+# 首页使用本组 SSH 观测进程。仅在另配接管地址并手动确认时才开放低速遥控。
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -43,6 +43,7 @@ elif [ "$OPEN" = "auto" ] && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:
 fi
 
 echo "Scorpio 控制台: http://${HOST}:${PORT}/"
+echo "离线演练: http://${HOST}:${PORT}/race"
 echo "实车日志: http://${HOST}:${PORT}/telemetry"
 echo "设备与遥控: http://${HOST}:${PORT}/tools"
 echo "本组说明: http://${HOST}:${PORT}/api/docs/old"

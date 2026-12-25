@@ -2,7 +2,7 @@
 """Scorpio local visual console.
 
 A local web dashboard that wraps the existing shell scripts.
-It never sends /cmd_vel and only exposes a small allowlist of actions.
+Live manual control requires a dedicated address and an explicit short lease.
 
 Default: http://127.0.0.1:8091
 """
@@ -30,11 +30,11 @@ from urllib.parse import parse_qs, quote, urlparse
 ROOT = Path(__file__).resolve().parent.parent
 if __package__ in (None, ""):
     sys.path.insert(0, str(ROOT))
-from console import race, exchange
+from console import race, exchange, live
 from telemetry.storage import PC_LIMIT, valid_id
 
 DESK = race.Desk()
-EXCHANGE = None
+EXCHANGE = LIVE = None
 CONSOLE = Path(__file__).resolve().parent
 STATIC = CONSOLE / "static"
 JOBS = CONSOLE / "jobs"
@@ -847,6 +847,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Frame-Options", "DENY")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         try:
@@ -861,6 +862,11 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         qs = parse_qs(parsed.query)
+        if path == "/api/live/rviz.jpg":
+            picture = LIVE.renderer.picture
+            if not picture or str(picture[0]) != qs.get("id", [""])[0] or LIVE.state()["image"] != picture[0]:
+                return self._send(204, b"", "image/jpeg")
+            return self._send(200, picture[1], "image/jpeg")
         if path == "/api/telemetry":
             return self._json(EXCHANGE.status())
         if path == "/api/telemetry/history":
@@ -959,7 +965,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/telemetry":
             return self._send(200, (STATIC/"telemetry.html").read_bytes(), "text/html; charset=utf-8")
         if path in ("/", "/index.html", "/tools", "/race"):
-            target = STATIC / ("index.html" if path == "/tools" else "race.html")
+            target = STATIC / {"/tools":"index.html","/race":"race.html"}.get(path,"live.html")
             if target.exists():
                 return self._send(200, target.read_bytes(), "text/html; charset=utf-8")
             return self._send(500, "console static files missing", "text/plain; charset=utf-8")
@@ -973,7 +979,7 @@ class Handler(BaseHTTPRequestHandler):
                 or self.headers.get_content_type() != "application/json"):
             return self._json({"error": "expected local JSON request"}, 403)
         parsed = urlparse(self.path)
-        if parsed.path not in ("/api/telemetry", "/api/race", "/api/action", "/api/teleop/cmd", "/api/teleop/stop", "/api/teleop/save_map"):
+        if parsed.path not in ("/api/live", "/api/telemetry", "/api/race", "/api/action", "/api/teleop/cmd", "/api/teleop/stop", "/api/teleop/save_map"):
             return self._json({"error": "not found"}, 404)
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -983,6 +989,11 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(body or "{}")
             if not isinstance(payload, dict):
                 raise ValueError("body must be object")
+            if parsed.path == "/api/live":
+                if self.headers.get("Origin") != "http://" + expected:
+                    return self._json({"error":"需要本机操作台来源"}, 403)
+                return self._send(200,json.dumps(LIVE.command(payload),ensure_ascii=False,
+                                                 allow_nan=False,separators=(",",":")))
             if parsed.path == "/api/telemetry":
                 EXCHANGE.command(payload)
                 return self._json(EXCHANGE.status(), 202)
@@ -1014,7 +1025,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global EXCHANGE
+    global EXCHANGE, LIVE
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8091)
@@ -1044,6 +1055,11 @@ def main():
     # A log-only address must never implicitly enable the teleop endpoints.
     log_ip = (os.environ.get("SCORPIO_LOG_IP") or settings.get("SCORPIO_LOG_IP")
               or os.environ.get("SCORPIO_IP") or settings.get("SCORPIO_IP"))
+    def setting(name, default=None):
+        return os.environ.get(name) or settings.get(name) or default
+    LIVE = live.Live(setting("SCORPIO_VIEW_IP", log_ip), SSH_KEY,
+                     setting("SCORPIO_DRIVER_IP"), setting("SCORPIO_VIEW_ROS", "team"))
+    threading.Thread(target=LIVE.loop, daemon=True, name="race-view").start()
     EXCHANGE = exchange.Exchange(ROOT/"run"/"telemetry", log_ip, ssh_run)
     threading.Thread(target=EXCHANGE.loop, daemon=True, name="log-exchange").start()
     url = "http://%s:%d/" % (args.host, args.port)
@@ -1055,6 +1071,7 @@ def main():
     except KeyboardInterrupt:
         print("\nbye")
     finally:
+        LIVE.shutdown.set()
         EXCHANGE.shutdown.set()
         EXCHANGE.wake.set()
         httpd.server_close()

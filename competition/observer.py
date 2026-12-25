@@ -124,7 +124,8 @@ class Observer:
         elif self.anchor and f["odom"]:
             p, source = from_start(self.anchor, Pose(*f["odom"])), "DR"
         elif self.anchor:
-            info = "里程计过期"
+            self.anchor = None
+            info = "里程计过期，需重新对齐"
         elif f["odom"]:
             info = "无地图定位，可在起点对齐"
         if p and self.previous and self.source == source:

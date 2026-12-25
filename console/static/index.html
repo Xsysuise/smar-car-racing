@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Scorpio 竞赛控制台</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">S</span>
+    <div>
+      <div class="title">Scorpio 竞赛控制台</div>
+      <div class="subtitle">独立工作区 · ROS 11321 · 遥控 8180</div>
+    </div>
+  </div>
+  <div class="top-status">
+    <span id="status-dot" class="dot dot-gray"></span>
+    <span id="status-text">检查中…</span>
+    <span id="clock" class="muted"></span>
+  </div>
+  <div class="top-actions">
+    <button class="btn" id="refresh-btn">刷新</button>
+    <button class="btn primary" data-action="doctor">检查地图</button>
+    <button class="btn ghost" data-action="selftest">离线自检</button>
+    <button class="btn ghost" id="old-doc-btn">本组说明</button>
+  </div>
+</header>
+
+<main class="layout">
+  <section class="hero card" id="hero">
+    <div class="hero-main">
+      <div class="eyebrow">CURRENT LINK</div>
+      <div class="hero-title" id="hero-title">正在探测车端…</div>
+      <div class="hero-sub" id="hero-sub">等待状态采集</div>
+    </div>
+    <div class="hero-side">
+      <div class="kv"><span>车端</span><strong id="hero-car">—</strong></div>
+      <div class="kv"><span>本机</span><strong id="hero-local">—</strong></div>
+      <div class="kv"><span>链路</span><strong id="hero-link">—</strong></div>
+      <div class="kv"><span>最近检查</span><strong id="hero-ts">—</strong></div>
+    </div>
+  </section>
+
+  <section class="card teleop-card" id="teleop">
+    <div class="teleop-head">
+      <div>
+        <div class="card-head"><h2>键盘遥控</h2><span class="pill" id="teleop-status">等待车端</span></div>
+        <div class="muted">点击“使能”后保持可操作，直到手动点“结束”/STOP；按住 W/A/S/D 或 Q/E/Z/C 移动，松开即零速。</div>
+      </div>
+      <div class="teleop-actions">
+        <button class="btn primary" id="teleop-enable" disabled>使能</button>
+        <button class="btn danger" id="teleop-stop">STOP</button>
+        <button class="btn" id="teleop-save" disabled>保存地图</button>
+        <a class="btn ghost hidden" id="teleop-web-link" href="#" target="_blank">原网页</a>
+      </div>
+    </div>
+    <div class="teleop-grid">
+      <div class="teleop-keypad" id="teleop-keypad">
+        <div class="tkey" data-teleop-key="q"><b>Q</b><span>左前</span></div>
+        <div class="tkey" data-teleop-key="w"><b>W</b><span>前进</span></div>
+        <div class="tkey" data-teleop-key="e"><b>E</b><span>右前</span></div>
+        <div class="tkey" data-teleop-key="a"><b>A</b><span>左转</span></div>
+        <div class="tkey empty"></div>
+        <div class="tkey" data-teleop-key="d"><b>D</b><span>右转</span></div>
+        <div class="tkey" data-teleop-key="z"><b>Z</b><span>左后</span></div>
+        <div class="tkey" data-teleop-key="s"><b>S</b><span>后退</span></div>
+        <div class="tkey" data-teleop-key="c"><b>C</b><span>右后</span></div>
+      </div>
+      <div class="teleop-side">
+        <div class="slider-field">
+          <div class="slider-head"><span>线速度</span><b id="teleop-linear-val">0.12 m/s</b></div>
+          <input id="teleop-linear" type="range" min="0.02" max="0.25" step="0.01" value="0.12">
+          <div class="slider-sub"><span>0.02</span><span>硬上限 0.25 m/s</span></div>
+        </div>
+        <div class="slider-field">
+          <div class="slider-head"><span>角速度</span><b id="teleop-angular-val">0.40 rad/s</b></div>
+          <input id="teleop-angular" type="range" min="0.10" max="0.80" step="0.05" value="0.40">
+          <div class="slider-sub"><span>0.10</span><span>硬上限 0.80 rad/s</span></div>
+        </div>
+        <div class="teleop-metrics">
+          <div><span>当前</span><b id="teleop-current">0.00 / 0.00</b></div>
+          <div><span>目标</span><b id="teleop-target">0.00 / 0.00</b></div>
+          <div><span>底盘</span><b id="teleop-base">—</b></div>
+          <div><span>保存</span><b id="teleop-save-state">—</b></div>
+        </div>
+        <div class="hint">仅连接本组遥控。STOP 只停止键盘遥控，不能取消导航目标。</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="grid-4">
+    <article class="card stat-card">
+      <div class="card-head"><h2>车端</h2><span class="pill" id="car-pill">—</span></div>
+      <div class="big" id="car-host">—</div>
+      <div class="kv"><span>IP</span><strong id="car-ip">—</strong></div>
+      <div class="kv"><span>WiFi</span><strong id="car-wifi">—</strong></div>
+      <div class="kv"><span>节点</span><strong id="car-nodes">—</strong></div>
+      <div class="kv"><span>负载 / 温度</span><strong id="car-load">—</strong></div>
+      <div class="kv"><span>磁盘</span><strong id="car-disk">—</strong></div>
+      <div class="mini" id="car-procs"></div>
+      <div class="mini"><a id="web-link" href="#" target="_blank" class="link hidden">打开网页遥控</a></div>
+    </article>
+
+    <article class="card stat-card">
+      <div class="card-head"><h2>ROS / 雷达</h2><span class="pill" id="ros-pill">—</span></div>
+      <div class="big" id="ros-master">—</div>
+      <div class="kv"><span>scan</span><strong id="ros-scan">—</strong></div>
+      <div class="kv"><span>odom</span><strong id="ros-odom">—</strong></div>
+      <div class="kv"><span>map</span><strong id="ros-map">—</strong></div>
+      <div class="kv"><span>节点数</span><strong id="ros-nodes">—</strong></div>
+      <div class="mini" id="ros-detail"></div>
+    </article>
+
+    <article class="card stat-card">
+      <div class="card-head"><h2>本机 / RViz</h2><span class="pill" id="local-pill">—</span></div>
+      <div class="big" id="local-wifi">—</div>
+      <div class="kv"><span>信号</span><strong id="local-signal">—</strong></div>
+      <div class="kv"><span>本机 IP</span><strong id="local-ip">—</strong></div>
+      <div class="kv"><span>RViz</span><strong id="local-rviz">—</strong></div>
+      <div class="kv"><span>Docker</span><strong id="local-docker">—</strong></div>
+      <div class="kv"><span>负载</span><strong id="local-load">—</strong></div>
+    </article>
+
+    <article class="card stat-card">
+      <div class="card-head"><h2>实验记录</h2><span class="pill" id="exp-pill">—</span></div>
+      <div class="big" id="exp-id">—</div>
+      <div class="kv"><span>本机样本</span><strong id="exp-local">—</strong></div>
+      <div class="kv"><span>车端样本</span><strong id="exp-car">—</strong></div>
+      <div class="kv"><span>bag</span><strong id="exp-bag">—</strong></div>
+      <div class="kv"><span>录屏</span><strong id="exp-screen">—</strong></div>
+      <div class="kv"><span>报告</span><strong id="exp-report">—</strong></div>
+      <div class="mini"><a id="exp-report-link" href="#" target="_blank" class="link hidden">打开 report.md</a></div>
+    </article>
+  </section>
+
+  <section class="two-col">
+    <article class="card">
+      <div class="card-head">
+        <h2>智能检查</h2>
+        <span class="muted" id="checks-summary">—</span>
+      </div>
+      <div id="checks" class="checks"></div>
+    </article>
+
+    <article class="card">
+      <div class="card-head"><h2>工作区隔离</h2></div>
+      <p>本面板只读取本组 ROS 和遥控服务。共享小车正在使用时，不启动第二套底盘或雷达驱动。</p>
+      <p>建图、导航和设备切换由车端独立管理。控制台不修改网络，不重启共享服务。</p>
+    </article>
+  </section>
+
+  <section class="card map-library">
+    <div class="card-head">
+      <h2>地图库 / 本地存储</h2>
+      <div class="map-toolbar">
+        <span class="muted" id="map-dir">—</span>
+        <button class="btn" id="map-refresh">刷新地图</button>
+        <button class="btn" data-action="open_maps_folder">打开本地目录</button>
+      </div>
+    </div>
+    <div id="map-grid" class="map-grid"><div class="muted">加载中…</div></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>日志 / 输出</h2>
+      <div class="tabs" id="log-tabs">
+        <button class="tab active" data-log="watch">watch</button>
+        <button class="tab" data-log="commands">commands</button>
+        <button class="tab" data-log="experiment_local">本机实验</button>
+        <button class="tab" data-log="experiment_car">车端实验</button>
+        <button class="tab" data-log="sync">sync</button>
+      </div>
+    </div>
+    <div class="log-path muted" id="log-path">—</div>
+    <pre class="logbox" id="logbox">加载中…</pre>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>实验列表</h2>
+      <span class="muted">点击“查看报告”读取 report.md / summary.json</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>run_id</th><th>名称</th><th>开始</th><th>大小</th><th>状态</th><th>操作</th></tr></thead>
+        <tbody id="experiments-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><h2>最近动作</h2><span class="muted">白名单动作，后台执行</span></div>
+    <div id="jobs" class="jobs"></div>
+  </section>
+</main>
+
+<div id="modal" class="modal hidden">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h3 id="modal-title">操作</h3>
+      <button class="btn ghost" id="modal-close">关闭</button>
+    </div>
+    <div id="modal-body"></div>
+    <div class="modal-actions">
+      <button class="btn" id="modal-cancel">取消</button>
+      <button class="btn primary" id="modal-submit">执行</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

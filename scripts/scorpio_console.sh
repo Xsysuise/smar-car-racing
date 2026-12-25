@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Scorpio 可视化控制台启动器
+#
+#   scripts/scorpio_console.sh              # 默认 127.0.0.1:8091；有桌面则打开浏览器
+#   scripts/scorpio_console.sh --open       # 强制打开浏览器
+#   scripts/scorpio_console.sh --no-open    # 只启动服务
+#   scripts/scorpio_console.sh --port 8091
+#
+# 控制台只调用既有脚本的白名单动作；遥控通过车端 web_teleop 转发，不直接发布 /cmd_vel。
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+HOST="${SCORPIO_CONSOLE_HOST:-127.0.0.1}"
+PORT="${SCORPIO_CONSOLE_PORT:-8091}"
+OPEN="auto"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --host) shift; HOST="${1:-127.0.0.1}" ;;
+    --port) shift; PORT="${1:-8091}" ;;
+    --open) OPEN=1 ;;
+    --no-open) OPEN=0 ;;
+    -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "未知参数: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "需要 python3" >&2
+  exit 1
+fi
+if [ ! -f "$ROOT/console/server.py" ]; then
+  echo "缺少 console/server.py" >&2
+  exit 1
+fi
+
+OPEN_ARGS=()
+if [ "$OPEN" = "1" ]; then
+  OPEN_ARGS+=(--open)
+elif [ "$OPEN" = "auto" ] && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
+  OPEN_ARGS+=(--open)
+fi
+
+echo "Scorpio 控制台: http://${HOST}:${PORT}/"
+echo "本组说明: http://${HOST}:${PORT}/api/docs/old"
+echo "按 Ctrl-C 停止。"
+exec python3 "$ROOT/console/server.py" --host "$HOST" --port "$PORT" "${OPEN_ARGS[@]}"

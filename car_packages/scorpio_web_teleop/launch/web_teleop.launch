@@ -1,0 +1,21 @@
+<launch>
+  <arg name="port" default="8180"/>
+  <arg name="bind_host" default="127.0.0.1"/>
+  <arg name="max_linear" default="0.25"/>
+  <arg name="max_angular" default="0.8"/>
+  <arg name="accel_linear" default="0.5"/>
+  <arg name="accel_angular" default="1.5"/>
+  <arg name="command_timeout" default="0.5"/>
+  <arg name="auto_save_interval" default="0"/>
+
+  <node pkg="scorpio_web_teleop" type="web_teleop.py" name="web_teleop" output="screen">
+    <param name="port" value="$(arg port)"/>
+    <param name="bind_host" value="$(arg bind_host)"/>
+    <param name="max_linear" value="$(arg max_linear)"/>
+    <param name="max_angular" value="$(arg max_angular)"/>
+    <param name="accel_linear" value="$(arg accel_linear)"/>
+    <param name="accel_angular" value="$(arg accel_angular)"/>
+    <param name="command_timeout" value="$(arg command_timeout)"/>
+    <param name="auto_save_interval" value="$(arg auto_save_interval)"/>
+  </node>
+</launch>

@@ -1,0 +1,95 @@
+<launch>
+  <!--
+    4x4 场地导航节点：只启动 map_server + AMCL + move_base(TEB)
+    底盘/G6/web/roscore 由 scorpio_stack 常驻，不在这里重启。
+    - 不启动 GMapping，避免和 AMCL 抢 map->odom
+    - driver_bringup laser_enable:=false，G6 使用专用 launch，避免重复静态 TF
+    - 不在车端开 RViz；本机用 catkin_ws/scorpio_navigation.rviz
+    - 不发送 /cmd_vel 的测试动作；move_base 是唯一导航速度源
+  -->
+  <arg name="map_yaml" default="$(env HOME)/xsysuise_racing/run/maps/competition/map.yaml"/>
+  <arg name="model_red" default="false"/>
+  <arg name="hall_encoder" default="false"/>
+  <arg name="init_x" default="0.0"/>
+  <arg name="init_y" default="0.0"/>
+  <arg name="init_a" default="0.0"/>
+  <arg name="use_rviz" default="false"/>
+
+  <node name="map_server" pkg="map_server" type="map_server" args="$(arg map_yaml)"/>
+
+  <node pkg="amcl" type="amcl" name="amcl" output="screen">
+    <param name="use_map_topic" value="true"/>
+    <param name="first_map_only" value="true"/>
+    <param name="tf_broadcast" value="true"/>
+    <param name="odom_frame_id" value="odom"/>
+    <param name="global_frame_id" value="map"/>
+    <param name="base_frame_id" value="base_footprint"/>
+    <param name="scan_topic" value="scan"/>
+    <param name="odom_model_type" value="diff"/>
+    <param name="transform_tolerance" value="0.8"/>
+    <param name="gui_publish_rate" value="10.0"/>
+    <param name="laser_max_beams" value="90"/>
+    <param name="laser_max_range" value="6.0"/>
+    <param name="laser_min_range" value="0.15"/>
+    <param name="laser_model_type" value="likelihood_field"/>
+    <param name="laser_sigma_hit" value="0.12"/>
+    <param name="laser_likelihood_max_dist" value="1.0"/>
+    <param name="laser_z_hit" value="0.5"/>
+    <param name="laser_z_rand" value="0.5"/>
+    <param name="min_particles" value="500"/>
+    <param name="max_particles" value="3000"/>
+    <param name="kld_err" value="0.05"/>
+    <param name="kld_z" value="0.99"/>
+    <param name="update_min_d" value="0.1"/>
+    <param name="update_min_a" value="0.1"/>
+    <param name="resample_interval" value="1"/>
+    <param name="recovery_alpha_slow" value="0.001"/>
+    <param name="recovery_alpha_fast" value="0.1"/>
+    <param name="save_pose_rate" value="-1"/>
+    <param name="initial_pose_x" value="$(arg init_x)"/>
+    <param name="initial_pose_y" value="$(arg init_y)"/>
+    <param name="initial_pose_a" value="$(arg init_a)"/>
+    <param name="initial_cov_xx" value="25.0"/>
+    <param name="initial_cov_yy" value="25.0"/>
+    <param name="initial_cov_aa" value="6.28"/>
+  </node>
+
+  <node pkg="move_base" type="move_base" respawn="false" name="move_base" output="screen">
+    <rosparam file="$(find scorpio_navigation)/launch/param/local_costmap_params.yaml" command="load"/>
+    <rosparam file="$(find scorpio_navigation)/launch/param/global_costmap_params.yaml" command="load"/>
+    <rosparam file="$(find scorpio_navigation)/launch/param/move_base_params.yaml" command="load"/>
+    <rosparam file="$(find scorpio_navigation)/launch/param/teb_local_planner_params.yaml" command="load"/>
+    <rosparam file="$(find scorpio_navigation)/launch/param/costmap_common_params.yaml" command="load" ns="global_costmap"/>
+    <rosparam file="$(find scorpio_navigation)/launch/param/costmap_common_params.yaml" command="load" ns="local_costmap"/>
+    <param name="base_local_planner" value="teb_local_planner/TebLocalPlannerROS"/>
+    <param name="controller_frequency" value="10.0"/>
+    <param name="controller_patience" value="15.0"/>
+    <param name="planner_patience" value="5.0"/>
+    <param name="planner_frequency" value="1.0"/>
+    <param name="oscillation_timeout" value="15.0"/>
+    <param name="oscillation_distance" value="0.5"/>
+    <remap from="/odom" to="/odometry/filtered"/>
+
+    <!-- 4x4 场地/慢速覆盖，避免默认 TEB 0.4 m/s 太快 -->
+    <param name="TebLocalPlannerROS/max_vel_x" value="0.20"/>
+    <param name="TebLocalPlannerROS/max_vel_x_backwards" value="0.15"/>
+    <param name="TebLocalPlannerROS/max_vel_theta" value="0.80"/>
+    <param name="TebLocalPlannerROS/acc_lim_x" value="0.50"/>
+    <param name="TebLocalPlannerROS/acc_lim_theta" value="1.50"/>
+    <param name="TebLocalPlannerROS/min_turning_radius" value="0.25"/>
+    <param name="TebLocalPlannerROS/min_obstacle_dist" value="0.20"/>
+    <param name="TebLocalPlannerROS/inflation_dist" value="0.35"/>
+    <param name="TebLocalPlannerROS/xy_goal_tolerance" value="0.15"/>
+    <param name="TebLocalPlannerROS/yaw_goal_tolerance" value="0.30"/>
+    <param name="TebLocalPlannerROS/weight_kinematics_turning_radius" value="30.0"/>
+
+    <param name="global_costmap/transform_tolerance" value="1.0"/>
+    <param name="local_costmap/transform_tolerance" value="1.0"/>
+    <param name="local_costmap/global_frame" value="odom"/>
+    <param name="local_costmap/width" value="4.5"/>
+    <param name="local_costmap/height" value="4.5"/>
+    <param name="local_costmap/inflation_layer/inflation_radius" value="0.25"/>
+    <param name="global_costmap/inflation_layer/inflation_radius" value="0.30"/>
+  </node>
+
+</launch>

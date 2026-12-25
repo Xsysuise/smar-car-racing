@@ -1,1 +1,48 @@
 # smar-car-racing
+
+天蝎座小车的 ROS Noetic 竞赛工程。包含 SSH 控制台、键盘遥控、G6 雷达、建图与定位导航启动文件、实验记录和离线地图检查。当前版本用于准备和验证独立环境，尚未实现整圈自动调度。
+
+## 本机
+
+需要 Python 3、Pillow、PyYAML、OpenSSH、Git。使用已登记主机指纹的车端 SSH 账号和本机专用密钥。不要把凭据写进源码。
+
+```bash
+python3 -m unittest discover -s tests
+export SCORPIO_IP='<车端 IPv4 地址>'
+bash scripts/scorpio_console.sh --no-open
+```
+
+打开 http://127.0.0.1:8091/ 。不配置地址时仅查看本地信息。控制台只通过 SSH 访问本组回环服务。保留键盘遥控、地图预览、实验查看和离线检查。旧版的一键部署、网络切换、按进程名停止节点等入口未迁入，避免修改共享环境。键盘 STOP 只针对遥控，不能取消导航目标。
+
+比赛地图不公开。把自备的期末地图放到 `competition/map/map.yaml`、`competition/map/map.pgm`，保持 YAML 中的相对图像引用，再运行 `python3 competition/check_map.py`。此检查针对指定地图，只评估静态四邻域连通性，不生成运动指令。
+
+## 独立部署
+
+从干净的本机 main 分支执行 `bash scripts/sync_car.sh`。脚本将本组提交推送到车端专用裸仓库，仅允许快进更新。车端有未提交修改、出现分叉或未处于 main 时先核对差异。脚本不启动 ROS，不需要在车上保存 GitHub 令牌。可在车端另建分支提交试验，再从本机通过 SSH 获取和评审。
+
+进入车端后执行以下构建与检查命令。
+
+```bash
+cd ~/xsysuise_racing/repo
+bash scripts/build_car.sh
+source scripts/team_env.bash
+rospack find scorpio_web_teleop
+rospack find scorpio_navigation
+```
+
+| 车端位置 | 用途 |
+| --- | --- |
+| ~/xsysuise_racing/git/team.git | 本组 Git 接收端 |
+| ~/xsysuise_racing/repo | 本组源码，origin 指向本机车端裸仓库，github 指向公开仓库 |
+| ~/xsysuise_racing/catkin_ws | 原厂源码、编译缓存和链接到本组仓库的 ROS 包 |
+| ~/xsysuise_racing/run | ROS 缓存、日志、地图、实验、调试记录 |
+
+构建要求车上已有平台仓库及 ROS Noetic 依赖。首次只从平台固定提交 `0703d212d97256c266e453cdce4f42141b539ee2` 提取指定包，另核验底盘校准文件。平台与硬件配置保留在设备上。导航的地图路径为 `~/xsysuise_racing/run/maps/competition/map.yaml`，须另行提供，缺失时不选择共享地图。
+
+本组 ROS master 使用 127.0.0.1:11321，遥控使用 127.0.0.1:8180。仅在专用终端加载环境，不改全局 shell 配置。路径和端口隔离不能独占物理设备，同一 Linux 账号也无法提供账号间的私密性。实车操作前确认设备已交接，避免重复打开串口、激光雷达或相机。构建后默认保持未启动，定位、避障和车身参数需场地验证。
+
+## 维护
+
+- `console/` 保存控制台前后端，`car_packages/scorpio_web_teleop/` 保存车端 ROS 包。
+- `scripts/` 保存部署、编译、环境加载与实验报告工具。
+- 本地实测数据、凭据、课程材料、第三方工作区与编译产物不纳入仓库。原厂程序按其自身许可分发。本组遥控包保留原有 MIT 声明。

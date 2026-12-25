@@ -1,0 +1,11 @@
+<launch>
+  <!-- 常驻底盘 + G6；建图/导航阶段切换时不重启底盘，不重启 roscore -->
+  <arg name="model_red" default="false"/>
+  <arg name="hall_encoder" default="false"/>
+  <include file="$(find scorpio_bringup)/launch/driver_bringup.launch">
+    <arg name="model_red" value="$(arg model_red)"/>
+    <arg name="hall_encoder" value="$(arg hall_encoder)"/>
+    <arg name="laser_enable" value="false"/>
+  </include>
+  <include file="$(find scorpio_web_teleop)/launch/g6_lidar.launch"/>
+</launch>

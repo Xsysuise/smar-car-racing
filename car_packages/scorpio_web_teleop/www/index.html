@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Scorpio 建图遥控</title>
+<style>
+  :root{
+    --bg:#070b14;
+    --panel:#0e1729;
+    --panel2:#121f37;
+    --line:rgba(120,160,220,.16);
+    --line2:rgba(120,180,255,.30);
+    --text:#e8eefc;
+    --muted:#93a4c4;
+    --dim:#66789a;
+    --cyan:#4cc9f0;
+    --teal:#2ec4b6;
+    --green:#3ddc97;
+    --amber:#ffb703;
+    --red:#ff5d6c;
+    --pink:#f72585;
+    --radius:16px;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0;color:var(--text);
+    background:
+      radial-gradient(900px 500px at 15% -10%,rgba(76,201,240,.14),transparent 60%),
+      radial-gradient(700px 400px at 90% 0%,rgba(247,37,133,.10),transparent 60%),
+      var(--bg);
+    font-family:"Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,-apple-system,sans-serif;
+    line-height:1.6;-webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:1120px;margin:0 auto;padding:24px 20px 40px}
+  header{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:14px}
+  .eyebrow{font-size:.72rem;letter-spacing:.16em;text-transform:uppercase;color:var(--teal);margin-bottom:4px}
+  h1{font-size:clamp(1.5rem,3vw,2.2rem);margin:0;letter-spacing:-.02em}
+  h1 span{color:var(--cyan)}
+  .sub{color:var(--muted);font-size:.88rem;margin:4px 0 0}
+  .status-pill{
+    display:inline-flex;align-items:center;gap:8px;white-space:nowrap;
+    padding:7px 12px;border:1px solid var(--line2);border-radius:999px;
+    background:rgba(7,11,20,.7);font-size:.78rem;font-weight:700;color:var(--muted);
+  }
+  .status-pill::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--dim)}
+  .status-pill.on{color:#c9ffe6;border-color:rgba(61,220,151,.45)}
+  .status-pill.on::before{background:var(--green);box-shadow:0 0 10px var(--green)}
+  .status-pill.warn{color:#ffe0a8;border-color:rgba(255,183,3,.45)}
+  .status-pill.warn::before{background:var(--amber);box-shadow:0 0 10px var(--amber)}
+  .status-pill.bad{color:#ffc3cc;border-color:rgba(255,93,108,.45)}
+  .status-pill.bad::before{background:var(--red);box-shadow:0 0 10px var(--red)}
+  .notice{
+    border-left:3px solid var(--amber);background:rgba(255,183,3,.07);
+    color:#ffe2ae;font-size:.84rem;padding:10px 13px;border-radius:0 10px 10px 0;margin-bottom:18px;
+  }
+  .grid{display:grid;grid-template-columns:1.25fr .75fr;gap:16px;align-items:start}
+  .card{
+    background:linear-gradient(180deg,rgba(18,31,55,.78),rgba(10,17,32,.78));
+    border:1px solid var(--line);border-radius:var(--radius);padding:18px;
+  }
+  .card h2{font-size:1rem;margin:0 0 14px;display:flex;align-items:center;gap:8px}
+  .card h2 .dot{width:7px;height:7px;border-radius:50%;background:var(--cyan)}
+  .speed-row{margin-bottom:14px}
+  .speed-head{display:flex;justify-content:space-between;gap:10px;font-size:.82rem;color:var(--muted);margin-bottom:4px}
+  .speed-head b{color:var(--text);font-variant-numeric:tabular-nums}
+  input[type=range]{width:100%;accent-color:var(--cyan);height:20px;margin:0}
+  .speed-sub{display:flex;justify-content:space-between;font-size:.7rem;color:var(--dim);margin-top:-2px}
+  .actions{display:flex;flex-wrap:wrap;gap:9px;margin:16px 0}
+  .btn{
+    appearance:none;border:1px solid var(--line2);background:rgba(255,255,255,.04);
+    color:var(--text);border-radius:10px;padding:10px 14px;font-size:.85rem;font-weight:700;
+    cursor:pointer;font-family:inherit;transition:.15s;
+  }
+  .btn:hover{background:rgba(255,255,255,.08)}
+  .btn:active{transform:translateY(1px)}
+  .btn.enable{background:linear-gradient(180deg,rgba(61,220,151,.22),rgba(61,220,151,.10));border-color:rgba(61,220,151,.45);color:#d6ffea}
+  .btn.enable.on{background:linear-gradient(180deg,rgba(255,183,3,.24),rgba(255,183,3,.10));border-color:rgba(255,183,3,.5);color:#ffe2ae}
+  .btn.stop{background:linear-gradient(180deg,rgba(255,93,108,.26),rgba(255,93,108,.12));border-color:rgba(255,93,108,.5);color:#ffd3d8;min-width:110px}
+  .btn.save{background:linear-gradient(180deg,rgba(76,201,240,.18),rgba(76,201,240,.08));border-color:rgba(76,201,240,.4);color:#d8f6ff}
+  .btn:disabled{opacity:.45;cursor:not-allowed}
+  .metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:8px}
+  .metric{background:rgba(255,255,255,.028);border:1px solid var(--line);border-radius:11px;padding:9px 10px}
+  .metric .k{font-size:.66rem;color:var(--dim);text-transform:uppercase;letter-spacing:.04em}
+  .metric .v{font-size:1.02rem;font-weight:800;font-variant-numeric:tabular-nums;margin-top:1px}
+  .metric .v small{font-size:.68rem;font-weight:500;color:var(--muted)}
+  .keypad{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;max-width:330px;margin:16px auto 6px}
+  .key{
+    border:1px solid var(--line2);border-bottom-width:3px;border-radius:9px;
+    background:rgba(255,255,255,.035);padding:11px 8px;text-align:center;cursor:pointer;
+    user-select:none;touch-action:none;transition:.08s;
+  }
+  .key b{display:block;font-size:1rem;line-height:1;font-family:var(--mono)}
+  .key span{display:block;font-size:.66rem;color:var(--dim);margin-top:3px}
+  .key.active{background:rgba(76,201,240,.22);border-color:var(--cyan);transform:translateY(1px);box-shadow:0 0 16px rgba(76,201,240,.18)}
+  .key.empty{visibility:hidden}
+  .hint{font-size:.76rem;color:var(--dim);text-align:center;margin-top:8px}
+  .hint b{color:var(--muted)}
+  .side{display:grid;gap:12px}
+  .kv{display:flex;justify-content:space-between;gap:10px;font-size:.8rem;color:var(--muted);padding:6px 0;border-bottom:1px dashed rgba(120,160,220,.09)}
+  .kv:last-child{border-bottom:0}
+  .kv b{color:var(--text);font-variant-numeric:tabular-nums;text-align:right;word-break:break-all}
+  .ok{color:var(--green)!important}
+  .bad{color:var(--red)!important}
+  .warn{color:var(--amber)!important}
+  .log{height:190px;overflow:auto;background:#060a13;border:1px solid var(--line);border-radius:10px;padding:8px 10px;font-family:var(--mono);font-size:.7rem;color:var(--muted);margin-top:12px}
+  .log div{padding:2px 0;border-bottom:1px dashed rgba(120,160,220,.07)}
+  .log div:last-child{border-bottom:0}
+  .log .t{color:var(--dim)}
+  .log .ok{color:#a9ffd4}
+  .log .bad{color:#ffb3bf}
+  .log .warn{color:#ffdda2}
+  .save-path{font-family:var(--mono);font-size:.68rem;color:var(--dim);word-break:break-all;margin-top:6px;min-height:1.2em}
+  footer{color:var(--dim);font-size:.72rem;text-align:center;margin-top:22px}
+  @media (max-width:820px){
+    .grid{grid-template-columns:1fr}
+    .metrics{grid-template-columns:repeat(2,1fr)}
+    header{flex-direction:column}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <div class="eyebrow">Scorpio · Web Teleop</div>
+      <h1>建图<span>遥控台</span></h1>
+      <p class="sub">键盘 WASD 控制，滑条调速；硬限速 + 失焦自动停车。4×4 场地建图建议 0.10–0.15 m/s。</p>
+    </div>
+    <div id="pill" class="status-pill">未使能</div>
+  </header>
+
+  <div class="notice">
+    <b>安全：</b>先确认场地无人、车轮/围栏安全，再点“使能”。松开按键、切出页面、关闭页面都会自动停车；大号 STOP 随时可用。
+  </div>
+
+  <div class="grid">
+    <section class="card">
+      <h2><span class="dot"></span>速度与使能</h2>
+
+      <div class="speed-row">
+        <div class="speed-head">
+          <span>线速度上限</span>
+          <b id="linearVal">0.12 m/s</b>
+        </div>
+        <input id="linear" type="range" min="0.02" max="0.25" step="0.01" value="0.12">
+        <div class="speed-sub"><span>0.02</span><span>硬上限 0.25 m/s</span></div>
+      </div>
+
+      <div class="speed-row">
+        <div class="speed-head">
+          <span>角速度上限</span>
+          <b id="angularVal">0.40 rad/s</b>
+        </div>
+        <input id="angular" type="range" min="0.10" max="0.80" step="0.05" value="0.40">
+        <div class="speed-sub"><span>0.10</span><span>硬上限 0.80 rad/s</span></div>
+      </div>
+
+      <div class="actions">
+        <button id="enableBtn" class="btn enable" type="button">使能</button>
+        <button id="stopBtn" class="btn stop" type="button">STOP</button>
+        <button id="saveBtn" class="btn save" type="button">保存地图</button>
+      </div>
+
+      <div class="metrics">
+        <div class="metric"><div class="k">当前线速度</div><div class="v" id="curLinear">0.00 <small>m/s</small></div></div>
+        <div class="metric"><div class="k">当前角速度</div><div class="v" id="curAngular">0.00 <small>rad/s</small></div></div>
+        <div class="metric"><div class="k">目标线速度</div><div class="v" id="tgtLinear">0.00 <small>m/s</small></div></div>
+        <div class="metric"><div class="k">目标角速度</div><div class="v" id="tgtAngular">0.00 <small>rad/s</small></div></div>
+        <div class="metric"><div class="k">底盘</div><div class="v" id="baseState">—</div></div>
+        <div class="metric"><div class="k">ROS</div><div class="v" id="rosState">—</div></div>
+      </div>
+
+      <div class="keypad" id="keypad">
+        <div class="key" data-key="q"><b>Q</b><span>左前</span></div>
+        <div class="key" data-key="w"><b>W</b><span>前进</span></div>
+        <div class="key" data-key="e"><b>E</b><span>右前</span></div>
+        <div class="key" data-key="a"><b>A</b><span>左转</span></div>
+        <div class="key empty"></div>
+        <div class="key" data-key="d"><b>D</b><span>右转</span></div>
+        <div class="key" data-key="z"><b>Z</b><span>左后</span></div>
+        <div class="key" data-key="s"><b>S</b><span>后退</span></div>
+        <div class="key" data-key="c"><b>C</b><span>右后</span></div>
+      </div>
+      <div class="hint">点击页面空白处获取键盘焦点；<b>W/S</b> 前后，<b>A/D</b> 转向，<b>Q/E/Z/C</b> 斜向。也可用鼠标/触摸按住按键。</div>
+    </section>
+
+    <aside class="side">
+      <div class="card">
+        <h2><span class="dot"></span>状态</h2>
+        <div class="kv"><span>使能</span><b id="enabledState">未使能</b></div>
+        <div class="kv"><span>网页命令</span><b id="cmdState">—</b></div>
+        <div class="kv"><span>地图保存</span><b id="saveState">idle</b></div>
+        <div class="kv"><span>保存路径</span><b id="savePath" class="save-path">—</b></div>
+        <div class="log" id="log"></div>
+      </div>
+      <div class="card">
+        <h2><span class="dot"></span>限速逻辑</h2>
+        <p style="color:var(--muted);font-size:.8rem;margin:0 0 8px">
+          服务端硬限速 <b style="color:var(--text)">0.25 m/s / 0.8 rad/s</b>，客户端滑条不能突破；
+          服务端再做 <b style="color:var(--text)">0.5 m/s² / 1.5 rad/s²</b> 加速度平滑。
+        </p>
+        <p style="color:var(--muted);font-size:.8rem;margin:0">
+          0.5 s 没收到网页命令、页面失焦或关闭 -> 自动发零速。建议建图时线速度 0.10–0.15 m/s，角速度 0.3–0.5 rad/s。
+        </p>
+      </div>
+    </aside>
+  </div>
+
+  <footer>Scorpio Web Teleop · ROS Noetic · /cmd_vel · 页面由车端 8180 提供</footer>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+  const state = {
+    enabled: false,
+    keys: new Set(),
+    linear: 0.12,
+    angular: 0.40,
+    maxLinear: 0.25,
+    maxAngular: 0.80,
+    lastState: null,
+    enabledAt: 0,
+    sendTimer: null,
+    pollTimer: null,
+    saving: false,
+  };
+
+  const KEY_SET = new Set(['w','a','s','d','q','e','z','c']);
+
+  function log(msg, cls = '') {
+    const el = $('log');
+    const t = new Date().toLocaleTimeString('zh-CN', {hour12:false});
+    const div = document.createElement('div');
+    div.innerHTML = `<span class="t">[${t}]</span> <span class="${cls}">${msg}</span>`;
+    el.appendChild(div);
+    while (el.children.length > 80) el.removeChild(el.firstChild);
+    el.scrollTop = el.scrollHeight;
+  }
+
+  function setPill(text, cls) {
+    const pill = $('pill');
+    pill.textContent = text;
+    pill.className = 'status-pill ' + (cls || '');
+  }
+
+  function updateSpeedLabels() {
+    $('linearVal').textContent = state.linear.toFixed(2) + ' m/s';
+    $('angularVal').textContent = state.angular.toFixed(2) + ' rad/s';
+  }
+
+  function updateKeyHighlight() {
+    document.querySelectorAll('.key[data-key]').forEach((el) => {
+      el.classList.toggle('active', state.keys.has(el.dataset.key));
+    });
+  }
+
+  function applyMaxFromState(s) {
+    if (!s) return;
+    if (typeof s.max_linear === 'number' && s.max_linear > 0) {
+      state.maxLinear = s.max_linear;
+      $('linear').max = String(s.max_linear);
+    }
+    if (typeof s.max_angular === 'number' && s.max_angular > 0) {
+      state.maxAngular = s.max_angular;
+      $('angular').max = String(s.max_angular);
+    }
+    if (state.linear > state.maxLinear) state.linear = state.maxLinear;
+    if (state.angular > state.maxAngular) state.angular = state.maxAngular;
+    $('linear').value = String(state.linear);
+    $('angular').value = String(state.angular);
+    updateSpeedLabels();
+  }
+
+  async function postJson(url, obj) {
+    return fetch(url, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(obj || {}),
+      cache: 'no-store',
+    });
+  }
+
+  function computeCommand() {
+    let lin = 0;
+    let ang = 0;
+    if (state.keys.has('w') || state.keys.has('q') || state.keys.has('e')) lin += 1;
+    if (state.keys.has('s') || state.keys.has('z') || state.keys.has('c')) lin -= 1;
+    if (state.keys.has('a') || state.keys.has('q') || state.keys.has('z')) ang += 1;
+    if (state.keys.has('d') || state.keys.has('e') || state.keys.has('c')) ang -= 1;
+    return {linear: lin * state.linear, angular: ang * state.angular};
+  }
+
+  async function sendCommand() {
+    if (!state.enabled) return;
+    const cmd = computeCommand();
+    try {
+      const res = await postJson('/api/cmd', {
+        linear: cmd.linear,
+        angular: cmd.angular,
+        active: true,
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      renderState(data);
+    } catch (err) {
+      log('发送失败：' + err.message + '（检查车端 8180/网络）', 'bad');
+    }
+  }
+
+  function renderState(s) {
+    if (!s) return;
+    state.lastState = s;
+    applyMaxFromState(s);
+
+    $('curLinear').innerHTML = Number(s.linear).toFixed(2) + ' <small>m/s</small>';
+    $('curAngular').innerHTML = Number(s.angular).toFixed(2) + ' <small>rad/s</small>';
+    $('tgtLinear').innerHTML = Number(s.target_linear).toFixed(2) + ' <small>m/s</small>';
+    $('tgtAngular').innerHTML = Number(s.target_angular).toFixed(2) + ' <small>rad/s</small>';
+
+    $('baseState').textContent = s.base_connected ? '已连接' : '等待';
+    $('baseState').className = 'v ' + (s.base_connected ? 'ok' : 'warn');
+    $('rosState').textContent = s.ros_ok ? '正常' : '断开';
+    $('rosState').className = 'v ' + (s.ros_ok ? 'ok' : 'bad');
+
+    $('enabledState').textContent = s.enabled ? '已使能' : '未使能';
+    $('enabledState').className = s.enabled ? 'ok' : 'warn';
+    $('cmdState').textContent = s.enabled ? '接收中' : '未接收';
+    $('cmdState').className = s.enabled ? 'ok' : 'warn';
+
+    $('saveState').textContent = s.save_status || 'idle';
+    $('saveState').className = s.save_status === 'saved' ? 'ok' : (String(s.save_status).startsWith('error') ? 'bad' : 'warn');
+    $('savePath').textContent = s.last_save || '—';
+    state.saving = !!s.saving;
+    $('saveBtn').disabled = state.saving;
+
+    if (!s.enabled && state.enabled && (Date.now() - state.enabledAt > 800)) {
+      state.enabled = false;
+      state.enabledAt = 0;
+      state.keys.clear();
+      updateKeyHighlight();
+      $('enableBtn').textContent = '使能';
+      $('enableBtn').classList.remove('on');
+      log('车端已自动停车（超时/停止）', 'warn');
+    }
+
+    if (s.enabled) {
+      setPill('已使能 · 小心操作', 'on');
+    } else if (!s.base_connected) {
+      setPill('等待底盘连接', 'warn');
+    } else {
+      setPill('未使能', '');
+    }
+  }
+
+  async function pollState() {
+    try {
+      const res = await fetch('/api/state', {cache: 'no-store'});
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      renderState(await res.json());
+    } catch (err) {
+      setPill('无法连接车端', 'bad');
+      $('baseState').textContent = '—';
+      $('baseState').className = 'v bad';
+      $('rosState').textContent = '—';
+      $('rosState').className = 'v bad';
+    }
+  }
+
+  async function setEnabled(on) {
+    state.enabled = on;
+    state.enabledAt = on ? Date.now() : 0;
+    if (!on) {
+      state.keys.clear();
+      updateKeyHighlight();
+      try { await postJson('/api/stop', {}); } catch (e) { /* ignore */ }
+      log('已停车 / 取消使能', 'warn');
+    } else {
+      document.body.focus();
+      log('已使能：按住 W/A/S/D 或 Q/E/Z/C 控制；松开即停。', 'ok');
+    }
+    $('enableBtn').textContent = on ? '已使能（点击停车）' : '使能';
+    $('enableBtn').classList.toggle('on', on);
+    setPill(on ? '已使能 · 小心操作' : '未使能', on ? 'on' : '');
+  }
+
+  async function stopNow(reason) {
+    state.enabled = false;
+    state.enabledAt = 0;
+    state.keys.clear();
+    updateKeyHighlight();
+    $('enableBtn').textContent = '使能';
+    $('enableBtn').classList.remove('on');
+    setPill('已停车', 'warn');
+    try { await postJson('/api/stop', {}); } catch (e) { /* ignore */ }
+    if (reason) log(reason, 'warn');
+  }
+
+  async function saveMap() {
+    if (state.saving) return;
+    state.saving = true;
+    $('saveBtn').disabled = true;
+    log('请求保存地图（map_saver）…', 'warn');
+    try {
+      const res = await postJson('/api/save_map', {});
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      log('已提交保存，等待车端 map_saver 完成…', 'warn');
+    } catch (err) {
+      state.saving = false;
+      $('saveBtn').disabled = false;
+      log('保存请求失败：' + err.message, 'bad');
+    }
+  }
+
+  function addKey(k) {
+    if (!KEY_SET.has(k)) return;
+    if (!state.enabled) {
+      log('请先点“使能”', 'warn');
+      return;
+    }
+    state.keys.add(k);
+    updateKeyHighlight();
+  }
+
+  function removeKey(k) {
+    state.keys.delete(k);
+    updateKeyHighlight();
+  }
+
+  $('linear').addEventListener('input', (e) => {
+    state.linear = parseFloat(e.target.value);
+    updateSpeedLabels();
+  });
+
+  $('angular').addEventListener('input', (e) => {
+    state.angular = parseFloat(e.target.value);
+    updateSpeedLabels();
+  });
+
+  $('enableBtn').addEventListener('click', () => setEnabled(!state.enabled));
+  $('stopBtn').addEventListener('click', () => stopNow('STOP 按钮：已停车'));
+  $('saveBtn').addEventListener('click', saveMap);
+
+  window.addEventListener('keydown', (e) => {
+    const k = (e.key || '').toLowerCase();
+    if (!KEY_SET.has(k)) return;
+    if (e.repeat) { e.preventDefault(); return; }
+    e.preventDefault();
+    addKey(k);
+  });
+
+  window.addEventListener('keyup', (e) => {
+    const k = (e.key || '').toLowerCase();
+    if (!KEY_SET.has(k)) return;
+    e.preventDefault();
+    removeKey(k);
+  });
+
+  document.querySelectorAll('.key[data-key]').forEach((el) => {
+    const k = el.dataset.key;
+    el.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      el.setPointerCapture(e.pointerId);
+      addKey(k);
+    });
+    el.addEventListener('pointerup', (e) => {
+      e.preventDefault();
+      removeKey(k);
+    });
+    el.addEventListener('pointercancel', () => removeKey(k));
+    el.addEventListener('pointerleave', () => removeKey(k));
+  });
+
+  window.addEventListener('blur', () => {
+    if (state.enabled) stopNow('页面失焦：自动停车');
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && state.enabled) stopNow('页面切到后台：自动停车');
+  });
+
+  window.addEventListener('beforeunload', () => {
+    try {
+      navigator.sendBeacon('/api/stop', new Blob([JSON.stringify({})], {type:'application/json'}));
+    } catch (e) { /* ignore */ }
+  });
+
+  // 初始
+  updateSpeedLabels();
+  updateKeyHighlight();
+  pollState();
+  state.sendTimer = setInterval(sendCommand, 100);
+  state.pollTimer = setInterval(pollState, 200);
+})();
+</script>
+</body>
+</html>

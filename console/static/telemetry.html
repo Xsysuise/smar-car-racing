@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>实车日志 · Scorpio</title>
+    <link rel="stylesheet" href="/static/race.css" />
+    <link rel="stylesheet" href="/static/telemetry.css" />
+    <script src="/static/telemetry.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <div class="shell bar">
+        <a class="brand" href="/"
+          ><svg viewBox="0 0 36 32" aria-hidden="true">
+            <path d="M11 3H35L30 11H15L13 14H29L20 29H0L5 21H16L18 18H2Z" fill="currentColor" /></svg
+          >SCORPIO</a
+        >
+        <span class="divider"></span>
+        <h1>实车日志</h1>
+        <span class="mode"><i></i>只读观测</span> <a class="tools" href="/">任务演练</a
+        ><a class="tools" href="/tools">设备与遥控</a>
+      </div>
+    </header>
+    <main class="shell">
+      <section class="control panel">
+        <label
+          >采集来源<select id="profile">
+            <option value="team">本组 ROS · 11321</option>
+            <option value="shared">共享 ROS · 11311</option>
+          </select></label
+        >
+        <div class="buttons">
+          <button id="capture" class="primary" disabled>开始采集</button
+          ><button id="stop" class="danger" disabled>停止采集</button
+          ><button id="pull" disabled>仅补传</button>
+        </div>
+        <div class="network">
+          <strong id="connection" role="status">正在读取日志状态</strong>
+          <div id="sync"></div>
+        </div>
+      </section>
+      <div id="notice" role="alert" hidden></div>
+      <section class="panel selection">
+        <div class="pick">
+          <label for="session">记录轮次</label
+          ><select id="session" aria-label="记录轮次">
+            <option value="">跟随最新</option>
+          </select>
+        </div>
+        <div class="caption" id="summary"></div>
+        <div class="downloads"><a id="csv" hidden>导出 CSV ↓</a><a id="jsonl" hidden>JSONL ↓</a></div>
+      </section>
+      <div class="plots">
+        <section class="panel">
+          <div class="panelHead">
+            <h2>运动速度</h2>
+            <span>m/s</span>
+          </div>
+          <div class="legend-row">
+            <span>实测 <b id="speed">—</b></span
+            ><span>指令 <b id="cmd_v">—</b></span>
+          </div>
+          <div id="motion"></div>
+        </section>
+        <section class="panel">
+          <div class="panelHead">
+            <h2>传感器频率</h2>
+            <span>近 5 秒 · Hz</span>
+          </div>
+          <div class="legend-row">
+            <span>激光 <b id="scan_hz">—</b></span
+            ><span>里程计 <b id="odom_hz">—</b></span
+            ><span>IMU <b id="imu_hz">—</b></span>
+          </div>
+          <div id="frequency"></div>
+        </section>
+      </div>
+      <section class="panel readings">
+        <div class="panelHead">
+          <h2 id="reading">采样快照</h2>
+          <span id="flags">等待数据</span>
+        </div>
+        <div class="readgrid" id="readgrid"></div>
+      </section>
+      <section class="panel table">
+        <div class="panelHead">
+          <h2>采样明细</h2>
+          <span>最近 120 条</span>
+          <label class="only"><input type="checkbox" id="warnings" /> 只看异常</label>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>车端时间</th>
+                <th>序号</th>
+                <th>实测 m/s</th>
+                <th>指令 m/s</th>
+                <th>激光 Hz</th>
+                <th>最大帧间隔 s</th>
+                <th>里程计 Hz</th>
+                <th>导航</th>
+                <th>异常标记</th>
+              </tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+      </section>
+      <footer>
+        <span>实车数据独立保存 · 缺测显示横线 · 采样时间按上海时区展示</span
+        ><span>1 秒采样 · 断线续记最多 10 分钟 · 重连自动补传</span>
+      </footer>
+    </main>
+  </body>
+</html>

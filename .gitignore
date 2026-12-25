@@ -33,3 +33,6 @@
 /.ros/
 /.vscode/
 /.idea/
+*.sqlite3
+*.sqlite3-*
+*.jsonl

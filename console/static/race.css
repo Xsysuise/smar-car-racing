@@ -695,3 +695,10 @@ footer {
     font-size: 21px;
   }
 }
+@media(max-width:440px){
+  .bar{gap:7px}
+  .tools{padding-left:6px}
+  .tools span{display:none}
+  .brand{font-size:12px;letter-spacing:1px}
+  .brand svg{width:20px}
+}

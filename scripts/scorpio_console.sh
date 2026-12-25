@@ -43,6 +43,7 @@ elif [ "$OPEN" = "auto" ] && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:
 fi
 
 echo "Scorpio 控制台: http://${HOST}:${PORT}/"
+echo "实车日志: http://${HOST}:${PORT}/telemetry"
 echo "设备与遥控: http://${HOST}:${PORT}/tools"
 echo "本组说明: http://${HOST}:${PORT}/api/docs/old"
 echo "按 Ctrl-C 停止。"

@@ -30,9 +30,11 @@ from urllib.parse import parse_qs, quote, urlparse
 ROOT = Path(__file__).resolve().parent.parent
 if __package__ in (None, ""):
     sys.path.insert(0, str(ROOT))
-from console import race
+from console import race, exchange
+from telemetry.storage import PC_LIMIT, valid_id
 
 DESK = race.Desk()
+EXCHANGE = None
 CONSOLE = Path(__file__).resolve().parent
 STATIC = CONSOLE / "static"
 JOBS = CONSOLE / "jobs"
@@ -734,7 +736,7 @@ def safe_map_name(name):
 def pgm_size(path):
     try:
         with open(path, "rb") as f:
-            magic = f.readline().strip()
+            f.readline()  # PGM magic line
             line = f.readline()
             while line.startswith(b"#"):
                 line = f.readline()
@@ -859,6 +861,32 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         qs = parse_qs(parsed.query)
+        if path == "/api/telemetry":
+            return self._json(EXCHANGE.status())
+        if path == "/api/telemetry/history":
+            session = qs.get("session", [None])[0]
+            if session is not None and not valid_id(session):
+                return self._json({"error":"轮次无效"}, 400)
+            store = EXCHANGE.store
+            return self._send(200, json.dumps(dict(sessions=store.sessions(), samples=store.recent(session)),
+                                              ensure_ascii=False, separators=(",",":")))
+        if path == "/api/telemetry/export":
+            session = qs.get("session", [""])[0]
+            fmt = qs.get("format", [""])[0]
+            if not valid_id(session) or fmt not in ("csv", "jsonl"):
+                return self._json({"error":"请指定有效轮次和格式"}, 400)
+            rows = EXCHANGE.store.recent(session, PC_LIMIT)
+            if not rows:
+                return self._json({"error":"本机没有该轮记录"}, 404)
+            data = exchange.export(rows, fmt).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv; charset=utf-8" if fmt=="csv" else "application/x-ndjson")
+            self.send_header("Content-Disposition", f'attachment; filename="scorpio-{session}.{fmt}"')
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if path == "/api/race/course":
             return self._send(200, json.dumps(race.geometry(), ensure_ascii=False, separators=(",", ":")))
         if path == "/api/race/state":
@@ -928,6 +956,8 @@ class Handler(BaseHTTPRequestHandler):
             ctype = {".css": "text/css", ".js": "application/javascript", ".svg": "image/svg+xml",
                      ".png": "image/png", ".html": "text/html"}.get(target.suffix, "application/octet-stream")
             return self._send(200, target.read_bytes(), ctype + "; charset=utf-8")
+        if path == "/telemetry":
+            return self._send(200, (STATIC/"telemetry.html").read_bytes(), "text/html; charset=utf-8")
         if path in ("/", "/index.html", "/tools", "/race"):
             target = STATIC / ("index.html" if path == "/tools" else "race.html")
             if target.exists():
@@ -943,7 +973,7 @@ class Handler(BaseHTTPRequestHandler):
                 or self.headers.get_content_type() != "application/json"):
             return self._json({"error": "expected local JSON request"}, 403)
         parsed = urlparse(self.path)
-        if parsed.path not in ("/api/race", "/api/action", "/api/teleop/cmd", "/api/teleop/stop", "/api/teleop/save_map"):
+        if parsed.path not in ("/api/telemetry", "/api/race", "/api/action", "/api/teleop/cmd", "/api/teleop/stop", "/api/teleop/save_map"):
             return self._json({"error": "not found"}, 404)
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -953,6 +983,9 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(body or "{}")
             if not isinstance(payload, dict):
                 raise ValueError("body must be object")
+            if parsed.path == "/api/telemetry":
+                EXCHANGE.command(payload)
+                return self._json(EXCHANGE.status(), 202)
             if parsed.path == "/api/race":
                 return self._json(DESK.command(payload))
             if parsed.path == "/api/teleop/cmd":
@@ -981,6 +1014,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    global EXCHANGE
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8091)
@@ -1006,6 +1040,12 @@ def main():
     except OSError as exc:
         print("无法监听 %s:%d：%s（换端口：--port 8091）" % (args.host, args.port, exc), file=sys.stderr)
         sys.exit(1)
+    settings = parse_env_file(CONFIG_FILE)
+    # A log-only address must never implicitly enable the teleop endpoints.
+    log_ip = (os.environ.get("SCORPIO_LOG_IP") or settings.get("SCORPIO_LOG_IP")
+              or os.environ.get("SCORPIO_IP") or settings.get("SCORPIO_IP"))
+    EXCHANGE = exchange.Exchange(ROOT/"run"/"telemetry", log_ip, ssh_run)
+    threading.Thread(target=EXCHANGE.loop, daemon=True, name="log-exchange").start()
     url = "http://%s:%d/" % (args.host, args.port)
     print("Scorpio console: %s" % url)
     if args.open:
@@ -1015,6 +1055,8 @@ def main():
     except KeyboardInterrupt:
         print("\nbye")
     finally:
+        EXCHANGE.shutdown.set()
+        EXCHANGE.wake.set()
         httpd.server_close()
 
 

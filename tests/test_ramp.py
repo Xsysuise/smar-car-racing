@@ -14,6 +14,10 @@ class RampTests(TestCase):
         for bay in "AB":
             entry, exit_ = course.course(bay)[1:3]
             self.assertAlmostEqual(entry.target.y - course.RAMP_LANE_Y, 0.21)
+            self.assertEqual(entry.target.x, course.REFERENCE[5].x)
+            self.assertEqual(exit_.target.x, course.REFERENCE[6].x)
+            midpoint = (course.REFERENCE[5].y + course.REFERENCE[6].y) / 2
+            self.assertLess(abs(entry.target.y - midpoint), 0.012)
             self.assertLess(entry.target.y, course.START.y)
             self.assertEqual(entry.target.y, exit_.target.y)
             self.assertGreater(entry.target.x, exit_.target.x)

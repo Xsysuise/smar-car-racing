@@ -10,13 +10,13 @@ import time
 from pathlib import Path
 
 from .bag import load_bag
+from .kinematics import CENTER, REAR, REAR_OFFSET, center_odometry
 from .lag import estimate_lag
 from .scenarios import scenarios
 from .score import health, reference, score
 from .sensors import incremental, prepare
 
 MASTER = "http://127.0.0.1:11341"
-BASE = "base_footprint"
 START = 0.21
 
 
@@ -38,7 +38,7 @@ def measurement(obs):
     stamp = rospy.Time.from_sec(START + obs["t"])
     if obs["kind"] == "imu":
         msg = Imu()
-        msg.header.frame_id = BASE
+        msg.header.frame_id = REAR
         msg.orientation_covariance[0] = -1
         msg.linear_acceleration_covariance[0] = -1
         msg.angular_velocity.z = obs["w"]
@@ -48,7 +48,7 @@ def measurement(obs):
     else:
         msg = Odometry()
         msg.header.frame_id = "odom"
-        msg.child_frame_id = BASE
+        msg.child_frame_id = REAR
         msg.pose.pose.orientation.w = 1.0
         msg.twist.twist.linear.x = obs["v"]
         r = msg.twist.covariance
@@ -97,12 +97,20 @@ def play(events, duration, with_laser, process, delta):
         k: rospy.Publisher("/fusion/input/" + k, cls, queue_size=128)
         for k, cls in topics.items()
     }
+    # The EKFs integrate the no-slip point. Preserve the original public
+    # topics in the vehicle-centred frame and never broadcast an extra TF.
+    centres = {
+        k: rospy.Publisher(topic, Odometry, queue_size=64) for k, topic in outputs.items()
+    }
     tracks = {k: [] for k in outputs}
+    uncertainty = {k: [] for k in outputs}
     errors = []
 
     def receive(msg, key):
-        if msg.header.frame_id != "odom" or msg.child_frame_id != BASE:
-            errors.append("EKF 坐标系异常")
+        try:
+            msg = center_odometry(msg, zero_initial_center=True)
+        except ValueError as exc:
+            errors.append(str(exc))
             return
         q = msg.pose.pose.orientation
         x, y = msg.pose.pose.position.x, msg.pose.pose.position.y
@@ -113,10 +121,21 @@ def play(events, duration, with_laser, process, delta):
             return
         if tracks[key] and t == tracks[key][-1][0]:
             return
+        p = msg.pose.covariance
+        c, s = math.cos(yaw), math.sin(yaw)
+        lateral = s * s * p[0] - s * c * (p[1] + p[6]) + c * c * p[7]
+        if lateral < -1e-10 or p[35] < 0:
+            errors.append("EKF 位置或航向方差无效")
+            return
+        uncertainty[key].append([t, math.sqrt(max(0, lateral)), math.sqrt(p[35])])
+        centres[key].publish(msg)
         tracks[key].append([t, x, y, yaw])
 
     subs = [
-        rospy.Subscriber(topic, Odometry, receive, callback_args=k, queue_size=256)
+        rospy.Subscriber(
+            topic.replace("/fusion/", "/fusion/rear/"),
+            Odometry, receive, callback_args=k, queue_size=256,
+        )
         for k, topic in outputs.items()
     ]
     clock.publish(Clock(rospy.Time.from_sec(START - 0.2)))
@@ -162,13 +181,13 @@ def play(events, duration, with_laser, process, delta):
     for key, track in tracks.items():
         if not track or track[0][0] > 0.25 or len(track) < duration * 10:
             raise RuntimeError(f"{key} 频率过低或首帧超时")
-    return tracks
+    return tracks, uncertainty
 
 
 def run(name, path=None):
     guard()
     if path:
-        rows, meta = load_bag(path)
+        rows, meta = load_bag(path, require_encoder=name == "encoder")
         source = "bag"
     else:
         rows = scenarios()[name]
@@ -177,7 +196,10 @@ def run(name, path=None):
     events, stats = prepare(rows)
     with_laser = any(e["kind"] == "laser" for e in rows)
     delta = []
-    if source == "bag" or name == "speed_lag":
+    raw = stats["wheel_source"] == "encoder"
+    if raw and any(k.startswith("encoder_") for k in meta.get("dropped", {})):
+        stats["lost_encoder_interval"] = True
+    if not raw and (source == "bag" or name == "speed_lag"):
         delta, meta["delta_stats"] = prepare(incremental(rows))
         meta["delta_outages"] = health(delta, duration)
     cmd = [
@@ -191,7 +213,7 @@ def run(name, path=None):
     with open("/out/" + name + ".log", "w") as log:
         proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
         try:
-            tracks = play(events, duration, with_laser, proc, delta)
+            tracks, uncertainty = play(events, duration, with_laser, proc, delta)
         finally:
             if proc.poll() is None:
                 proc.send_signal(signal.SIGINT)
@@ -202,8 +224,11 @@ def run(name, path=None):
     if with_laser:
         tracks["laser"] = [[r["t"], *r["pose"]] for r in rows if r["kind"] == "laser"]
     gaps = health(events, duration)
-    metrics = {k: score(ref, track) for k, track in tracks.items()}
-    tracks["reference"] = ref
+    metrics = {}
+    if ref:
+        metrics = {k: score(ref, track) for k, track in tracks.items()}
+        tracks["reference"] = ref
+    meta.update(filter_frame=REAR, track_frame=CENTER, rear_offset_m=REAR_OFFSET)
     result = {
         "name": name,
         "source": source,
@@ -212,13 +237,19 @@ def run(name, path=None):
         "duration_s": duration,
         "tracks": tracks,
         "metrics": metrics,
+        "uncertainty_t_lateral_m_yaw_rad": uncertainty,
         "outages": gaps,
-        "continuous_inputs": not (gaps or meta.get("delta_outages")),
+        "continuous_inputs": not (
+            gaps or meta.get("delta_outages") or stats["lost_encoder_interval"]
+        ),
         "autonomous_allowed": False,
     }
     Path("/out", name + ".json").write_text(
         json.dumps(result, ensure_ascii=False, allow_nan=False)
     )
+    if not ref:
+        print(f"{name}  编码器与 IMU 无独立参考，不计算误差，连续输入 {result['continuous_inputs']}")
+        return
     baseline = "原始里程计" if source == "bag" else "仿真真值"
     differences = "  ".join(
         f"{k} {v['rmse_m'] * 100:.2f} cm" for k, v in metrics.items()

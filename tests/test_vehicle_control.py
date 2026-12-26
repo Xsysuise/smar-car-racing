@@ -6,6 +6,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from competition import course
+from telemetry.gate import PLANNER_INPUT
 from telemetry.handover import Handover
 from telemetry.navigation import GLOBAL, GRID, TEB
 from telemetry.view import (
@@ -115,8 +116,19 @@ class VehicleControl(TestCase):
         self.now += delay
         return self.controls.step(cmd or {})
 
-    def navigation(self):
-        self.pubs["/cmd_vel"].append(PLANNER)
+    def navigation(self, team=True):
+        if team:
+            self.pubs["/cmd_vel"] = []
+            self.pubs[PLANNER_INPUT] = [PLANNER]
+            self.subs[PLANNER_INPUT] = ["/test"]
+            self.reader.shared = None
+            self.controls = Controller(
+                self.reader, True, self.make_publisher, lambda: message("/test")
+            )
+            self.controls.drive.clock = self.clock
+            self.step()
+        else:
+            self.pubs["/cmd_vel"].append(PLANNER)
         self.pubs["/move_base/status"] = [PLANNER]
         self.subs["/move_base/goal"] = [PLANNER]
         self.reader.nav(Obj(_connection_header={"callerid": PLANNER}, status_list=[]))
@@ -190,7 +202,7 @@ class VehicleControl(TestCase):
         self.planner.nav.cancel.assert_called_once()
         self.planner.nav.result.return_value = "CANCELLED"
         self.step(heartbeat)
-        self.reader.command(message(PLANNER))
+        self.controls.gate.receive(message(PLANNER))
         self.observations["scan_age"] = 0.1
         self.observations["scan"]["seq"] = 2
         for _ in range(8):
@@ -251,7 +263,7 @@ class VehicleControl(TestCase):
         self.assertEqual(self.posts, ["/api/cmd"])
 
     def test_registered_idle_planner_allowed_but_foreign_goal_blocks(self):
-        self.navigation()
+        self.navigation(team=False)
         self.assertTrue(self.step(self.hand)["connected"])
         self.reader.nav(Obj(status_list=[Obj(status=1, goal_id=Obj(id="other"))]))
         self.assertFalse(self.step(self.hand)["connected"])
@@ -260,7 +272,7 @@ class VehicleControl(TestCase):
         self.assertTrue(self.step(delay=2.1)["conflict"])  # status heartbeat lost
 
     def test_foreign_action_interrupts_before_navigation_status(self):
-        self.navigation()
+        self.navigation(team=False)
         self.step(self.hand)
         self.reader.goal(message("/test"))
         self.assertTrue(self.step(self.hand)["driving"])
@@ -270,7 +282,7 @@ class VehicleControl(TestCase):
 
     @patch.object(course, "CALIBRATED", True)
     def test_held_key_cannot_become_a_launch_and_no_queued_retry(self):
-        self.navigation()
+        self.navigation(team=False)
         self.step(self.hand)
         self.assertEqual(self.step(self.auto)["mission"]["state"], "FAILED")
         self.assertEqual(self.posts, ["/api/cmd", "/api/stop"])
@@ -375,11 +387,6 @@ class VehicleControl(TestCase):
 
     @patch.object(course, "CALIBRATED", True)
     def test_team_releases_its_idle_publisher_before_first_goal(self):
-        self.pubs["/cmd_vel"] = []
-        self.reader.shared = None
-        self.controls = Controller(
-            self.reader, True, self.make_publisher, lambda: message("/test")
-        )
         self.navigation()
         self.step()
         self.assertTrue(self.step(dict(self.hand, key=""))["connected"])
@@ -389,3 +396,99 @@ class VehicleControl(TestCase):
         self.assertEqual(self.step(self.auto)["mission"]["state"], "NAVIGATING")
         self.make_publisher.return_value.publish.assert_not_called()
         self.assertFalse(self.posts)
+
+    @patch.object(course, "CALIBRATED", True)
+    def test_shared_and_direct_planner_never_get_auto_permissions(self):
+        self.navigation(team=False)
+        self.assertIsNone(self.controls.gate)
+        self.assertEqual(self.step(self.auto)["mission"]["state"], "FAILED")
+        self.navigation()
+        self.pubs["/cmd_vel"] = [PLANNER]
+        other = dict(self.auto, mission=dict(self.auto["mission"], id="direct"))
+        self.assertEqual(self.step(other)["mission"]["state"], "FAILED")
+        self.assertFalse(self.step(self.hand)["connected"])
+        self.pubs["/cmd_vel"] = []
+        self.pubs[PLANNER_INPUT].append("/foreign")
+        extra = dict(self.auto, mission=dict(self.auto["mission"], id="extra"))
+        self.assertEqual(self.step(extra)["mission"]["state"], "FAILED")
+        self.planner.nav.send.assert_not_called()
+
+    def prepare_gate(self):
+        self.navigation()
+        self.assertEqual(self.step(self.auto)["mission"]["state"], "NAVIGATING")
+        self.assertTrue(self.planner.nav.permitted())
+        self.planner.client.gh.comm_state_machine.action_goal.goal_id.id = "owned"
+        self.reader.nav(Obj(
+            _connection_header={"callerid": PLANNER},
+            status_list=[Obj(status=1, goal_id=Obj(id="owned"))],
+        ))
+        return self.controls.gate, self.make_publisher.return_value.publish
+
+    @patch.object(course, "CALIBRATED", True)
+    def test_invalid_first_twist_is_never_forwarded(self):
+        gate, publish = self.prepare_gate()
+        for bad in (
+            message("/foreign", 0.05),
+            message(PLANNER, -0.05),
+            message(PLANNER, float("nan")),
+            message(PLANNER, 0.05, float("inf")),
+            message(PLANNER, 0.19),
+            message(PLANNER, 0.05, 0.9),
+            message(PLANNER, 0, 0.1),
+        ):
+            self.reader.conflict_until = 0
+            self.reader.run.revoked = False
+            gate.receive(bad)
+            self.assertTrue(self.reader.run.revoked)
+            gate.receive(message(PLANNER, 0.05))
+            publish.assert_not_called()
+
+    @patch.object(course, "CALIBRATED", True)
+    def test_planner_needs_current_goal_fresh_observation_and_lease(self):
+        gate, publish = self.prepare_gate()
+        self.reader.active_goal = "external"
+        gate.receive(message(PLANNER, 0.05))
+        self.reader.active_goal = "owned"
+        self.now += 0.24
+        gate.receive(message(PLANNER, 0.05))
+        self.controls.sample(False)
+        self.reader.run.deadline = self.now
+        gate.receive(message(PLANNER, 0.05))
+        self.reader.run.deadline += 0.4
+        self.reader.run.authorized = lambda key: False
+        gate.receive(message(PLANNER, 0.05))
+        publish.assert_not_called()
+
+    @patch.object(course, "CALIBRATED", True)
+    def test_moving_planner_timeout_brakes_and_revokes(self):
+        gate, publish = self.prepare_gate()
+        gate.receive(message(PLANNER, 0.08, -0.09))
+        self.assertEqual(publish.call_args[0][0].linear.x, 0.08)
+        self.now += 0.24
+        self.controls.sample(False)
+        gate.watchdog()
+        self.assertEqual(publish.call_args[0][0].linear.x, 0)
+        self.assertTrue(self.reader.run.revoked)
+        gate.receive(message(PLANNER, 0.08))
+        self.assertEqual(publish.call_count, 2)
+
+    @patch.object(course, "CALIBRATED", True)
+    def test_reverse_gate_and_manual_switch_brake(self):
+        gate, publish = self.prepare_gate()
+        mission = self.reader.run.mission
+        mission.index = next(i for i, leg in enumerate(mission.legs) if leg.speed < 0)
+        gate.receive(message(PLANNER, -0.05))
+        self.assertEqual(publish.call_args[0][0].linear.x, -0.05)
+        self.assertEqual(self.step(self.hand)["mission"]["state"], "STOPPING")
+        self.assertEqual(publish.call_args[0][0].linear.x, 0)
+        gate.receive(message(PLANNER, -0.05))
+        self.assertEqual(publish.call_count, 2)
+
+    @patch.object(course, "CALIBRATED", True)
+    def test_stale_lease_or_direct_cmd_brakes_before_next_fsm_tick(self):
+        gate, publish = self.prepare_gate()
+        gate.receive(message(PLANNER, 0.05))
+        self.reader.command(message(PLANNER, 0.01))
+        gate.watchdog()
+        self.assertEqual(publish.call_count, 2)
+        self.assertEqual(publish.call_args[0][0].linear.x, 0)

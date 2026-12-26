@@ -1,6 +1,6 @@
 """Read Scorpio course bags offline, without starting ROS or replaying topics.
 
-Only signed child-frame wheel speed and IMU yaw rate are independent EKF inputs.
+Read either signed encoder intervals or legacy wheel speed together with IMU.
 The optional pose is the original odometry track for comparison. In these bags
 its heading already comes from the IMU. It must not be used as ground truth.
 """
@@ -9,7 +9,10 @@ import math
 from collections import Counter
 from pathlib import Path
 
-_TOPICS = {"/odom": "wheel", "/imu_data": "imu"}
+from .kinematics import REAR
+
+ENCODER_TOPIC = "/fusion/raw/encoder"
+_TOPICS = {"/odom": "wheel", "/imu_data": "imu", ENCODER_TOPIC: "encoder"}
 
 
 def _attitude(q):
@@ -37,7 +40,13 @@ def _events(records):
             continue
         frame = msg.header.frame_id.lstrip("/")
         event = {"kind": kind}
-        if kind == "wheel":
+        angles = None
+        if kind == "encoder":
+            if frame != REAR:
+                dropped["encoder_frame"] += 1
+                continue
+            event.update(ds=msg.vector.x, dt=msg.vector.y, valid=msg.vector.z == 1.0)
+        elif kind == "wheel":
             if frame != "odom" or msg.child_frame_id.lstrip("/") != "base_footprint":
                 dropped["wheel_frame"] += 1
                 continue
@@ -77,8 +86,8 @@ def _events(records):
         counts[kind] += 1
         rows.append((stamp, event))
 
-    if not counts["imu"] or not counts["wheel"]:
-        raise ValueError(f"缺少可用的 /imu_data 或 /odom 记录，跳过项 {dict(dropped)}")
+    if not counts["imu"] or not (counts["wheel"] or counts["encoder"]):
+        raise ValueError(f"缺少可用的 IMU、轮速或编码器记录，跳过项 {dict(dropped)}")
     # The bag recorder occasionally receives /odom first. Preserve sensor stamp
     # precision by subtracting the common origin in integer nanoseconds.
     rows.sort(key=lambda row: row[0])
@@ -105,18 +114,23 @@ def _events(records):
     return [event for _, event in rows], meta
 
 
-def load_bag(path):
+def load_bag(path, *, require_encoder=False):
     """Read an indexed ROS 1 bag. Times are relative seconds, angles in radians."""
     import rosbag
 
     with rosbag.Bag(str(path), "r") as bag:
         info = bag.get_type_and_topic_info().topics
-        for topic, expected in (
-            ("/odom", "nav_msgs/Odometry"),
-            ("/imu_data", "sensor_msgs/Imu"),
-        ):
+        # On the shared stack /odom may be RF2O, even with a working encoder.
+        # Exclude it completely if the dedicated raw stream is present.
+        wheel_topic = (
+            (ENCODER_TOPIC, "geometry_msgs/Vector3Stamped")
+            if require_encoder or ENCODER_TOPIC in info
+            else ("/odom", "nav_msgs/Odometry")
+        )
+        for topic, expected in (wheel_topic, ("/imu_data", "sensor_msgs/Imu")):
             if topic not in info or info[topic].msg_type != expected:
                 raise ValueError(f"需要 {topic} ({expected})")
-        events, meta = _events(bag.read_messages(topics=list(_TOPICS)))
+        events, meta = _events(bag.read_messages(topics=[wheel_topic[0], "/imu_data"]))
+        meta["wheel_topic"] = wheel_topic[0]
     meta["source"] = Path(path).name
     return events, meta

@@ -29,6 +29,12 @@ dt_ref: 0.20
 dt_hysteresis: 0.03
 max_global_plan_lookahead_dist: 1.60
 global_plan_overwrite_orientation: true
+# A confirmed mission supplies ordered, local-frame via points on curves.
+global_plan_viapoint_sep: -0.1
+via_points_ordered: true
+weight_viapoint: 0.0
+no_inner_iterations: 5
+no_outer_iterations: 4
 feasibility_check_no_poses: 8
 enable_homotopy_class_planning: false
 

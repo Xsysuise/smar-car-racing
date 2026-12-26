@@ -3,16 +3,25 @@
 import math
 from bisect import bisect_right
 
+from .kinematics import centered_track_pose
 from .sensors import MAX_AGE, relative, wrap
 
 
 def reference(rows, source):
     if source == "synthetic":
         return [[r["t"], *r["pose"]] for r in rows if r["kind"] == "truth"]
+    if any(r["kind"] == "encoder" for r in rows):
+        # Dedicated raw bags have no ground truth or independent reference.
+        return []
     poses = [r for r in rows if r["kind"] == "wheel" and "pose" in r]
     if len(poses) < 2:
         raise ValueError("课程包缺少可用于对照的位姿")
-    return [[r["t"], *relative(poses[0]["pose"], r["pose"])] for r in poses]
+    # Legacy Scorpio wheel odometry integrates cur_dist at the previous yaw.
+    # Despite its child frame label, this implements rear-axle kinematics.
+    return [
+        [r["t"], *centered_track_pose(relative(poses[0]["pose"], r["pose"]))]
+        for r in poses
+    ]
 
 
 def score(ref, track):

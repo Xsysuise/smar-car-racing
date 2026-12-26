@@ -178,19 +178,23 @@
           label +
           "</text>";
       }
-      marker("起点 / 终点", 603, 289, 687, 289);
-      marker("装货区", 372, 469, 372, 538);
-      marker("坡道", 151, 277, 70, 277);
-      marker("卸货区", 292, 85, 292, 37);
-      marker("内场绕障", 352, 213, 395, 263);
-      for (const [id, v] of [
-        ["A", 91.5],
-        ["B", 78.5],
-      ]) {
-        const [x, y] = xy([129, v]);
+      const anchors = data.markers[bay];
+      const [sx, sy] = xy(data.start);
+      const [lx, ly] = xy(anchors.load);
+      const [rx, ry] = xy(anchors.ramp);
+      const [ux, uy] = xy(anchors.unload);
+      const [ix, iy] = xy(anchors.inner);
+      marker("起点 / 终点", sx, sy, 687, sy);
+      marker("装货区", lx, ly, lx, 538);
+      marker("坡道", rx, ry, 70, ry);
+      marker("卸货区", ux, uy, ux, 37);
+      marker("内场绕障", ix, iy, ix + 43, iy + 50);
+      for (const id of ["A", "B"]) {
+        const [x, y] = xy(data.markers[id].park);
+        const heading = data.routes[id].find((leg) => leg.key === "park").heading;
         const color = id === bay ? amber : "#8599ad";
         marks +=
-          '<rect x="' +
+          '<rect transform="rotate(' + (-heading) + " " + x + " " + y + ')" x="' +
           (x - 12) +
           '" y="' +
           (y - 18) +
@@ -219,7 +223,7 @@
       $("routes").innerHTML = lines;
     }
     const [x, y] = xy(run?.pixel || data.start);
-    const angle = 180 - (run?.angle || 0);
+    const angle = 180 - (run?.angle ?? data.startHeading);
     carAngle += ((((angle - carAngle) % 360) + 540) % 360) - 180;
     $("car").setAttribute("visibility", "visible");
     $("car").setAttribute("transform", "translate(" + x + " " + y + ") rotate(" + carAngle + ")");
@@ -355,7 +359,7 @@
     );
     text("speed", (r?.speed || 0).toFixed(2));
     text("distance", r ? r.error.toFixed(2) : "—");
-    text("yaw", Math.round(r?.angle || 0));
+    text("yaw", (r?.angle ?? data.startHeading).toFixed(1));
     text("reverse", (r?.reverse || 0).toFixed(2));
     const completed = r?.events.filter((e) => e.state === "REACHED").length || 0;
     drawMap(r, completed);

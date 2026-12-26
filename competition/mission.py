@@ -126,12 +126,19 @@ class Mission:
 
     def dispatch(self, r):
         key = self.leg.key
-        if key in ("cross", "park", "exit"):
-            previous = self.legs[self.index - 1]
-            if not self.arrived(previous, r) or not r.stopped():
-                return self.fail("上一段未停稳对正")
-        if key == "park" and not r.rear_clear:
-            return self.fail("后向净空未确认")
+        reverse = self.leg.speed < 0
+        previous = self.legs[self.index - 1] if self.index else None
+        # The first reverse goal starts at the verified turnaround. Replanning
+        # later on that leg must not require driving back to the turnaround.
+        change_direction = previous is not None and (previous.speed < 0) != reverse
+        check_start = key in ("cross", "park", "exit") or (change_direction and self.attempt == 0)
+        if check_start and (not self.arrived(previous, r) or not r.stopped()):
+            return self.fail("上一段未停稳对正")
+        if reverse:
+            if not r.stopped():
+                return self.fail("未停稳，禁止倒车")
+            if not r.rear_clear:
+                return self.fail("后向净空未确认")
         if r.blocked:
             return self.fail("通道被占用")
         if self.attempt == 0:
@@ -175,6 +182,7 @@ class Mission:
         if self.state != "SCAN_HOLD":
             if (
                 self.state != "NAVIGATING"
+                or self.leg.speed < 0
                 or self.leg.key not in SCAN_RETRY_LEGS
                 or self.attempt > self.leg.retries
             ):
@@ -273,11 +281,13 @@ class Mission:
             cross = abs((p.x - target.x) * sin(target.yaw) - (p.y - target.y) * cos(target.yaw))
             if cross > leg.axis_limit or p.error(target) > leg.heading:
                 return self.fail("偏离坡道或库位轴线")
-        if leg.key == "park":
-            self.reverse = self.origin - r.travel
+        if leg.speed < 0:
             if not r.rear_clear or r.velocity > 0.015:
-                return self.fail("倒库方向或后向净空异常")
-        if leg.key in ("cross", "exit") and r.velocity < -0.015:
+                return self.fail("倒车方向或后向净空异常")
+            if leg.key == "park":
+                # Only the final straight counts towards the parking minimum.
+                self.reverse = self.origin - r.travel
+        elif r.velocity < -0.015:
             return self.fail("前进段出现反向运动")
         if r.blocked:
             return self.fail("通道被占用")

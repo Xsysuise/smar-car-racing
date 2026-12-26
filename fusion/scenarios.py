@@ -8,6 +8,8 @@ drift are illustrative, not calibrated sensor specifications.
 import math
 import random
 
+from .kinematics import WHEELBASE, centered_track_pose
+
 
 def _pulse(t, start, stop):
     """Unit trapezoid with a half-second rise and fall."""
@@ -24,6 +26,10 @@ def _motion(name, t):
     # Missing a two-second slowdown would overestimate travel by 6 cm.
     v = 0.14 * _pulse(t, 2, 12) - 0.04 * _pulse(t, 6, 8) - 0.10 * _pulse(t, 13, 17)
     w = math.pi / 10 * _pulse(t, 5, 10.5)
+    if name == "encoder_turn" and v < 0:
+        # Hold a fixed front-wheel angle while reversing on a 45 cm radius.
+        steer = math.atan(WHEELBASE / 0.45)
+        w = v * math.tan(steer) / WHEELBASE
     return v, w, 0.0
 
 
@@ -31,18 +37,29 @@ def _trial(name, seconds):
     # A common integer clock for independent 20, 21 and 10 Hz samples.
     hz = 420
     wheel, imu, laser = (random.Random(seed) for seed in (17, 23, 41))
-    x = y = yaw = 0.0
+    # Integrate the rear axle, report the actual centre trajectory separately.
+    x = y = yaw = encoder_distance = 0.0
+    last_mm = 0
     events = []
     for tick in range(seconds * hz + 1):
         t = tick / hz
         if tick:
             speed, rate, slope = _motion(name, (tick - 0.5) / hz)
+            encoder_distance += speed / hz
             step = speed * math.cos(slope) / hz
             x += step * math.cos(yaw + rate / (2 * hz))
             y += step * math.sin(yaw + rate / (2 * hz))
             yaw += rate / hz
         v, w, pitch = _motion(name, t)
-        if tick % (hz // 20) == 0:
+        if name == "encoder_turn":
+            if tick and tick % (hz // 10) == 0:
+                mm = round(1000 * 1.005 * encoder_distance)
+                events.append({
+                    "kind": "encoder", "t": t, "dt": 0.1,
+                    "ds": (mm - last_mm) / 1000, "valid": True,
+                })
+                last_mm = mm
+        elif tick % (hz // 20) == 0:
             measured = 1.005 * v + wheel.gauss(0, 0.002)
             if not (name == "wheel_dropout" and 6 <= t < 8):
                 events.append({"t": t, "kind": "wheel", "v": measured})
@@ -56,17 +73,18 @@ def _trial(name, seconds):
                 }
             )
         if tick % (hz // 10) == 0:
+            cx, cy, _ = centered_track_pose((x, y, yaw))
             pose = [
-                x + t * 0.001 + laser.gauss(0, 0.002),
-                y + laser.gauss(0, 0.002),
+                cx + t * 0.001 + laser.gauss(0, 0.002),
+                cy + laser.gauss(0, 0.002),
                 yaw + math.radians(0.01) * t + laser.gauss(0, 0.001),
             ]
             if name == "laser_fault" and t == 10:
                 pose[1] += 0.8
                 pose[2] -= 0.7
-            if not (name == "laser_fault" and 6 <= t < 8):
+            if name != "encoder_turn" and not (name == "laser_fault" and 6 <= t < 8):
                 events.append({"t": t, "kind": "laser", "pose": pose})
-            events.append({"t": t, "kind": "truth", "pose": [x, y, yaw]})
+            events.append({"t": t, "kind": "truth", "pose": [cx, cy, yaw]})
     return events
 
 
@@ -100,6 +118,7 @@ def scenarios():
     return {
         "stationary": _trial("stationary", 60),
         "turn_reverse": _trial("turn_reverse", 18),
+        "encoder_turn": _trial("encoder_turn", 18),
         "ramp": _trial("ramp", 20),
         "speed_lag": _delayed_twist(),
         "laser_fault": _trial("laser_fault", 18),

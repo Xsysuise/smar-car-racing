@@ -50,7 +50,8 @@ strong{font-size:22px;color:#173853;display:block}
 <div id="legend"></div>
 <svg id="plot" role="img" aria-label="相同横纵比例的轨迹对照" viewBox="0 0 660 410"></svg>
 <div class="row"><label for="time">回放</label><input id="time" type="range" min="0" step="any"><output id="clock"></output></div>
-<p>勾选曲线可调整显示范围。圆点标出当前时刻附近的样本。轨迹采样间隔超过 0.25 秒时断开连线。</p>
+<p>后轴滤波结果已换算到车体中心。圆点显示当前样本，超过 0.25 秒的间隔断开连线。</p>
+<p id="uncertainty"></p>
 </section>
 <section>
 <h2 id="metricTitle"></h2>
@@ -66,10 +67,12 @@ strong{font-size:22px;color:#173853;display:block}
 <script type="application/json" id="data">__CASES__</script>
 <script>
 const $=id=>document.getElementById(id), cases=JSON.parse($('data').textContent);
-const names={speed_lag:'轮速滞后',stationary:'静止漂移',turn_reverse:'转弯倒车',ramp:'过坡',laser_fault:'激光异常',wheel_dropout:'轮速断流',forward:'课程包 · 直行',right:'课程包 · 右转'};
+const names={encoder_turn:'编码器转弯倒车',encoder:'实录 · 编码器',speed_lag:'轮速滞后',stationary:'静止漂移',turn_reverse:'转弯倒车',ramp:'过坡',laser_fault:'激光异常',wheel_dropout:'轮速断流',forward:'课程包 · 直行',right:'课程包 · 右转'};
 const colors={reference:'#20354e',ekf:'#007e72',assisted:'#ba520d',delta:'#a34d14',laser:'#805bb1'};
 const labels={ekf:'轮速 + IMU',assisted:'再加激光',delta:'里程增量 + IMU',laser:'激光里程计'};
 const describe={
+ encoder_turn:'10 Hz 有符号编码器增量经过毫米量化，与 21 Hz IMU 异步输入。车辆左转 90° 后停车，再以 45 厘米后轴半径沿弧线倒车。',
+ encoder:'只使用原始编码器增量和 IMU，忽略同时录制的 /odom。',
  speed_lag:'速度字段人为滞后 1.25 秒。另由带噪轮速和陀螺仪合成毫米量化的里程，比较两种输入在转弯和倒车时的表现。',
  stationary:'车体静止，给激光里程计加入缓慢漂移，观察融合轨迹能否保持原位。',
  turn_reverse:'直行后左转 90°，停车再倒车 35 厘米。转弯期间包含减速和恢复。',
@@ -83,11 +86,13 @@ function select(i){
  sample=cases[i];
  const bag=sample.source==='bag', stats=sample.stats||{};
  [...$('cases').children].forEach((el,n)=>el.setAttribute('aria-pressed',n===i));
- labels.ekf=sample.tracks.delta?'速度字段 + IMU':'轮速 + IMU';
+ const raw=stats.wheel_source==='encoder';
+ labels.ekf=raw?'编码器 + IMU':sample.tracks.delta?'速度字段 + IMU':'轮速 + IMU';
  labels.reference=bag?'原始里程计':'仿真真值';
- $('source').textContent=bag?'课程包 · 无独立真值':'合成实验 · 有真值';
- $('metricTitle').textContent=bag?'与原始里程计的差异':'相对仿真真值的误差';
- $('note').textContent=bag?'增量由原始里程计同一轨迹计算。差异小只代表一致性，不能证明实车精度。':'参考轨迹仅参与评分，不输入滤波器。';
+ $('source').textContent=bag?'录包 · 无独立真值':'合成实验 · 有真值';
+ $('metricTitle').textContent=bag?(raw?'无参考轨迹':'与原始里程计的差异'):'相对仿真真值的误差';
+ $('errors').closest('table').hidden=!sample.tracks.reference;
+ $('note').textContent=bag?(raw?'录包没有独立真值，仅显示轨迹和输入质量。':'增量由原始里程计同一轨迹计算。差异小只代表一致性，不能证明实车精度。'):'参考轨迹仅参与评分，不输入滤波器。';
  $('detail').textContent=describe[sample.name]||(bag?'课程包来自历史记录，原始里程计与 IMU 的航向可能同源。':'');
  const lag=sample.metadata?.lag;
  if(bag&&lag){
@@ -96,11 +101,12 @@ function select(i){
  const gaps=(sample.outages||[]).concat(sample.metadata?.delta_outages||[]);
  const wheel=sample.name==='wheel_dropout'||stats.wheel_gap>0||gaps.some(g=>g.source==='wheel');
  const gap=wheel||stats.imu_gap>0||gaps.length>0;
- $('status').className=gap?'warn':'';
+ $('status').className=gap||stats.lost_encoder_interval?'warn':'';
  $('status').textContent=gap?(wheel?'轮速':'IMU')+'断流，期间及其后的累计位置不可信。请勿将轨迹用于导航。':bag?'仅比较记录中的传感器数据。':'实验使用预设运动和传感器噪声。';
+ if(stats.lost_encoder_interval)$('status').textContent='存在无效、重叠或丢失的编码器采样区间。此后累计位置不可信。';
  if(gaps.length)$('status').textContent+=' 首段超时 '+fmt(gaps[0].start)+'–'+fmt(gaps[0].end)+' 秒。';
  $('counts').replaceChildren();
- const fields=lag ? [['lag_s','滞后秒数'],['zero_lag_correlation','原始相关系数'],['correlation','对齐后相关系数']] : [['wheel_gap','轮速断流'],['laser_gap','激光断流'],['laser_jump','拒收差分帧']];
+ const fields=raw ? [['encoder','有效增量'],['encoder_invalid','拒收增量'],['encoder_missing','缺测区间']] : lag ? [['lag_s','滞后秒数'],['zero_lag_correlation','原始相关系数'],['correlation','对齐后相关系数']] : [['wheel_gap','轮速断流'],['laser_gap','激光断流'],['laser_jump','拒收差分帧']];
  for(const [key,title] of fields){
   const el=document.createElement('div'),val=document.createElement('strong');
   val.textContent=lag?fmt(lag[key]):key.startsWith('laser')&&!sample.tracks.laser?'—':stats[key]||0;
@@ -136,6 +142,10 @@ function fit(){
 function draw(){
  const {s,x,y}=scale,t=Number($('time').value),X=a=>352+(a-x)*s,Y=b=>195-(b-y)*s;
  $('clock').textContent=fmt(t)+' / '+fmt(+$('time').max)+' 秒';
+ const u=sample.uncertainty_t_lateral_m_yaw_rad?.ekf;
+ const point=u&&u.findLast(v=>v[0]<=t+1e-7);
+ $('uncertainty').textContent=point&&t-point[0]<.25?
+   '主滤波器估计标准差 · 横向 '+fmt(point[1],100)+' cm · 航向 '+fmt(point[2],180/Math.PI)+'°。过程噪声尚未实车标定。':'';
  const unit=Math.pow(10,Math.floor(Math.log10(64/s))),h=[1,2,5,10].find(n=>n*unit*s>=64)*unit;
  let svg='<text x="12" y="15">Y / m</text><text x="615" y="405">X / m</text>';
  for(let a=Math.ceil((x-286/s)/h)*h;a<=x+286/s;a+=h){

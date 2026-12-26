@@ -26,6 +26,9 @@ def geometry():
         map="missing",
         verification={},
         start=course.START.pixel(),
+        startHeading=degrees(course.START.yaw),
+        grid=dict(origin=course.ORIGIN, resolution=course.RESOLUTION, height=course.HEIGHT),
+        markers={},
         scenarios=SCENARIOS,
         rates=RATES,
         limit=LIMIT,
@@ -44,11 +47,21 @@ def geometry():
                 speed=leg.speed,
                 timeout=leg.timeout,
                 target=leg.target.pixel(),
+                world=(leg.target.x, leg.target.y),
                 heading=round(degrees(leg.target.yaw), 1),
                 path=polyline(path),
             )
             for leg, path in zip(course.course(bay), course.traces(bay))
         ]
+        # Both maps label the same goal centres, with the ramp labelled midway.
+        goals = {leg["key"]: leg["target"] for leg in data["routes"][bay]}
+        data["markers"][bay] = dict(
+            load=goals["load"],
+            ramp=tuple((a + b) / 2 for a, b in zip(goals["entry"], goals["cross"])),
+            unload=goals["unload"],
+            inner=goals["inner"],
+            park=goals["park"],
+        )
     try:
         _, _, _, free = check_map.read_map()
         from PIL import Image

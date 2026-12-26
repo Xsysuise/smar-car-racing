@@ -1,7 +1,7 @@
 """Offline contract tests. No real ROS, Docker, SSH or movement."""
 
 from io import BytesIO
-from math import pi
+from math import cos, pi, sin
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -69,8 +69,9 @@ class ObserverTests(TestCase):
 
     def test_rotated_alignment(self):
         p = from_start(Pose(0, 0, pi / 2), Pose(0, 1, pi / 2))
-        self.assertAlmostEqual(p.x, START.x + 1)
-        self.assertAlmostEqual(p.y, START.y)
+        self.assertAlmostEqual(p.x, START.x + cos(START.yaw))
+        self.assertAlmostEqual(p.y, START.y + sin(START.yaw))
+        self.assertAlmostEqual(p.yaw, START.yaw)
         self.assertEqual(projection(START, [p]), [[-0.0, 1.0]])
         t = Observer("hash")
         t.align(sample())
@@ -332,7 +333,7 @@ class ControlTests(TestCase):
             attempt=1,
             mode="race",
             state="weak",
-            pose=[START.x, START.y, 0.0],
+            pose=[START.x, START.y, START.yaw],
         )
         for state in ("weak", "seeding", "matched", "matched"):
             self.now += 0.35

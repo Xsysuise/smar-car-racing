@@ -32,27 +32,53 @@ def build_goal(leg, factory, stamp):
 def global_profile(leg):
     # Only the three short, axis-guarded legs need reduced inflation weighting.
     # Obstacle layers and the local planner's footprint checks remain active.
+    # The global planner's BACKWARD mode keeps the body facing against
+    # the path tangent on bends. INTERPOLATE preserves the straight bay axis.
+    orientation = 4 if leg.speed < 0 else 1
+    if leg.key in ("park", "exit"):
+        orientation = 2
     return {
-        "cost_factor": 0.01 if leg.key in ("cross", "park", "exit") else 3.0,
-        # Keep the heading along the bay axis even when velocity is negative.
-        "orientation_mode": 2 if leg.key in ("park", "exit") else 1,
+        "cost_factor": 0.01 if leg.axis_limit else 3.0,
+        "orientation_mode": orientation,
     }
 
 
 def profile(leg):
-    reverse = leg.key == "park"
+    reverse = leg.speed < 0
+    backing_curve = reverse and not leg.axis_limit
     # TEB reports a radial tolerance. It must also satisfy the FSM's narrower
     # lateral limit on the ramp and while driving into or out of a bay.
     tolerance = min(leg.tolerance, leg.axis_limit or leg.tolerance)
+    # Starting the curving approach to the unloading stop and the A-bay
+    # return required additional optimizer iterations in fixed-pose probes.
+    # Reset the cheaper defaults on the next goal, especially on reverse.
+    inner, outer = {"unload": (20, 10), "home": (10, 6)}.get(leg.key, (5, 4))
+    weight = 8.0 if leg.key in ("load", "unload", "island", "home") else 1.0
+    if leg.key == "turn":
+        weight = 2.0
     return dict(
         max_vel_x=0.04 if reverse else leg.speed,
         max_vel_x_backwards=abs(leg.speed) if reverse else 0.04,
+        global_plan_viapoint_sep=-0.1,  # Disable competing automatic extraction.
+        via_points_ordered=True,
+        weight_viapoint=0.0 if leg.axis_limit else weight,
+        no_inner_iterations=inner,
+        no_outer_iterations=outer,
+        # Reset the curve settings before the final straight. The shorter
+        # horizon is unsuitable for checking the entire bay from its mouth.
+        max_global_plan_lookahead_dist=1.10 if backing_curve else 1.60,
+        min_turning_radius=0.35 if backing_curve else course.MIN_TURNING_RADIUS,
+        weight_kinematics_turning_radius=200.0 if backing_curve else 40.0,
+        max_vel_theta=0.30 if backing_curve else 0.60,
+        # WP11 -> WP12 needs a finer time grid to initialize in reverse
+        # from either side of the nominal approach (see --reverse).
+        dt_ref=0.15 if leg.key == "turn" else 0.20,
         xy_goal_tolerance=tolerance * 0.8,
         yaw_goal_tolerance=leg.heading * 0.8,
         include_costmap_obstacles=True,
         free_goal_vel=False,
         allow_init_with_backwards_motion=reverse,
-        global_plan_overwrite_orientation=leg.key not in ("park", "exit"),
+        global_plan_overwrite_orientation=not reverse and leg.key != "exit",
     )
 
 
@@ -63,9 +89,11 @@ class MoveBase:
     owns ROS lifecycle, sensor fusion and restoring the original TEB settings.
     """
 
-    def __init__(self, client, apply_profile):
+    def __init__(self, client, apply_profile, via=None):
         self.client = client
         self.apply_profile = apply_profile
+        self.via = via
+        self.permitted = lambda: True
         self.sent = False
 
     def send(self, leg):
@@ -73,12 +101,21 @@ class MoveBase:
             raise RuntimeError("静态版坐标尚未标定，禁止发送实车目标")
         if self.sent:
             raise RuntimeError("上一目标尚未结束")
+        if self.via is None or not self.permitted():
+            raise RuntimeError("途经点或控制授权未就绪")
         import rospy
         from move_base_msgs.msg import MoveBaseGoal
 
-        if not self.apply_profile(profile(leg), global_profile(leg)):
+        settings = profile(leg)
+        if not self.apply_profile(settings, global_profile(leg)):
             raise RuntimeError("未能验证导航参数")
+        if not self.permitted():
+            raise RuntimeError("控制授权失效")
+        self.via.start(leg, settings["max_global_plan_lookahead_dist"])
         goal = build_goal(leg, MoveBaseGoal, rospy.Time.now())
+        if not self.permitted():
+            self.via.clear()
+            raise RuntimeError("控制授权失效")
         self.sent = True
         self.client.send_goal(goal)
 
@@ -86,10 +123,21 @@ class MoveBase:
         if not self.sent:
             return "CANCELLED"
         state = STATES.get(self.client.get_state(), "LOST")
-        if state not in ("ACTIVE", "LOST"):
-            self.sent = False
+        if state == "ACTIVE":
+            self.via.refresh()
+        else:
+            self.sent = state == "LOST"  # Keep cancellation available on lost goals.
+            self.via.clear()
         return state
 
     def cancel(self):
-        if self.sent:
-            self.client.cancel_goal()
+        try:
+            if self.sent:
+                self.client.cancel_goal()
+        finally:
+            if self.via is not None:
+                self.via.clear()
+
+    def close(self):
+        if self.via is not None:
+            self.via.close()

@@ -3,29 +3,37 @@
 set -euo pipefail
 umask 077
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
-cd "$root"
 bags="${1:-$root/../ros 实训/机器人状态估计（选做）/下发内容}"
-if (( $# > 1 )) || [[ $# == 1 && ! -d "$bags" ]]; then
-    echo "Usage: bash scripts/offline_fusion.sh [directory-with-forward.bag-and-right.bag]" >&2
+if (( $# > 1 )) || [[ $# == 1 && ! -d "$bags" && ! -f "$bags" ]]; then
+    echo "Usage: bash scripts/offline_fusion.sh [course-directory | encoder.bag]" >&2
     exit 2
 fi
-mkdir -p run/fusion
-out=$(mktemp -d "$root/run/fusion/trial.XXXXXXXX")
-echo "Experiment: $out"
-cases=(speed_lag turn_reverse stationary ramp laser_fault wheel_dropout)
-if [[ -f "$bags/forward.bag" && -f "$bags/right.bag" ]]; then
+if [[ -e "$bags" ]]; then bags=$(realpath -- "$bags"); fi
+cd "$root"
+cases=(speed_lag turn_reverse stationary ramp laser_fault wheel_dropout encoder_turn)
+if [[ -f "$bags" ]]; then
+    cases=(encoder)
+elif [[ -f "$bags/forward.bag" && -f "$bags/right.bag" ]]; then
     cases+=(forward right)
 elif (( $# == 1 )); then
     echo 'Missing forward.bag or right.bag' >&2
     exit 2
 else
-    echo 'No course bags found. Running six synthetic cases only.'
+    echo 'No course bags found. Running seven synthetic cases only.'
 fi
+mkdir -p run/fusion
+out=$(mktemp -d "$root/run/fusion/trial.XXXXXXXX")
+echo "Experiment: $out"
 run_case() {
-    local name="$1"
+    local name="$1" bag=""
     local mounts=() args=()
     if [[ "$name" = forward || "$name" = right ]]; then
-        mounts=(--mount "type=bind,src=$(realpath "$bags/$name.bag"),dst=/input.bag,readonly")
+        bag=$(realpath -- "$bags/$name.bag")
+    elif [[ "$name" = encoder ]]; then
+        bag="$bags"
+    fi
+    if [[ -n "$bag" ]]; then
+        mounts=(--mount "type=bind,src=$bag,dst=/input.bag,readonly")
         args=(/input.bag)
     fi
     docker run --rm --pull=never --network none --user "$(id -u):$(id -g)" \

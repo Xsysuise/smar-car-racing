@@ -1,8 +1,10 @@
 """Offline dashboard contract tests. No network or ROS required."""
 
+from math import degrees
 from unittest import TestCase
 from unittest.mock import patch
 
+from competition import course
 from console.race import Desk, geometry
 
 
@@ -76,3 +78,21 @@ class DeskTests(TestCase):
             self.assertFalse(plan["walls"])
             self.assertFalse(plan["verification"])
             self.assertEqual(len(plan["routes"]["B"]), 13)
+
+    def test_course_markers_and_heading(self):
+        with patch("competition.check_map.read_map", side_effect=FileNotFoundError):
+            plan = geometry()
+        self.assertEqual(plan["start"], course.START.pixel())
+        self.assertAlmostEqual(plan["startHeading"], degrees(course.START.yaw))
+        for bay in "AB":
+            legs = course.course(bay)
+            goals = {leg.key: leg.target for leg in legs}
+            marks = plan["markers"][bay]
+            for key in ("load", "unload", "inner", "park"):
+                self.assertEqual(marks[key], goals[key].pixel())
+            for centre, start, end in zip(marks["ramp"], goals["entry"].pixel(), goals["cross"].pixel()):
+                self.assertAlmostEqual(centre, (start + end) / 2)
+            self.assertEqual(
+                [leg["world"] for leg in plan["routes"][bay]],
+                [(leg.target.x, leg.target.y) for leg in legs],
+            )

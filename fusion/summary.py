@@ -9,7 +9,8 @@ from .report import write_report
 
 def build(folder, names):
     cases = [json.loads((folder / f"{name}.json").read_text()) for name in names]
-    brief = [{k: v for k, v in c.items() if k != "tracks"} for c in cases]
+    detail = ("tracks", "uncertainty_t_lateral_m_yaw_rad")
+    brief = [{k: v for k, v in c.items() if k not in detail} for c in cases]
     (folder / "summary.json").write_text(
         json.dumps(brief, indent=2, ensure_ascii=False, allow_nan=False)
     )

@@ -9,9 +9,9 @@ transform_tolerance: 0.30
 save_pose_rate: -1.0
 
 # Provisional start from competition.course.START, variances in m² and rad².
-initial_pose_x: -1.082
-initial_pose_y: 5.312
-initial_pose_a: 0.0
+initial_pose_x: -1.175671
+initial_pose_y: 5.369002
+initial_pose_a: -0.042438
 initial_cov_xx: 0.01
 initial_cov_yy: 0.01
 initial_cov_aa: 0.0225

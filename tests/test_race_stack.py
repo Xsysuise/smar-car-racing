@@ -54,17 +54,22 @@ class RaceStack(unittest.TestCase):
             self.assertTrue(
                 p.apply(move_base.profile(leg), move_base.global_profile(leg))
             )
-            bay = leg.key in ("park", "exit")
-            self.assertEqual(
-                p.local.update_configuration.call_args.args[0][
-                    "global_plan_overwrite_orientation"
-                ],
-                not bay,
-            )
+            reverse = leg.speed < 0
+            preserve_heading = reverse or leg.key == "exit"
+            local = p.local.update_configuration.call_args.args[0]
+            self.assertEqual(local["global_plan_overwrite_orientation"], not preserve_heading)
+            self.assertEqual(local["allow_init_with_backwards_motion"], reverse)
+            curve = reverse and leg.key != "park"
+            self.assertEqual(local["dt_ref"], 0.15 if leg.key == "turn" else 0.20)
+            self.assertEqual(local["min_turning_radius"], 0.35 if curve else 0.30)
+            self.assertEqual(local["max_global_plan_lookahead_dist"], 1.10 if curve else 1.60)
+            self.assertEqual(local["max_vel_theta"], 0.30 if curve else 0.60)
+            self.assertEqual(local["weight_kinematics_turning_radius"], 200 if curve else 40)
+            self.assertEqual(local["max_vel_x_backwards" if reverse else "max_vel_x"], abs(leg.speed))
             self.assertEqual(
                 p.global_planner.update_configuration.call_args.args[0],
                 {
-                    "orientation_mode": 2 if bay else 1,
+                    "orientation_mode": 2 if leg.key in ("park", "exit") else 4 if reverse else 1,
                     "cost_factor": 0.01 if leg.axis_limit else 3.0,
                 },
             )

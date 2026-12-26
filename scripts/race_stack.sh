@@ -67,8 +67,10 @@ def inspect_graph():
     clashes = {n for n in nodes if "gmapping" in n.lower() or
                n.rsplit("/", 1)[-1] in ("map_server", "amcl", "move_base", "web_teleop")}
     preview = "/xsysuise_racing/preview/cmd_vel"
+    planned = "/xsysuise_racing/planner/cmd_vel"
     for topic in ("/map", "/amcl_pose", "/initialpose", "/cmd_vel", "/move_base/status",
-                  "/move_base/goal", "/move_base_simple/goal", "/xsysuise_racing/unused/simple_goal", preview):
+                  "/move_base/goal", "/move_base_simple/goal", "/xsysuise_racing/unused/simple_goal",
+                  "/move_base/TebLocalPlannerROS/via_points", preview, planned):
         clashes.update(pub.get(topic, ()))
     clashes.update(set(pub.get("/ackermann_cmd", ())) - {CONVERTER})
     clashes.update(sub.get(preview, ()))

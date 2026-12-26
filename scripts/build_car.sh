@@ -2,6 +2,12 @@
 # Build only. No master, driver or other ROS node is started here.
 set -eo pipefail
 umask 077
+if (( $# > 1 )) || [[ ${1:-} != "" && ${1:-} != --encoder ]]; then
+    echo "Usage: bash scripts/build_car.sh [--encoder]" >&2
+    exit 2
+fi
+mode=${1:-}
+set --
 base="$HOME/xsysuise_racing"
 ws="$base/catkin_ws"
 repo="$(cd "$(dirname "$0")/.." && pwd -P)"
@@ -57,3 +63,10 @@ for file in driver_g6 web_teleop mapping_nodes nav_nodes race_navigation; do
     roslaunch --nodes scorpio_web_teleop "$file.launch" > "$base/run/logs/$file.nodes"
     echo "$file.launch parsed"
 done
+
+# Build a separate binary for later bench tests. No launch file selects it.
+if [[ "$mode" == --encoder ]]; then
+    out="$base/run/build-encoder"
+    cmake -S "$repo/chassis/encoder" -B "$out" -DSCORPIO_WS="$ws" -DCMAKE_BUILD_TYPE=Release
+    cmake --build "$out" -j1
+fi

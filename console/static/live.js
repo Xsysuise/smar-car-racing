@@ -142,13 +142,15 @@
     c.font = "500 " + Math.min(15, Math.max(11, scale * 6.7)) + "px system-ui";
     c.textAlign = "center";
     c.textBaseline = "middle";
+    // Keep text outside the track, aligned with each goal on the other axis.
+    const marks = plan.markers[bay];
     for (const [label, u, v, color] of [
-      ["起终点", 178, 48, blue],
-      ["装货", 237, 114],
-      ["坡道", 173, 201],
-      ["卸货", 114, 142],
-      ["A", 114, 91.5, bay === "A" ? amber : null],
-      ["B", 114, 78.5, bay === "B" ? amber : null],
+      ["起终点", plan.start[0], 48, blue],
+      ["装货", 237, marks.load[1]],
+      ["坡道", marks.ramp[0], 201],
+      ["卸货", 114, marks.unload[1]],
+      ["A", 114, plan.markers.A.park[1], bay === "A" ? amber : null],
+      ["B", 114, plan.markers.B.park[1], bay === "B" ? amber : null],
     ]) {
       c.fillStyle = color || "#b1cadd";
       c.fillText(label, ...xy([u, v]));
@@ -157,7 +159,8 @@
     if (estimate) {
       if (!loc?.pose) c.globalAlpha = 0.63;
       const [x, y, yaw] = estimate,
-        [a, b] = xy([(x + 10) / 0.05 - 0.5, 383.5 - (y + 10) / 0.05]);
+        { origin, resolution, height } = plan.grid,
+        [a, b] = xy([(x - origin) / resolution - 0.5, height - 0.5 - (y - origin) / resolution]);
       if (a > 0 && b > 0 && a < w && b < h) arrow(c, a, b, Math.min(scale * 5.7, 15), Math.PI - yaw);
       else {
         c.fillStyle = amber;
@@ -292,9 +295,9 @@
     text("hz", fmt(f?.hz, 1));
     text("age", f?.scan_age < 60 ? Math.round(f.scan_age * 1000) : "—");
     $("age").classList.toggle("warn", !f?.scan);
-    const target = leg?.target, mapped = f?.mapped;
+    const target = leg?.world, mapped = f?.mapped;
     text("distance", fmt(state.task.active ? (target && mapped ?
-      Math.hypot((target[0]+0.5)*0.05-10-mapped[0],(383.5-target[1])*0.05-10-mapped[1]) : null) : loc?.distance));
+      Math.hypot(target[0] - mapped[0], target[1] - mapped[1]) : null) : loc?.distance));
     text("task", state.task.preparing ? "起点定位" : leg?.name || (loc?.pose ? loc.info : race ? "等待匹配" : different ? "未对齐赛道" : "等待赛道定位"));
     all("#stages li").forEach((li) => {
       li.classList.toggle("current", li.dataset.stage === leg?.stage);
@@ -493,10 +496,11 @@
     if (state.location?.source === "DR") return choose("clear");
     if (!state.location?.canAlign || state.map.mode !== "live") return loadMap("race");
     const revision = state.revision;
+    const heading = Number.isFinite(plan?.startHeading) ? "（地图航向 " + fmt(plan.startHeading, 1) + "°）" : "";
     if (
       await ask(
         "对齐期末赛道起点",
-        "仅当小车已停在起点且车头沿图中起点的路线朝下时确认。本机将由此推算位置，误差会随行驶累积。此操作不会改变车端定位。",
+        "仅当小车已停在起点且车头对准起步方向" + heading + "时确认。本机将由此推算位置，误差会随行驶累积。此操作不会改变车端定位。",
         "确认在起点",
       )
     )

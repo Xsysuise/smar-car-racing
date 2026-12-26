@@ -5,7 +5,7 @@ import math
 from types import SimpleNamespace as Obj
 from unittest import TestCase
 
-from fusion.bag import _events
+from fusion.bag import ENCODER_TOPIC, _events
 
 
 def header(stamp, frame):
@@ -75,6 +75,16 @@ class CourseBag(TestCase):
         self.assertNotIn("pose", events[0])
         self.assertEqual(events[0]["v"], -0.22)
         json.dumps((events, meta), allow_nan=False)
+
+    def test_encoder_interval_frame_and_status_are_preserved(self):
+        msg = Obj(header=header(1, "/rear_axle"), vector=Obj(x=-0.01, y=0.1, z=1.0))
+        events, _ = _events([(ENCODER_TOPIC, msg, None), imu(2)])
+        self.assertEqual(
+            events[0], dict(t=0.0, kind="encoder", ds=-0.01, dt=0.1, valid=True)
+        )
+        msg.header.frame_id = "base_footprint"
+        with self.assertRaisesRegex(ValueError, "encoder_frame"):
+            _events([(ENCODER_TOPIC, msg, None), imu(2)])
 
     def test_pitch_mount_and_wrong_frame(self):
         tilt = imu(2)

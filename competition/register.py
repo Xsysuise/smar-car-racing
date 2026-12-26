@@ -1,4 +1,4 @@
-"""Offline comparison of two course surveys. Does not write any driving settings."""
+"""Historical 2026-12-24 survey comparison. Use verify_reference for the V4 baseline."""
 
 import json
 from hashlib import sha256

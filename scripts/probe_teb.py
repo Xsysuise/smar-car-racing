@@ -51,11 +51,19 @@ def main():
     from nav_msgs.msg import OccupancyGrid, Odometry, Path
     from sensor_msgs.msg import LaserScan
 
-    bay, key = os.environ["RACE_PROBE"].split("_")
-    assert bay in ("A", "B") and key in ("cross", "park", "exit")
-    legs = json.loads(os.environ["RACE_ROUTES"])["legs"][bay]
+    fixture = os.environ["RACE_PROBE"]
+    bay, key, *offset = fixture.split("_")
+    assert bay in ("A", "B") and key in ("cross", "inner", "gate", "turn", "align", "park", "exit")
+    routes = json.loads(os.environ["RACE_ROUTES"])
+    legs = routes["legs"][bay]
     index = next(i for i, leg in enumerate(legs) if leg[0] == key)
-    start = legs[index - 1][1]
+    start = dict(legs[index - 1][1])
+    if offset:
+        assert key == "turn" and len(offset) == 1
+        sign = {"left": 1, "right": -1}[offset[0]]
+        start["x"] -= sign * 0.01 * math.sin(start["yaw"])
+        start["y"] += sign * 0.01 * math.cos(start["yaw"])
+        start["yaw"] += sign * math.radians(1)
     _, goal, limit, profile, global_profile = legs[index]
     preview = "/xsysuise_racing/preview/cmd_vel"
     teb = "/move_base/TebLocalPlannerROS"
@@ -113,7 +121,11 @@ def main():
         client = Client(name, timeout=2)
         actual = client.update_configuration(settings.copy())
         assert all(actual[k] == v for k, v in settings.items()), settings
-    assert profile["include_costmap_obstacles"] and limit > 0
+    assert profile["include_costmap_obstacles"]
+    straight = key in ("cross", "park", "exit")
+    assert (limit > 0) == straight
+    backwards = key not in ("cross", "exit")
+    assert profile["allow_init_with_backwards_motion"] == backwards
     plans, commands = [], []
     rospy.Subscriber(teb + "/local_plan", Path, plans.append)
     rospy.Subscriber(preview, Twist, commands.append)
@@ -140,10 +152,19 @@ def main():
     c, s = math.cos(goal["yaw"]), math.sin(goal["yaw"])
     offsets = [abs((p.pose.position.x - goal["x"]) * s - (p.pose.position.y - goal["y"]) * c)
                for plan in plans for p in plan.poses]
-    direction = -1 if key == "park" else 1
+    direction = -1 if backwards else 1
     cap = profile["max_vel_x_backwards" if direction < 0 else "max_vel_x"]
     speeds = [cmd.linear.x for cmd in commands if cmd.linear.x != 0]
     assert len(speeds) >= 3 and all(0 < v * direction <= cap + 1e-6 for v in speeds), (bay, key, speeds)
+    if not straight:
+        # TEB turning radius is a soft cost. Reject a preview that actually
+        # requests a tighter arc than the chassis model can follow.
+        moving = [cmd for cmd in commands if cmd.angular.z]
+        radius = min((abs(c.linear.x / c.angular.z) for c in moving), default=math.inf)
+        assert radius >= routes["radius"], (bay, key, radius)
+        print(f"{fixture}: {len(plans)} fixed-pose reverse plans, min radius {radius:.3f} m, preview "
+              f"{min(speeds):+.4f} to {max(speeds):+.4f} m/s")
+        return
     print(f"{bay} {key}: {len(plans)} fixed-pose TEB plans, peak lateral offset "
           f"{max(offsets):.4f}/{limit:.3f} m, preview {min(speeds):+.4f} to {max(speeds):+.4f} m/s")
     assert all(d <= limit + 1e-6 for d in offsets), (bay, key, max(offsets), limit)

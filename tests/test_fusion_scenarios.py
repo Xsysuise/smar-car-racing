@@ -3,6 +3,7 @@
 import math
 from unittest import TestCase
 
+from fusion.kinematics import center_to_rear
 from fusion.scenarios import scenarios
 
 
@@ -41,7 +42,9 @@ class ScenarioTests(TestCase):
             for e in self.trials["turn_reverse"]
             if e["kind"] == "truth"
         }
-        path = [p for t, p in truth.items() if 6 <= t <= 8]
+        # The missing 6 cm is measured at the driven rear axle. The centre
+        # traces a longer arc and has a nonzero lateral velocity in a turn.
+        path = [center_to_rear(p) for t, p in truth.items() if 6 <= t <= 8]
         distance = sum(math.dist(a[:2], b[:2]) for a, b in zip(path, path[1:]))
         self.assertAlmostEqual(0.14 * 2 - distance, 0.06, places=4)
         self.assertAlmostEqual(truth[18][2], math.pi / 2)

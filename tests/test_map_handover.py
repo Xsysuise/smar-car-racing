@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from console import maps
-from competition import check_map
+from competition import check_map, course
 from telemetry.handover import Handover, request
 from telemetry.view import Reader, Manual
 
@@ -62,7 +62,8 @@ class MapTests(unittest.TestCase):
     def test_blank_and_live_separate(self):
         self.assertEqual(maps.selection(dict(mode="blank"))["seed"], [0, 0, 0])
         self.assertNotIn("grid", maps.selection(dict(mode="live")))
-        self.assertEqual(maps.START_POSE, [-1.082, 5.312, 0])
+        start = course.START
+        self.assertEqual(maps.START_POSE, [start.x, start.y, start.yaw])
 
     @unittest.skipUnless((check_map.MAP_DIR / "map.yaml").is_file(), "需要本机期末图")
     def test_renamed_official_import(self):
@@ -77,6 +78,8 @@ class MapTests(unittest.TestCase):
         )
         self.assertEqual(config, maps.selection(dict(mode="race")))
         self.assertEqual(config["seed"], maps.START_POSE)
+        config["seed"][2] += 1
+        self.assertEqual(maps.selection(dict(mode="race"))["seed"][2], course.START.yaw)
 
 
 class HandoverTests(unittest.TestCase):

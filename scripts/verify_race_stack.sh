@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Load the real Noetic plugins in a private container without hardware.
 # bash scripts/verify_race_stack.sh --local  (synthetic goals and sensors only)
+# bash scripts/verify_race_stack.sh --reverse  (reverse bends, no hardware)
+# bash scripts/verify_race_stack.sh --gated  (verify arbiter input in a networkless container)
 # bash scripts/verify_race_stack.sh --fetch  (first run)
 # bash scripts/verify_race_stack.sh          (offline)
 set -eo pipefail
@@ -9,8 +11,8 @@ root="$(cd "$(dirname "$0")/.." && pwd -P)"
 cache="${RACE_NAV_CACHE:-$root/run/nav-runtime}"
 image=ros-noetic-course:latest
 case "${1:-}" in
-    --fetch|--local|"") ;;
-    *) echo "Usage: $0 [--fetch|--local]" >&2; exit 2 ;;
+    --fetch|--local|--reverse|--gated|"") ;;
+    *) echo "Usage: $0 [--fetch|--local|--reverse|--gated]" >&2; exit 2 ;;
 esac
 [[ -r "$root/competition/map/map.yaml" && -r "$root/competition/map/map.pgm" ]] ||
     { echo "Missing private competition/map/map.yaml or map.pgm" >&2; exit 2; }
@@ -70,7 +72,7 @@ PY
 )
 run_check() {
 "${runtime[@]}" -i -e ROS_HOSTNAME=127.0.0.1 -e ROS_MASTER_URI=http://127.0.0.1:11321 \
-    -e "RACE_ROUTES=$routes" -e "RACE_PROBE=${1:-}" \
+    -e "RACE_MODE=$online" -e "RACE_ROUTES=$routes" -e "RACE_PROBE=${1:-}" \
     --mount "type=bind,src=$root/scripts/probe_teb.py,dst=/probe_teb.py,readonly" \
     --mount "type=bind,src=$root/car_packages/scorpio_web_teleop,dst=/ws/scorpio_web_teleop,readonly" \
     --mount "type=bind,src=$root/competition/map,dst=/map,readonly" \
@@ -93,7 +95,10 @@ if [[ -n "$RACE_PROBE" ]]; then
     sed '/<node pkg="amcl"/,/<\/node>/d' /ws/scorpio_web_teleop/launch/race_navigation.launch > /tmp/probe.launch
     launch=(/tmp/probe.launch)
 fi
-roslaunch --screen -p 11321 "${launch[@]}" map_yaml:=/map/map.yaml enable_drive:=false >start.log 2>&1 &
+# The alternate mode has no arbiter, converter, actuator subscriber or physical devices.
+gated=false
+if [[ "$RACE_MODE" == --gated ]]; then gated=true; fi
+roslaunch --screen -p 11321 "${launch[@]}" map_yaml:=/map/map.yaml enable_drive:="$gated" >start.log 2>&1 &
 job=$!
 trap 'kill -INT "$job" 2>/dev/null || true; wait "$job" || true' EXIT
 # roslaunch starts its own private master asynchronously.
@@ -147,7 +152,13 @@ local = rospy.wait_for_message("/move_base/local_costmap/costmap", OccupancyGrid
 assert local.header.frame_id == "odom" and 0 in local.data
 assert not rospy.wait_for_message("/move_base/status", GoalStatusArray, timeout=2).status_list
 topics = dict(rospy.get_published_topics())
-assert "/xsysuise_racing/preview/cmd_vel" in topics
+preview, planned = "/xsysuise_racing/preview/cmd_vel", "/xsysuise_racing/planner/cmd_vel"
+chosen, other = (planned, preview) if os.environ["RACE_MODE"] == "--gated" else (preview, planned)
+publishers, subscribers, _ = map(dict, rospy.get_master().getSystemState()[2])
+assert chosen in topics and other not in topics
+assert publishers[chosen] == ["/move_base"] and not subscribers.get(chosen)
+assert not {"/cmd_vel", "/ackermann_cmd"} & (publishers.keys() | subscribers.keys())
+print("Verified sole isolated move_base output", chosen)
 assert not {"/cmd_vel", "/ackermann_cmd", "/scan", "/odometry/filtered"} & topics.keys()
 print("Verified map, move_base, TEB profile, local costmap and isolated velocity topic")
 
@@ -199,7 +210,8 @@ for bay, legs in routes["legs"].items():
         assert all(response[k] == v for k, v in profile.items()), (bay, key, profile)
         factor = global_profile["cost_factor"]
         assert factor == (0.01 if axis_limit else original["cost_factor"]), (key, factor)
-        assert global_profile["orientation_mode"] == (2 if key in ("park", "exit") else 1)
+        mode = 2 if key in ("park", "exit") else 4 if profile["allow_init_with_backwards_motion"] else 1
+        assert global_profile["orientation_mode"] == mode
         xy = query(start, goal, global_profile)
         if (len(xy) < 2 or len(baseline) < 2
                 or not all(0 <= cost(p) < 99 for p in (start, goal))
@@ -230,10 +242,15 @@ PY
 OFFLINE
 }
 
-if [[ "$online" == --local ]]; then
+if [[ "$online" == --local || "$online" == --reverse ]]; then
     # Independent masters prevent TF, action or costmap history leaking between fixtures.
     jobs=()
-    for segment in A_cross A_park B_park A_exit B_exit; do
+    segments=(A_cross A_park B_park A_exit B_exit)
+    if [[ "$online" == --reverse ]]; then
+        # The approach is common until the lane-specific turn at WP12.
+        segments=(A_inner A_gate A_turn A_align B_align A_turn_left A_turn_right)
+    fi
+    for segment in "${segments[@]}"; do
         run_check "$segment" &
         jobs+=("$!")
     done

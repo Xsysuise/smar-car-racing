@@ -7,7 +7,7 @@
     <node pkg="robot_localization" type="ekf_localization_node" name="ekf"
           clear_params="true" required="true" output="screen">
       <rosparam file="$(dirname)/wheel_imu.yaml"/>
-      <remap from="odometry/filtered" to="/fusion/odometry"/>
+      <remap from="odometry/filtered" to="/fusion/rear/odometry"/>
       <remap from="/tf" to="/fusion/ekf/tf"/>
       <remap from="/tf_static" to="/fusion/ekf/tf_static"/>
       <remap from="/diagnostics" to="/fusion/ekf/diagnostics"/>
@@ -19,7 +19,7 @@
           name="ekf_assisted" clear_params="true" required="true" output="screen">
       <rosparam file="$(dirname)/wheel_imu.yaml"/>
       <rosparam file="$(dirname)/laser.yaml"/>
-      <remap from="odometry/filtered" to="/fusion/assisted"/>
+      <remap from="odometry/filtered" to="/fusion/rear/assisted"/>
       <remap from="/tf" to="/fusion/ekf_assisted/tf"/>
       <remap from="/tf_static" to="/fusion/ekf_assisted/tf_static"/>
       <remap from="/diagnostics" to="/fusion/ekf_assisted/diagnostics"/>
@@ -32,7 +32,7 @@
       <rosparam file="$(dirname)/wheel_imu.yaml"/>
       <remap from="/fusion/input/wheel" to="/fusion/input/delta_wheel"/>
       <remap from="/fusion/input/imu" to="/fusion/input/delta_imu"/>
-      <remap from="odometry/filtered" to="/fusion/delta"/>
+      <remap from="odometry/filtered" to="/fusion/rear/delta"/>
       <remap from="/tf" to="/fusion/ekf_delta/tf"/>
       <remap from="/tf_static" to="/fusion/ekf_delta/tf_static"/>
       <remap from="/diagnostics" to="/fusion/ekf_delta/diagnostics"/>

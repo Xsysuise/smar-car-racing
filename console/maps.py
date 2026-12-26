@@ -12,7 +12,7 @@ from competition import check_map
 from competition.course import START
 
 MAX_BYTES = 4 * 1024 * 1024
-START_POSE = [round(START.x, 5), round(START.y, 5), START.yaw]
+START_POSE = [START.x, START.y, START.yaw]
 
 
 def number(x):
@@ -107,7 +107,7 @@ def selection(payload):
             )
         except (ValueError, OSError) as exc:
             raise ValueError("本地期末地图缺失或校验失败") from exc
-        return dict(mode=mode, grid=grid, seed=START_POSE)
+        return dict(mode=mode, grid=grid, seed=START_POSE.copy())
     if mode == "custom":
         data = payload.get("image")
         if not isinstance(data, str) or len(data) > 5600000:

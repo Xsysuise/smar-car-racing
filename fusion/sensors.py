@@ -4,6 +4,8 @@ import math
 import statistics
 from collections import Counter, deque
 
+from .kinematics import center_to_rear
+
 MAX_AGE = 0.25
 MAX_STEP = 0.25
 
@@ -37,13 +39,54 @@ class Inputs:
         self.stationary = False
         self.previous_laser = None
         self.now = -1.0
+        self.last_encoder = None
+        self.wheel_source = None
+
+    def _encoder(self, event):
+        """Validate a signed interval. A missing interval is never a zero tick."""
+        t = event["t"]
+        prior = self.last_encoder
+        if prior is not None and t <= prior:
+            self.stats["encoder_bad_time"] += 1
+            return None
+        self.last_encoder = t
+        ds, dt = event.get("ds"), event.get("dt")
+        # The first JZD counter read seeds the driver's baseline. It carries
+        # no interval and provides no evidence that the car is stationary.
+        if prior is None and event.get("valid") is False and ds == dt == 0:
+            self.stats["encoder_baseline"] += 1
+            return None
+        if (
+            event.get("valid") is not True
+            or not number(ds)
+            or not number(dt)
+            or not 0.005 <= dt <= MAX_STEP
+            or abs(ds) > dt
+        ):
+            self.stats["encoder_invalid"] += 1
+        elif prior is not None and dt > t - prior + 0.002:
+            self.stats["encoder_overlap"] += 1
+        else:
+            if prior is not None and t - prior > dt + 0.002:
+                # Still use this well-formed interval, but flag earlier lost travel.
+                self.stats["encoder_missing"] += 1
+                self._reset_still()
+            self.stats["encoder"] += 1
+            return ds / dt
+        self._reset_still()
+        return None
+
+    def _reset_still(self):
+        self.stationary = False
+        self.still.clear()
+        self.recent_speed.clear()
 
     def fresh(self, kind, t):
         return 0 <= t - self.last.get(kind, -math.inf) <= MAX_AGE
 
     def push(self, event):
         kind, t = event["kind"], event["t"]
-        if kind not in ("wheel", "imu", "laser"):
+        if kind not in ("wheel", "imu", "laser", "encoder"):
             raise ValueError("Only sensor events are accepted")
         if not number(t) or t < 0 or t < self.now or t <= self.last.get(kind, -1):
             self.stats[kind + "_bad_time"] += 1
@@ -51,16 +94,24 @@ class Inputs:
         self.now = t
         if kind == "laser":
             return self.laser(event)
-        key = "v" if kind == "wheel" else "w"
-        value = event.get(key)
+        if kind in ("wheel", "encoder"):
+            if self.wheel_source is not None and self.wheel_source != kind:
+                raise ValueError("同一 EKF 不能混用编码器增量和里程计速度")
+            self.wheel_source = kind
+        if kind == "encoder":
+            value = self._encoder(event)
+            if value is None:
+                return None
+            kind, key = "wheel", "v"
+        else:
+            key = "v" if kind == "wheel" else "w"
+            value = event.get(key)
         if not number(value) or abs(value) > (1.5 if key == "v" else 3.0):
             self.stats[kind + "_invalid"] += 1
             return None
         if kind in self.last and not self.fresh(kind, t):
             self.stats[kind + "_gap"] += 1
-            self.stationary = False
-            self.still.clear()
-            self.recent_speed.clear()
+            self._reset_still()
         self.last[kind] = t
         if kind == "wheel":
             self.v = value
@@ -125,7 +176,9 @@ class Inputs:
             self.stats["laser_invalid"] += 1
             return None
         prev = self.previous_laser
-        self.previous_laser = t, tuple(pose)
+        # RF2O observations are of the vehicle centre. Remove the lever arm
+        # before differencing, including when the vehicle is reversing.
+        self.previous_laser = t, center_to_rear(pose)
         if prev is None:
             return None
         dt = t - prev[0]
@@ -138,8 +191,11 @@ class Inputs:
         if not (self.fresh("wheel", t) and self.fresh("imu", t)):
             self.stats["laser_unpaired"] += 1
             return None
-        dx, dy, da = relative(prev[1], pose)
-        v, w = dx / dt, da / dt
+        dx, dy, da = relative(prev[1], self.previous_laser[1])
+        # Project the chord along the midpoint heading, correcting arc length.
+        c, s = math.cos(da / 2), math.sin(da / 2)
+        dx, dy = c * dx + s * dy, c * dy - s * dx
+        v, w = dx / dt * (da / (2 * s) if s else 1.0), da / dt
         if (
             abs(v - self.v) > 0.30
             or abs(dy / dt) > 0.18
@@ -163,7 +219,13 @@ def prepare(rows):
             clean.append(obs)
     if not inputs.stats["wheel"] or not inputs.stats["imu"]:
         raise ValueError("缺少轮速或 IMU，无法做双源对照")
-    return clean, dict(inputs.stats, gyro_bias_rad_s=inputs.bias)
+    stats = dict(inputs.stats, gyro_bias_rad_s=inputs.bias)
+    stats["wheel_source"] = inputs.wheel_source
+    stats["lost_encoder_interval"] = any(
+        inputs.stats["encoder_" + name]
+        for name in ("invalid", "overlap", "missing", "bad_time")
+    )
+    return clean, stats
 
 
 def incremental(rows):

@@ -13,9 +13,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .agent import master_pid
+from .gate import PLANNER_INPUT, VelocityGate
 from .handover import SERVICE_ERRORS, Handover, speeds
 from .lidar import g6_issue
-from .navigation import GLOBAL, TEB, Run, course, stopped
+from .navigation import GLOBAL, TEB, Planner, Run, blockers, course, segment_issue, stopped
+from .quality import corridor_clear, map_issue, planar_covariance
+from .runtime import VehicleLoop
 from .signals import orientation
 from .storage import PROFILES
 
@@ -95,12 +98,14 @@ class Reader:
         self.shared = None
         self.last_web = self.last_status = -math.inf
         self.planner_idle = False
+        self.active_goal = None
         self.conflict_reason = "正在确认控制权"
         self.conflict_until = time.monotonic() + 1
         self.seq = 0
         self.travel = 0.0
         self.costmap = None
-        self.run = Run()
+        self.distance = self.turn = 0.0
+        self.run = Run(lambda: Planner(self.tf))
 
     def scan(self, msg):
         if (
@@ -146,6 +151,8 @@ class Reader:
                 dt = msg.header.stamp.to_sec() - self.odom[0].stamp.to_sec()
                 if 0 < dt < 0.45:
                     self.travel += dt * (self.odom[3] + twist.linear.x) * 0.5
+                    self.distance += dt * (abs(self.odom[3]) + abs(twist.linear.x)) * 0.5
+                    self.turn += dt * (abs(self.odom[4]) + abs(twist.angular.z)) * 0.5
             self.odom = (
                 msg.header,
                 time.monotonic(),
@@ -157,7 +164,16 @@ class Reader:
     def localize(self, msg):
         p = msg.pose.pose
         if msg.header.frame_id.strip("/") == "map":
-            self.amcl = (msg.header, time.monotonic(), pose(p.position, p.orientation))
+            if self.amcl and msg.header.stamp.to_sec() <= self.amcl[0].stamp.to_sec():
+                return
+            self.amcl = (
+                msg.header,
+                time.monotonic(),
+                pose(p.position, p.orientation),
+                planar_covariance(getattr(msg.pose, "covariance", None)),
+                self.distance,
+                self.turn,
+            )
 
     def transform(self, parent, child):
         try:
@@ -172,19 +188,9 @@ class Reader:
         source = msg._connection_header.get("callerid")
         if source == WEB:
             self.last_web = time.monotonic()
-        if source == self.ros.get_name() or (source == PLANNER and self.run.owns()):
+        if source == self.ros.get_name():
             return
-        # move_base may send its final zero just after cancellation has been
-        # acknowledged. Do not confuse that brake with a new driver's input.
-        mission = self.run.mission
-        if (
-            source == PLANNER
-            and mission is not None
-            and mission.state in ("SCAN_HOLD", "VERIFY", "RETRY", "STOPPING")
-            and msg.linear.x == 0.0
-            and msg.angular.z == 0.0
-        ):
-            return
+        # Direct move_base output, including a zero, is never the gated team path.
         if (
             source == WEB
             and self.shared
@@ -210,6 +216,10 @@ class Reader:
         active = [x for x in msg.status_list if x.status in (0, 1, 6, 7)]
         if getattr(msg, "_connection_header", {}).get("callerid") == PLANNER:
             self.planner_idle = not active
+            self.active_goal = (
+                getattr(getattr(active[0], "goal_id", None), "id", None)
+                if len(active) == 1 and active[0].status == 1 else None
+            )
             self.last_status = time.monotonic()
         if any(
             not self.run.owns(getattr(getattr(x, "goal_id", None), "id", ""))
@@ -240,9 +250,20 @@ class Reader:
         if stamp_age(stamp, wall) > 0.5 or not mapped:
             mapped = amcl[2] if age(amcl) <= 0.5 else None
             method = "AMCL"
+        amcl_age = age(amcl)
+        covariance = amcl[3] if amcl and amcl[2] else None
+        issue = map_issue(
+            amcl_age, covariance, self.distance - amcl[4] if amcl else 0.0,
+            self.turn - amcl[5] if amcl else 0.0,
+        )
         hz = sum(t >= now - 3 for t in tuple(self.stamps)) / 3
         return dict(
             scan=points,
+            amcl_age=round(amcl_age, 3),
+            amcl_covariance=covariance,
+            localization_issue=issue,
+            front_clear=corridor_clear(points, 1) if sa <= 0.75 else None,
+            rear_clear=corridor_clear(points, -1) if sa <= 0.75 else None,
             scan_age=round(sa, 3),
             scan_issue=scan[2].get("issue", "") if scan else "",
             hz=round(hz, 1),
@@ -254,6 +275,7 @@ class Reader:
             calibrated=course.CALIBRATED,
             pose_age=max(0.0, stamp_age(stamp, wall)) if method == "TF" else age(amcl),
             costmap=age(self.costmap) <= 0.75,
+            costmap_age=age(self.costmap),
             mapped=mapped,
             method=method if mapped else None,
             conflict=now < self.conflict_until,
@@ -312,6 +334,7 @@ class Topology:
     teb: bool = False
     exclusive: bool = False
     web: bool = False
+    via_conflict: bool = False
     problem: str = ""
 
 
@@ -344,10 +367,16 @@ def topology(ros, shared, local_publisher=False):
     )
     preview_topic = "/xsysuise_racing/preview/cmd_vel"
     preview = PLANNER in pubs.get(preview_topic, ())
+    gated = (
+        not shared and not preview and PLANNER not in sources
+        and set(pubs.get(PLANNER_INPUT, ())) == {PLANNER}
+        and set(subs.get(PLANNER_INPUT, ())) == {ros.get_name()}
+    )
     web = WEB in sources
-    allowed = {PLANNER}
+    allowed = set()
     if shared:
-        allowed.add(WEB)
+        # Preserve the idle shared graph, but never permit direct team output.
+        allowed.update((WEB, PLANNER))
     elif local_publisher:
         allowed.add(ros.get_name())
     other = (sources - allowed) | (steering - {CONVERTER}) | (statuses - {PLANNER})
@@ -373,8 +402,9 @@ def topology(ros, shared, local_publisher=False):
         teb=teb,
         global_planner=global_planner,
         preview=preview,
-        exclusive=chain and planner and PLANNER in sources and not problem,
+        exclusive=chain and planner and gated and not problem,
         web=web,
+        via_conflict=bool(set(pubs.get(TEB + "/via_points", ())) - {ros.get_name()}),
         problem=problem,
     )
 
@@ -395,6 +425,67 @@ class Controller:
         self.interrupted = False
         self.pending = self.stationary_since = None
         self.locked_at = 0
+        self.request = None
+        reader.run.check_sensors = self.check_sensors
+        self.assessment = None
+        self.gate = (
+            VelocityGate(make_publisher, twist, self.permission, self.revoke)
+            if enabled and not self.shared else None
+        )
+
+    def revoke(self, reason):
+        self.reader.conflict_reason = reason
+        self.reader.conflict_until = time.monotonic() + 1.0
+        self.reader.run.revoked = True
+
+    def permission(self, now):
+        # Runs in subscriber and watchdog callbacks. No master calls or FSM lock.
+        reader = self.reader
+        run = reader.run
+        m = run.mission
+        goal = getattr(reader, "active_goal", None)
+        if (
+            not course.CALIBRATED or not m or m.state != "NAVIGATING"
+            or not goal or run.revoked or now >= run.deadline
+            or not run.authorized(run.key) or not run.owns(goal)
+            or now < reader.conflict_until or now - reader.last_status > 0.5
+            or self.drive.active or self.publisher is not None
+            or not self.assessment
+        ):
+            return None
+        sampled, frame = self.assessment
+        lag = now - sampled
+        if (
+            not 0 <= lag <= 0.22 or blockers(frame, False)
+            or not ready(frame) or segment_issue(frame, m.leg)
+            or frame["odom_age"] + lag > 0.40
+            or frame["scan_age"] + lag > 0.75
+            or frame.get("costmap_age", 0) + lag > 0.75
+            or frame.get("amcl_age", 0) + lag > 5.0
+            or frame.get("pose_age", 99) + lag > 0.5
+        ):
+            return None
+        return goal, m.leg
+
+    def reconcile(self):
+        if not self.gate or self.gate.publisher is None:
+            return
+        self.gate.watchdog()
+        if not self.reader.run.busy:
+            self.gate.close()
+            self.refresh = 0
+
+    def check_sensors(self, leg):
+        # Re-sample immediately before each goal, including segment changes.
+        if not self.gate or self.publisher is not None or not self.gate.connect():
+            return False
+        frame = self.sample(True)
+        first = self.reader.run.mission.state == "CHECK"
+        return bool(
+            ready(frame) and not blockers(frame, first)
+            and frame.get("pose_age", 99) <= 0.5
+            and not segment_issue(frame, leg)
+        )
 
     def send(self, linear, angular):
         msg = self.twist()
@@ -413,7 +504,8 @@ class Controller:
     def sample(self, refresh):
         r = self.reader
         if self.enabled and (refresh or time.monotonic() >= self.refresh):
-            self.graph = topology(r.ros, bool(self.shared), self.publisher is not None)
+            local = self.publisher is not None or bool(self.gate and self.gate.publisher)
+            self.graph = topology(r.ros, bool(self.shared), local)
             self.refresh = time.monotonic() + 0.5
         g = self.graph
         problem = g.problem
@@ -434,6 +526,7 @@ class Controller:
             bridge=g.bridge,
             planner=g.planner,
             teb=g.teb,
+            via_conflict=g.via_conflict,
             global_planner=g.global_planner,
             preview=g.preview,
             exclusive=g.exclusive
@@ -441,6 +534,7 @@ class Controller:
             and not self.drive.active
             and not frame["conflict"],
         )
+        self.assessment = (now, frame)
         return frame
 
     def review_stop(self, frame, cmd, manual, fresh, now):
@@ -486,13 +580,33 @@ class Controller:
             )
         frame["exclusive"] = False
 
-    def step(self, cmd):
+    def poll(self):
+        """Advance using fresh vehicle data, never resubmit a previous manual key."""
+        r = self.reader
+        if not r.run.busy and not self.drive.active:
+            return
+        frame = self.sample(False)
+        now = time.monotonic()
+        if self.drive.active and (now - self.last >= 0.28 or not manual_ready(frame)):
+            self.release()
+            self.interrupted = True
+        if r.run.busy:
+            r.run.step(
+                self.request, frame, r.travel,
+                self.enabled and bool(self.request)
+                and now - self.last < 0.45
+                and ready(frame, running=r.run.mission is not None),
+                received=self.last,
+            )
+            self.reconcile()
+
+    def step(self, cmd, received=None):
         r = self.reader
         request = cmd.get("mission")
         manual = (
             self.enabled
             and not request
-            and r.run.mission is None
+            and not r.run.busy
             and cmd.get("manual") is True
             and (not self.shared or cmd.get("handover") is True)
         )
@@ -508,23 +622,34 @@ class Controller:
             (manual and not self.armed) or (request and request.get("launch"))
         )
         now = time.monotonic()
-        fresh = 0 <= now - self.last < 0.28
-        self.last = now
+        received = now if received is None else received
+        fresh = 0 <= received - self.last < 0.28 and 0 <= now - received < 0.28
+        self.last = received
+        self.request = request if cmd.get("manual") is False and cmd.get("ackStop") is None else None
         if manual and (not fresh or self.interrupted):
             frame.update(
                 conflict=True, conflict_reason="手动控制中断，请松键后重新接管"
             )
-        frame["mission"] = r.run.step(
-            request,
-            frame,
-            r.travel,
+        allowed = (
             self.enabled
             and cmd.get("manual") is False
             and cmd.get("ackStop") is None
             and not moving
             and fresh
-            and ready(frame, running=r.run.mission is not None),
+            and ready(frame, running=r.run.mission is not None)
         )
+        # Production heartbeats update the mailbox only. Mode changes, invalid
+        # inputs and first launch remain immediate, independent of timer phase.
+        if (
+            r.run.background and r.run.busy and allowed and request
+            and request.get("id") == r.run.key and not request.get("launch")
+        ):
+            frame["mission"] = r.run.status
+        else:
+            frame["mission"] = r.run.step(
+                request, frame, r.travel, allowed, received=received,
+            )
+        self.reconcile()
         self.review_stop(frame, cmd, manual, fresh, now)
         connected = False
         if manual and fresh and manual_ready(frame) and (self.armed or stopped(frame)):
@@ -612,32 +737,31 @@ def main(profile, allow_manual=False):
     ]
     controls = Controller(reader, allow_manual, rospy.Publisher, Twist)
 
-    def monitor():
-        while not rospy.is_shutdown():
-            controls.drive.watchdog()
-            reader.run.watchdog()
-            time.sleep(0.025)
-
-    threading.Thread(target=monitor, daemon=True).start()
+    if profile == "team" and controls.gate:
+        subs.append(rospy.Subscriber(
+            PLANNER_INPUT, Twist, controls.gate.receive, queue_size=1, tcp_nodelay=True,
+        ))
+    runtime = VehicleLoop(controls)
+    runtime.start()
     check = 0
     try:
         while not rospy.is_shutdown() and select.select([sys.stdin], [], [], 2)[0]:
             line = sys.stdin.readline(512)
             if not line:
                 break
+            received = time.monotonic()
             cmd = json.loads(line)
             if time.monotonic() > check:
                 if master_pid(uri) != owner:
                     break
                 check = time.monotonic() + 1.0
-            frame = controls.step(cmd)
+            frame = runtime.exchange(cmd, received)
             print(
                 json.dumps(frame, allow_nan=False, separators=(",", ":")),
                 flush=True,
             )
     finally:
-        controls.release()
-        reader.run.close()
+        runtime.close()
         time.sleep(0.055)
         rospy.signal_shutdown("view closed")
         del listener, subs

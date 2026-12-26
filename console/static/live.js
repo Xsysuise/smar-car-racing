@@ -127,7 +127,7 @@
     }
     for (const leg of legs) line(c, leg.path.map(xy), "#0a1420", 5);
     legs.forEach((leg, i) => {
-      const active = loc?.index === i,
+      const active = (state?.task?.active ? state.task.index : loc?.index) === i,
         isPark = leg.key === "park",
         color = active ? mint : isPark ? amber : "#629dda";
       line(c, leg.path.map(xy), color, active ? 3.7 : 1.8, isPark ? [4, 3] : []);
@@ -141,9 +141,9 @@
     c.textBaseline = "middle";
     for (const [label, u, v, color] of [
       ["起终点", 178, 48, blue],
-      ["装货", 237, 126],
+      ["装货", 237, 114],
       ["坡道", 173, 201],
-      ["卸货", 114, 146],
+      ["卸货", 114, 142],
       ["A", 114, 91.5, bay === "A" ? amber : null],
       ["B", 114, 78.5, bay === "B" ? amber : null],
     ]) {
@@ -209,7 +209,7 @@
     const pose = live ? (frame === "map" ? state.sample?.mapped : state.sample?.odom) : m.pose;
     text("pose", pose && m.state !== "pick" ? "X " + fmt(pose[0]) + "  Y " + fmt(pose[1]) + " m  " + fmt(pose[2] * 180 / Math.PI, 0) + "°"
       : frame ? frame + " · 等待位姿" : "等待 TF");
-    const labels = {loading:"加载中",live:frame === "map" ? "车端定位" : "里程计",
+    const labels = {mapping:"GMapping 建图",loading:"加载中",live:frame === "map" ? "车端定位" : "里程计",
       matched:"AMCL 已匹配", weak:"匹配不足", pick:"请指定位姿", odom:"相对里程计", seeding:"初始估计 · 匹配中"};
     text("match", (labels[m.state] || "等待定位") + (m.quality != null ? " · " + m.quality + "%" : ""));
     $("match").className = m.state === "matched" ? "good" : ["weak","pick","seeding"].includes(m.state) ? "warn" : "";
@@ -264,7 +264,7 @@
       loc = state.location,
       race = state.map.mode === "race",
       different = state.map.mode !== "live" || f?.grid === "different",
-      leg = plan?.routes[state.bay]?.[loc?.index];
+      leg = plan?.routes[state.bay]?.[state.task.active ? state.task.index : loc?.index];
     $("profile").value = state.profile;
     $("profile").disabled = state.armed;
     mark("status", f ? "实车在线" : "未连接", f ? "good" : "warn");
@@ -273,8 +273,10 @@
     text("hz", fmt(f?.hz, 1));
     text("age", f?.scan_age < 60 ? Math.round(f.scan_age * 1000) : "—");
     $("age").classList.toggle("warn", !f?.scan);
-    text("distance", fmt(loc?.distance));
-    text("task", leg?.name || (loc?.pose ? loc.info : race ? "等待匹配" : different ? "未对齐赛道" : "等待赛道定位"));
+    const target = leg?.target, mapped = f?.mapped;
+    text("distance", fmt(state.task.active ? (target && mapped ?
+      Math.hypot((target[0]+0.5)*0.05-10-mapped[0],(383.5-target[1])*0.05-10-mapped[1]) : null) : loc?.distance));
+    text("task", state.task.preparing ? "起点定位" : leg?.name || (loc?.pose ? loc.info : race ? "等待匹配" : different ? "未对齐赛道" : "等待赛道定位"));
     all("#stages li").forEach((li) => {
       li.classList.toggle("current", li.dataset.stage === leg?.stage);
       if (li.dataset.stage === leg?.stage) li.setAttribute("aria-current", "step");
@@ -326,20 +328,92 @@
     const current = bitmap && performance.now() - decodedAt < 600;
     const waitingForScan = state.profile === "shared" && f?.route === "shared" && f?.odom &&
       f?.scan_age < 2 && ["等待 RViz 实时扫描","等待新鲜扫描、安装变换和里程计"].includes(state.blocked);
-    $("arm").disabled = !current || (!!state.blocked && !waitingForScan) || state.armed || !!pendingClaim;
-    $("stop").disabled = !pendingClaim && !state.armed && !token;
+    $("arm").disabled = !!pendingClaim || (state.armed && !mine) || (!mine && !state.task.active && (!current || (!!state.blocked && !waitingForScan)));
+    $("stop").disabled = !pendingClaim && !state.armed && !token && !state.task.active;
     mark(
       "authority",
       mine ? (state.blocked ? "已暂停" : f?.connected ? "已接管" : "等待底盘") : state.armed ? "其他页面已接管" : "只读观察",
       state.armed ? "warn" : "",
     );
-    text("arm", pendingClaim ? "等待新帧" : mine ? "已接管" : "接管实车");
+    text("arm", pendingClaim ? "等待交接" : mine ? "退出手动控制" : "手动控制");
     text("route", f?.route === "shared" ? "共享遥控 · 需确认交接" : f?.route === "team" ? "本组遥控 · 独立 ROS" : "");
-    text("hint", state.blocked || "按住行驶，松开停车 · 0.10 m/s");
+    text("hint", state.task.active ? "手动控制将先结束本轮任务" : state.blocked || (mine ? "按住行驶，松开停车 · "+fmt(+$("linear").value)+" m/s" : "在下方选择手动控制后可使用方向键"));
+    operations(mine);
     controls.forEach((b) => (b.disabled = !mine || !f?.connected || !!state.blocked || !current));
     drawTrack();
     picture();
   }
+  const details = (id, value) => {
+    if ($(id).textContent !== value) text(id, value);
+    $(id).title = value;
+  };
+  const flag = (id, label, cls = "") => {
+    text(id, label);
+    $(id).className = cls;
+  };
+  function duration(start) {
+    const t = Math.max(0, Math.floor(Date.now()/1000 - start));
+    return Math.floor(t/60) + " 分 " + String(t%60).padStart(2,"0") + " 秒";
+  }
+  function operations(mine) {
+    const t = state.task, r = state.recording, s = state.survey;
+    const mapping = s.state === "mapping", driving = t.active && !t.preparing;
+    const busy = t.active || mapping;
+    if (busy) {
+      $("profile").disabled = $("mapChoice").disabled = $("align").disabled = true;
+      bays.forEach(b => b.disabled = true);
+      if (!t.preparing) $("relocate").disabled = $("pick").disabled = $("resetStart").disabled = true;
+    }
+    text("phaseLabel",t.active ? "任务执行阶段" : "赛道阶段估计");
+    const label = {IDLE:"待命",LOCALIZING:"起点定位",BLOCKED:"未放行",STOPPING:"停车核验",ABORTED:"已取消",
+      UNCONFIRMED:"核查停车",FAILED:"失败",FINISHED:"已完成"}[t.state] || "执行中";
+    flag("taskFlag",label,["UNCONFIRMED","BLOCKED","FAILED"].includes(t.state) ? "warn" : t.active ? "good" : "");
+    details("taskDetail",t.state==="LOCALIZING" ? (state.map.state==="matched" ? "已匹配，请核对起点和车头方向" : "正在起点定位，可在 RViz 指定位姿") :
+      t.detail || "加载期末图，确认起点定位后执行 " + state.bay + " 库路线");
+    text("begin",driving ? "停止任务" : t.preparing ? t.state==="BLOCKED" ? "重新检查并启动" : "结束定位并启动" : "开始任务");
+    $("begin").disabled = mapping || state.armed || t.state==="STOPPING" || !!pendingClaim;
+    $("abortTask").hidden = !t.preparing;
+    flag("driveFlag",mine ? "已接管" : pendingClaim ? "交接中" : "未接管",mine ? "good" : "");
+    const recorder = {idle:"待机",starting:"连接相机",recording:"录制中",closing:"封装中",transferring:"传输中",
+      saved:"已保存",interrupted:"待核实",retry:"传输失败",checking:"查询中",error:"录制失败"};
+    flag("recFlag",r.state==="recording" ? "● "+duration(r.started) : recorder[r.state],r.state==="recording"?"recording":r.detail?"warn":"");
+    const recordText = {recording:"结束录制并传输",retry:"重试传输",interrupted:"结束录制并传输"};
+    text("record",recordText[r.state] || (["idle","error","saved"].includes(r.state) ? "开始录制" : recorder[r.state]+"…"));
+    $("record").disabled = ["starting","closing","transferring","checking"].includes(r.state);
+    $("recCheck").hidden = !["recording","interrupted"].includes(r.state);
+    details("recDetail",r.detail || (r.state==="saved" ? "run/recordings/"+r.file :
+      r.state==="transferring" ? "正在接收并校验 "+fmt(r.size/1048576,1)+" MB" :
+      r.state==="recording" ? "车端录像中，结束前不传输视频" : "车端录制，结束后传至本机 run/recordings"));
+    flag("surveyFlag",mapping ? duration(s.started) : s.file ? "已保存" : "待机",mapping ? "good" : "");
+    text("survey",mapping ? "结束建图并保存" : "绘制地图");
+    $("survey").disabled = t.active || state.armed || !!pendingClaim;
+    $("discard").hidden = !mapping;
+    $("discard").disabled = state.armed;
+    details("surveyDetail",mapping ? state.armed ? "请先退出手动控制，再保存地图" : state.map.note || (state.map.updates ? "地图已更新 "+state.map.updates+" 次，可手动驾驶探索" : "等待首张激光栅格图") :
+      s.file ? "run/maps/"+s.file : "从空白图开始，手动探索后保存到 run/maps");
+  }
+  $("begin").onclick = async () => {
+    setPicking(false);
+    const t = state.task, revision = state.revision;
+    if (!t.active) return choose("task_start");
+    if (!t.preparing) return $("stop").click();
+    if (await ask("结束定位并启动任务", "目标为 "+state.bay+" 库。检查通过后小车会立即行驶，请确认起点和车头方向正确、赛道已清空，并已取得控制权。","确认并检查"))
+      await choose("task_launch",{confirm:true,revision});
+  };
+  $("abortTask").onclick = () => $("stop").click();
+  $("record").onclick = () => choose(["recording","interrupted","retry"].includes(state.recording.state) ? "record_stop" : "record_start");
+  $("recCheck").onclick = () => choose("record_status");
+  $("survey").onclick = () => {
+    setPicking(false);
+    return choose(state.survey.state==="mapping" ? "survey_stop" : "survey_start");
+  };
+  $("discard").onclick = async () => {
+    const revision = state.revision;
+    if (await ask("取消本次建图","退出建图并回到车端实时图，本次地图不会归档。","取消建图")) choose("survey_cancel",{revision});
+  };
+  for (const id of ["linear","angular"]) $(id).oninput = () => {
+    text(id+"Value",fmt(+$(id).value)+(id==="linear"?" m/s":" rad/s"));
+  };
   async function choose(action, extra = {}) {
     try {
       state = await post(action, extra);
@@ -380,6 +454,15 @@
   }
   $("arm").onclick = async () => {
     setPicking(false);
+    if (token) return drop();
+    if (state.task.active) {
+      try {
+        await post("stop");
+        const until = performance.now()+4500;
+        while (state.task.active && performance.now()<until) await new Promise(resolve=>setTimeout(resolve,80));
+        if (state.task.active || state.task.state==="UNCONFIRMED") return notify("尚未确认停车，请现场核实");
+      } catch(e) {return notify(e.message);}
+    }
     const profile = state.profile,
       revision = state.revision;
     if (
@@ -434,7 +517,7 @@
     }
     const key = held,
       n = ++serial;
-    post("drive", { token, n, key, frame: state.frame }).catch((e) => {
+    post("drive", { token, n, key, frame: state.frame, linear:+$("linear").value,angular:+$("angular").value }).catch((e) => {
       if (n === serial && token) {
         drop();
         notify(e.message);
@@ -474,7 +557,7 @@
     move(direction ? direction + turn : "");
   }
   function keyboard(e) {
-    if (e.code === "Space" && (state?.armed || token || pendingClaim)) {
+    if (e.code === "Space" && (state?.armed || state?.task.active || token || pendingClaim)) {
       e.preventDefault();
       if (!e.repeat && e.type === "keydown") $("stop").click();
       return;
@@ -485,7 +568,7 @@
       if (token) drop();
       return;
     }
-    if (!token || pointer !== null || e.repeat) return;
+    if (!token || pointer !== null || e.repeat || (e.target.type==="range" && e.code.startsWith("Arrow") && e.type==="keydown")) return;
     if (e.type === "keydown" && (e.metaKey || e.ctrlKey || e.altKey)) {
       drop();
       return;
@@ -545,7 +628,7 @@
       await loadMap("custom", { name:meta.name, yaml, image:btoa(raw) });
     } catch { notify("文件读取失败"); }
   };
-  $("resetStart").onclick = () => loadMap("race");
+  $("resetStart").onclick = () => state.task.preparing ? choose("task_reset") : loadMap("race");
   $("pick").onclick = () => setPicking(!picking);
   $("relocate").onclick = () => {
     setPicking(false);

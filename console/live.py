@@ -8,9 +8,12 @@ import subprocess
 import threading
 import time
 
-from console import maps
-from console.renderer import Renderer
 from competition.observer import Observer, reference
+from console import maps, survey
+from console.recording import Recorder
+from console.renderer import Renderer
+from console.task import Task
+from telemetry.handover import speeds
 from telemetry.storage import PROFILES
 from telemetry.view import KEYS, ready
 
@@ -50,6 +53,9 @@ class Live:
         self.digest, _ = reference()
         self.observer = Observer(self.digest)
         self.renderer = Renderer(desktop)
+        self.recorder = Recorder(self.ip, key)
+        self.task = Task()
+        self.survey = dict(state="idle")
         self.view = None
         self.map_attempt = None
         self.revision = self.count = 0
@@ -59,12 +65,14 @@ class Live:
         self.release()
 
     def release(self):
+        self.linear, self.angular = speeds()
         self.token = None
         self.direction = ""
         self.number = -1
         self.until = self.pressed = 0
 
     def reset(self, bay=None, keep_view=False):
+        self.task.disconnected()
         if not keep_view:
             self.view = None
         self.release()
@@ -121,13 +129,27 @@ class Live:
         ):
             self.release()
         control = dict(manual=bool(self.token) and not paused, key=self.direction)
+        if control["manual"] and self.direction:
+            control.update(linear=self.linear, angular=self.angular)
+        if self.task.key:
+            if now - self.watched > 0.8 or now - self.received > 0.45:
+                self.task.stop()
+            request = self.task.command(self.observer.bay)
+            if request:
+                control.update(mission=request)
         if control["manual"] and self.profile == "shared":
             control["handover"] = True
         return control
 
     def command(self, p):
         # Parsing an image must not hold the manual-control lock.
-        config = maps.selection(p) if p.get("action") == "map" else None
+        config = (
+            maps.selection(p)
+            if p.get("action") == "map"
+            else maps.selection({"mode": "race"})
+            if p.get("action") in ("task_start", "task_reset")
+            else None
+        )
         with self.lock:
             action = p.get("action")
             now = self.clock()
@@ -136,10 +158,16 @@ class Live:
                 self.watched = now
                 return self.state()
             if action == "stop":
+                self.task.stop()
                 self.release()
                 return {"ok": True}
             if p.get("revision") != self.revision:
                 raise ValueError("观测来源已更新，请重试")
+            if action in ("record_start", "record_stop", "record_status"):
+                if action == "record_start" and not self.manual:
+                    raise ValueError("未配置实车控制地址")
+                self.recorder.command(action.split("_")[1], self.profile)
+                return self.state()
             if action == "camera":
                 self.renderer.camera(self.profile, p)
                 return {"ok": True}
@@ -160,11 +188,67 @@ class Live:
                 ):
                     self.release()
                     raise ValueError("画面滞后，已解除接管")
+                try:
+                    self.linear, self.angular = speeds(
+                        p.get("linear", 0.1), p.get("angular", 0.24)
+                    )
+                except ValueError:
+                    self.release()
+                    raise
                 self.number, self.direction, self.pressed = n, key, now
                 self.until = now + 15
                 return {"ok": True}
             if self.token:
                 raise ValueError("请先解除实车接管")
+            mapping = self.survey["state"] == "mapping"
+            if mapping and action not in ("survey_stop", "survey_cancel", "arm"):
+                raise ValueError("请先结束建图")
+            if self.task.key:
+                raise ValueError("请先停止本轮任务并等待停车确认")
+            if self.task.preparing and action not in (
+                "task_launch",
+                "relocate",
+                "task_reset",
+            ):
+                raise ValueError("请先退出起点定位")
+            if action == "task_launch" and p.get("confirm") is True:
+                self.task.launch(self, now)
+                self.revision += 1
+                return self.state()
+            if action in (
+                "task_start",
+                "task_reset",
+                "survey_start",
+                "survey_stop",
+                "survey_cancel",
+            ):
+                if action == "task_start":
+                    self.task.begin()
+                elif action == "task_reset" and self.task.preparing:
+                    self.task.status = dict(state="LOCALIZING", detail="重新核对起点")
+                elif action == "survey_start":
+                    config = survey.begin()
+                    self.survey = dict(state="mapping", started=config["started"])
+                elif action in ("survey_stop", "survey_cancel") and mapping:
+                    if action == "survey_stop":
+                        pic = self.renderer.current(self.profile)
+                        config = survey.finish(
+                            self.renderer.selected,
+                            (pic.meta or {}).get("pose") if pic else None,
+                        )
+                        self.survey = dict(state="saved", file=config["name"])
+                    else:
+                        config = dict(mode="live")
+                        self.survey = dict(state="idle")
+                else:
+                    raise ValueError("操作状态已变化")
+                action = "map"
+            if (
+                action in ("map", "profile", "bay", "clear", "align")
+                and not self.task.active
+                and self.task.status["state"] != "UNCONFIRMED"
+            ):
+                self.task = Task()
             if action in ("map", "relocate"):
                 if action == "map":
                     self.renderer.load_map(config)
@@ -264,6 +348,13 @@ class Live:
                 message="" if f else self.error or "数据中断，重连中",
                 blocked=self.reason(now),
                 armed=bool(self.token),
+                task=dict(
+                    self.task.status,
+                    active=self.task.active,
+                    preparing=self.task.preparing,
+                ),
+                recording=self.recorder.status(),
+                survey=self.survey,
                 frame=self.count,
                 sample=dict(f, scan=scan, scan_age=round(f["scan_age"] + lag, 3))
                 if f
@@ -287,6 +378,7 @@ class Live:
         self.count += 1
         self.received = now
         self.frame = f
+        self.task.accept(f)
         pic = self.renderer.current(self.profile)
         meta = (pic.meta or {}) if pic and now - pic.received < 0.6 else {}
         attempt = (meta.get("id"), meta.get("attempt"))
@@ -294,6 +386,8 @@ class Live:
             # Native RViz can receive a new seed independently of the web UI.
             if self.map_attempt is not None:
                 self.release()
+                if self.task.key:
+                    self.task.stop()
             self.map_attempt = attempt
             self.observer = Observer(self.digest, self.observer.bay)
         mode = meta.get("mode", self.renderer.selected["mode"])
@@ -340,7 +434,11 @@ class Live:
         return bool(
             self.ip
             and not self.shutdown.is_set()
-            and (self.renderer.visible or self.clock() - self.watched < 12)
+            and (
+                self.renderer.visible
+                or self.survey["state"] == "mapping"
+                or self.clock() - self.watched < 12
+            )
         )
 
     def stream(self, profile):
@@ -381,6 +479,8 @@ class Live:
                 sent = self.clock()
                 with self.lock:
                     cmd = self.control(sent)
+                    if cmd.get("mission"):
+                        self.task.sent = True
                 proc.stdin.write((json.dumps(cmd) + "\n").encode())
                 proc.stdin.flush()
                 if not select.select([proc.stdout], [], [], 8 if first else 1.0)[0]:

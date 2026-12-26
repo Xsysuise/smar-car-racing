@@ -8,17 +8,18 @@ import base64
 import json
 import threading
 import time
-from math import atan2, cos, sin, hypot
+from math import atan2, cos, hypot, sin
 
 import numpy as np
 import rospy
 import tf2_ros
-from scipy.ndimage import distance_transform_edt
-from tf.transformations import quaternion_matrix
 from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
 from nav_msgs.msg import OccupancyGrid
+from scipy.ndimage import distance_transform_edt
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import String
+from survey import Survey
+from tf.transformations import quaternion_matrix
 
 
 def compose(a, b):
@@ -46,7 +47,7 @@ def xytheta(p, q):
 def make_grid(config):
     grid = OccupancyGrid()
     info = grid.info
-    if config["mode"] == "blank":
+    if config["mode"] in ("blank", "mapping"):
         info.width = info.height = 400
         info.resolution = 0.05
         info.origin.position.x = info.origin.position.y = -10
@@ -67,6 +68,7 @@ class Localization:
     def __init__(self, display):
         self.lock = threading.RLock()
         self.display = display
+        self.survey = None
         self.live = self.grid = self.offset = self.seed = self.scan = self.pose = None
         self.epoch = self.count = self.attempt = 0
         self.mode = "live"
@@ -93,6 +95,7 @@ class Localization:
             ),
         ]
         self.last_tick = 0.0
+        self.last_tf_stamp = None
         threading.Thread(target=self.refresh, daemon=True).start()
 
     def refresh(self):
@@ -128,6 +131,9 @@ class Localization:
 
     def load(self, cfg):
         with self.lock:
+            if self.survey:
+                self.survey.close()
+                self.survey = None
             self.epoch = cfg["id"]
             self.mode = cfg["mode"]
             self.note = ""
@@ -143,6 +149,8 @@ class Localization:
                     self.display.publish(empty)
                 return
             self.prepare(make_grid(cfg), cfg.get("seed"))
+            if self.mode == "mapping":
+                self.survey = Survey(self, cfg["session"])
 
     def prepare(self, grid, seed):
         self.grid = grid
@@ -157,7 +165,7 @@ class Localization:
         )
         self.extent = None
         self.distance = None
-        if self.mode != "blank":
+        if self.mode not in ("blank", "mapping"):
             self.distance = distance_transform_edt(self.cells != 100) * self.res
             self.map_pub.publish(grid)
             known = self.cells >= 0
@@ -213,7 +221,7 @@ class Localization:
 
     def relocate(self, request):
         with self.lock:
-            if request["id"] != self.epoch:
+            if self.survey or request["id"] != self.epoch:
                 return
             seed = request.get("pose")
             if self.mode == "live":
@@ -229,7 +237,7 @@ class Localization:
                 self.prepare(grid, seed)
             else:
                 seed = seed or self.pose or self.seed
-            if self.mode != "blank" and not self.free(seed):
+            if self.mode not in ("blank", "mapping") and not self.free(seed):
                 self.note = "occupied"
                 if self.mode == "snapshot" and self.offset is None:
                     self.waiting = True
@@ -280,7 +288,7 @@ class Localization:
         with self.lock:
             scan = self.scan
             if (
-                self.mode in ("blank", "live")
+                self.mode in ("blank", "live", "mapping")
                 or self.waiting
                 or not self.seed_sent
                 or not scan
@@ -345,11 +353,13 @@ class Localization:
                         sin(t / 2),
                         cos(t / 2),
                     )
-                    self.broadcaster.sendTransform(tf)
+                    if self.last_tf_stamp != tf.header.stamp:
+                        self.broadcaster.sendTransform(tf)
+                        self.last_tf_stamp = tf.header.stamp
                     if (
                         not self.seed_sent
                         and not self.waiting
-                        and self.mode != "blank"
+                        and self.mode not in ("blank", "mapping")
                         and self.seed_pub.get_num_connections()
                         and (rospy.Time.now() - self.started).to_sec() > 0.35
                     ):
@@ -375,6 +385,8 @@ class Localization:
                     if self.quality is not None and now - self.last_score < 2
                     else None,
                 )
+            if self.survey:
+                data.update(self.survey.status())
             self.status.publish(
                 String(json.dumps(data, separators=(",", ":"), allow_nan=False))
             )

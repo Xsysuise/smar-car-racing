@@ -1,18 +1,19 @@
 """Native RViz, connected to a private ROS graph by a strictly inbound ROS mirror."""
 
-from collections import deque, namedtuple
 import json
 import os
-from pathlib import Path
 import queue
 import select
 import struct
 import subprocess
 import threading
 import time
+from collections import deque, namedtuple
+from pathlib import Path
+
+from telemetry.storage import PROFILES
 
 from .desktop import graphics_args
-from telemetry.storage import PROFILES
 
 Picture = namedtuple(
     "Picture", "seq jpg received profile frame beams scanned meta", defaults=(None,)
@@ -24,6 +25,8 @@ ROOT = FOLDER.parents[1]
 def command_line(visible):
     build = ROOT / "run" / "rviz"
     build.mkdir(exist_ok=True, parents=True)
+    maps = ROOT / "run" / "maps"
+    maps.mkdir(mode=0o700, exist_ok=True)
     assets = Path(
         os.environ.get("SCORPIO_MODEL_SRC", ROOT.parent / "catkin_ws" / "src")
     ).resolve()
@@ -45,6 +48,8 @@ def command_line(visible):
         f"{FOLDER}:/renderer:ro",
         "-v",
         f"{build}:/build",
+        "-v",
+        f"{maps}:/maps",
     ]
     for package in ("scorpio_description", "ydlidar_g2"):
         src = assets / package
@@ -110,7 +115,7 @@ class Renderer:
         try:
             self.actions.put_nowait((profile, b"P", raw))
         except queue.Full:
-            raise ValueError("视图更新中")
+            raise ValueError("视图更新中") from None
 
     def fresh(self, profile, now):
         pic = self.current(profile)
@@ -149,7 +154,7 @@ class Renderer:
         try:
             self.actions.put_nowait((profile, b"V", f"{mode} {a} {b}".encode()))
         except queue.Full:
-            raise ValueError("视图更新中")
+            raise ValueError("视图更新中") from None
 
     def read_images(self, proc, profile, stop):
         try:

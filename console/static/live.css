@@ -960,3 +960,72 @@ dialog p {
   .legend #pose {font-size:11px}
   #match {font-size:11px;padding-left:6px}
 }
+
+/* Desktop operations share one row below the native viewport. */
+.operations {
+  display:grid;
+  grid-template-columns: 1.1fr 1fr 1fr 1fr;
+  gap:14px;
+  margin-top:14px;
+}
+.operation {
+  display:grid;
+  grid-template-rows:auto 1fr auto;
+  gap:8px;
+  padding:13px 16px 14px;
+}
+.operation h2 {gap:9px;font-size:15px}
+.operation h2 span {margin-left:auto;font-size:12px;font-weight:500;color:var(--mute)}
+.operation h2 .recording {color:var(--red)}
+.operation p,.rates {align-self:center; font-size:12px; color:#a5bbce; overflow-wrap:anywhere; line-height:1.6;}
+.operation > div:last-child {display:flex;gap:7px;}
+.operation > div:last-child button:first-child {flex:1}
+.operation button {font-weight:600;height:36px}
+.rates label {display:grid;grid-template-columns:auto 1fr 80px;align-items:center;gap:8px}
+.rates output {text-align:right; font:13px var(--mono); color:var(--text)}
+.rates input {width:100%; min-width:0; margin:0; accent-color:var(--mint); cursor:pointer}
+.drive .buttons {grid-template-columns:1fr}
+#arm {border-color:#3a746f; background:#173337; color:var(--mint)}
+#arm:hover:enabled {background:#1e4245}
+#taskDetail {max-height:3.2em;overflow:auto}
+@media (min-width:981px) {
+  .scene {min-height:clamp(300px,calc(100dvh - 522px),710px)}
+  .plot {min-height:168px}
+  .drive .head,.map .head {height:43px}
+  .drive {padding:0 15px 13px}
+  .drive .buttons button {height:34px}
+  #route {margin-top:6px}
+  #hint {margin:5px 0 8px}
+  .coords {padding:6px 14px}
+  .metrics {padding:12px 0}
+  .flow {margin:12px 0;padding:10px 18px}
+  .top {height:56px}
+  .pad button {height:39px}
+  .main:fullscreen .scene,.main.expanded .scene {min-height:0}
+}
+@media (min-width:981px) and (max-height:860px) {
+  .top {height:46px}
+  .flow {margin:8px 0;padding:6px 16px}
+  .scene {min-height:clamp(244px,calc(100dvh - 424px),430px)}
+  .drive .head,.map .head {height:36px}
+  .drive {padding:0 13px 10px}
+  .drive .buttons button,.pad button {height:32px}
+  #hint {margin:3px 0 5px}
+  #route {margin-top:4px}
+  .main .head {padding:6px 12px}
+  aside,.grid,.operations {gap:9px}
+  .operation {padding:9px 12px;gap:5px}
+  .operations {margin-top:9px}
+  .operation button {height:31px}
+  .plot {min-height:145px}
+  .metrics {padding:7px 0}
+  .metrics small {margin-bottom:2px}
+  .coords {padding:4px 13px}
+  footer {padding:6px 3px}
+}
+@media (min-width:981px) and (min-height:990px) {
+  .plot {min-height:225px}
+  .pad button {height:47px}
+  .operation {padding:15px 18px}
+  .scene {min-height:clamp(415px,calc(100dvh - 525px),750px)}
+}

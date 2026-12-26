@@ -31,7 +31,7 @@
     </header>
     <main class="shell">
       <section class="flow panel">
-        <div class="summary"><small>赛道阶段估计</small><strong id="task">等待定位</strong></div>
+        <div class="summary"><small id="phaseLabel">赛道阶段估计</small><strong id="task">等待定位</strong></div>
         <ol id="stages" aria-label="任务阶段"></ol>
         <div class="bay" aria-label="目标车库">
           <button data-bay="A">A 库</button><button data-bay="B">B 库</button>
@@ -45,6 +45,7 @@
               <option value="live">车端实时图</option>
               <option value="snapshot" disabled hidden>车端图快照</option>
               <option value="race">期末地图</option>
+              <option value="mapping" disabled hidden>正在建图</option>
               <option value="blank">空白地图</option>
               <option value="custom" id="customName" disabled hidden>自选地图</option>
               <option value="import">导入地图…</option>
@@ -134,8 +135,7 @@
             </div>
             <p id="route"></p><p id="hint">按住行驶，松开停车 · 0.10 m/s</p>
             <div class="buttons">
-              <button id="arm" class="primary" disabled>接管实车</button
-              ><button id="stop" disabled>
+              <button id="stop" disabled>
                 <svg viewBox="0 0 24 24">
                   <rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" /></svg
                 >停止 <kbd>空格</kbd>
@@ -144,7 +144,32 @@
           </section>
         </aside>
       </div>
-      <footer><span id="info">等待车端数据</span><span>停车仅作用于本页遥控，不能取消导航目标</span></footer>
+      <section class="operations" aria-label="实车操作">
+        <section class="panel operation">
+          <h2><svg viewBox="0 0 24 24"><path d="M5 21V4m0 1c6-6 8 4 15-1v10c-7 5-9-5-15 1"/></svg>期末任务<span id="taskFlag">待命</span></h2>
+          <p id="taskDetail">加载期末地图，在起点定位</p>
+          <div><button class="primary" id="begin" disabled>开始任务</button><button id="abortTask" hidden>取消</button></div>
+        </section>
+        <section class="panel operation">
+          <h2><svg viewBox="0 0 24 24"><path d="M4 7h4m4 0h8M4 17h9m4 0h3"/><circle cx="10" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></svg>遥控速度<span id="driveFlag">未接管</span></h2>
+          <div class="rates">
+            <label>直行<input type="range" id="linear" min="0.04" max="0.20" step="0.01" value="0.10"><output for="linear" id="linearValue">0.10 m/s</output></label>
+            <label>转弯<input type="range" id="angular" min="0.10" max="0.60" step="0.02" value="0.24"><output for="angular" id="angularValue">0.24 rad/s</output></label>
+          </div>
+          <div><button id="arm" disabled>手动控制</button></div>
+        </section>
+        <section class="panel operation">
+          <h2><svg viewBox="0 0 24 24"><rect x="2" y="6" width="14" height="12" rx="2"/><path d="m16 10 6-4v12l-6-4"/></svg>车载摄像头<span id="recFlag">待机</span></h2>
+          <p id="recDetail">车端保存，结束后传回本机</p>
+          <div><button id="record" disabled>开始录制</button><button id="recCheck" hidden>查询</button></div>
+        </section>
+        <section class="panel operation">
+          <h2><svg viewBox="0 0 24 24"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3ZM9 3v15m6-12v15"/></svg>激光建图<span id="surveyFlag">待机</span></h2>
+          <p id="surveyDetail">新建空白图，使用手动控制探索</p>
+          <div><button id="survey" disabled>绘制地图</button><button id="discard" hidden>取消</button></div>
+        </section>
+      </section>
+      <footer><span id="info">等待车端数据</span><span>空格停止本组任务或遥控 · 不影响其他控制器</span></footer>
     </main>
     <dialog id="dialog">
       <form method="dialog">

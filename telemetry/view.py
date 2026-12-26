@@ -6,13 +6,14 @@ import math
 import os
 import select
 import sys
-import time
 import threading
+import time
 from collections import deque
 from pathlib import Path
 
 from .agent import master_pid
-from .handover import Handover
+from .handover import Handover, speeds
+from .navigation import TEB, Run, course
 from .signals import orientation
 from .storage import PROFILES
 
@@ -28,7 +29,7 @@ KEYS = {
 
 
 def pose(p, q):
-    yaw, pitch, roll = orientation(q)
+    yaw, _, _ = orientation(q)
     if yaw is not None and all(math.isfinite(v) for v in (p.x, p.y)):
         return [round(p.x, 5), round(p.y, 5), math.radians(yaw)]
 
@@ -61,13 +62,14 @@ class Manual:
         self.until = 0
         self.active = False
 
-    def update(self, key="", safe=False):
+    def update(self, key="", safe=False, linear=0.10, angular=0.24):
         with self.lock:
             if key in KEYS and safe:
+                linear, angular = speeds(linear, angular)
                 direction, steer = KEYS[key]
                 self.active = True
                 self.until = self.clock() + 0.29
-                self.publish(0.10 * direction, 0.24 * steer * direction)
+                self.publish(linear * direction, angular * steer * direction)
             elif self.active:
                 self.publish(0.0, 0.0)
                 self.active = False
@@ -88,6 +90,9 @@ class Reader:
         self.conflict_reason = "正在确认控制权"
         self.conflict_until = time.monotonic() + 1
         self.seq = 0
+        self.travel = 0.0
+        self.costmap = None
+        self.run = Run()
 
     def scan(self, msg):
         if (
@@ -123,6 +128,10 @@ class Reader:
             and msg.child_frame_id.strip("/") == "base_footprint"
             and all(map(math.isfinite, (twist.linear.x, twist.angular.z)))
         ):
+            if self.odom:
+                dt = msg.header.stamp.to_sec() - self.odom[0].stamp.to_sec()
+                if 0 < dt < 0.45:
+                    self.travel += dt * (self.odom[3] + twist.linear.x) * 0.5
             self.odom = (
                 msg.header,
                 time.monotonic(),
@@ -147,7 +156,9 @@ class Reader:
 
     def command(self, msg):
         source = msg._connection_header.get("callerid")
-        if source == self.ros.get_name():
+        if source == self.ros.get_name() or (
+            source == "/move_base" and self.run.owns()
+        ):
             return
         if (
             source == "/web_teleop"
@@ -159,7 +170,11 @@ class Reader:
         self.conflict_until = max(self.conflict_until, time.monotonic() + 1.0)
 
     def nav(self, msg):
-        if any(x.status in (0, 1, 6, 7) for x in msg.status_list):
+        if any(
+            x.status in (0, 1, 6, 7)
+            and not self.run.owns(getattr(getattr(x, "goal_id", None), "id", ""))
+            for x in msg.status_list
+        ):
             self.conflict_reason = "导航目标正在执行"
             self.conflict_until = time.monotonic() + 2.0
 
@@ -195,6 +210,9 @@ class Reader:
             v=odom[3] if oa <= 0.5 else None,
             w=odom[4] if oa <= 0.5 else None,
             grid=self.grid,
+            calibrated=course.CALIBRATED,
+            pose_age=max(0.0, stamp_age(stamp, wall)) if method == "TF" else age(amcl),
+            costmap=age(self.costmap) <= 0.75,
             mapped=mapped,
             method=method if mapped else None,
             conflict=now < self.conflict_until,
@@ -254,6 +272,17 @@ def main(profile, allow_manual=False):
             ("/map", OccupancyGrid, lambda msg: setattr(reader, "grid", grid_id(msg))),
             ("/cmd_vel", Twist, reader.command),
             ("/move_base/status", GoalStatusArray, reader.nav),
+            (
+                "/move_base/local_costmap/costmap",
+                OccupancyGrid,
+                lambda msg: setattr(
+                    reader,
+                    "costmap",
+                    (msg.header, time.monotonic())
+                    if msg.data and any(v == 0 for v in msg.data)
+                    else None,
+                ),
+            ),
         )
     ]
     publisher = None
@@ -268,11 +297,12 @@ def main(profile, allow_manual=False):
     def monitor():
         while not rospy.is_shutdown():
             drive.watchdog()
+            reader.run.watchdog()
             time.sleep(0.025)
 
     threading.Thread(target=monitor, daemon=True).start()
     last = check = 0
-    bridge = False
+    bridge = planner = teb = exclusive = False
     try:
         while not rospy.is_shutdown() and select.select([sys.stdin], [], [], 2)[0]:
             line = sys.stdin.readline(512)
@@ -288,8 +318,21 @@ def main(profile, allow_manual=False):
                     bridge = code == 1 and "/cmd_vel_to_ackermann_cmd_node" in dict(
                         state[1]
                     ).get("/cmd_vel", [])
+                    pubs = dict(state[0])
+                    sources = pubs.get("/cmd_vel", [])
+                    planner = (
+                        code == 1
+                        and "/move_base" in pubs.get("/move_base/status", [])
+                        and "/move_base" in dict(state[1]).get("/move_base/goal", [])
+                    )
+                    teb = (
+                        planner
+                        and TEB + "/set_parameters" in dict(state[2])
+                        and rospy.get_param("/move_base/base_local_planner", "")
+                        == "teb_local_planner/TebLocalPlannerROS"
+                    )
+                    exclusive = bridge and set(sources) == {"/move_base"}
                     if shared:
-                        sources = dict(state[0]).get("/cmd_vel", [])
                         bridge = bool(
                             bridge
                             and "/web_teleop" in sources
@@ -301,7 +344,7 @@ def main(profile, allow_manual=False):
                             <= 0.5
                         )
                 check = time.monotonic() + 1.0
-            valid = not shared or (bridge and shared.check())
+            valid = not shared or exclusive or (bridge and shared.check())
             frame = reader.snapshot()
             frame["route"] = "shared" if shared else "team" if allow_manual else "off"
             if shared and not valid:
@@ -309,10 +352,22 @@ def main(profile, allow_manual=False):
                     conflict=True, conflict_reason=shared.reason or "共享遥控配置不符"
                 )
 
-            frame["bridge"] = bridge
+            frame.update(bridge=bridge, planner=planner, teb=teb, exclusive=exclusive)
+            request = cmd.get("mission")
+            frame["mission"] = reader.run.step(
+                request,
+                frame,
+                reader.travel,
+                allow_manual
+                and not cmd.get("manual")
+                and ready(frame)
+                and time.monotonic() - last < 0.28,
+            )
             requested = (
                 allow_manual
                 and bridge
+                and not request
+                and reader.run.mission is None
                 and cmd.get("manual") is True
                 and (not shared or cmd.get("handover") is True)
                 and ready(frame)
@@ -321,7 +376,12 @@ def main(profile, allow_manual=False):
             if not shared and requested and publisher is None:
                 publisher = rospy.Publisher("/cmd_vel", Twist, queue_size=1)
             connected = bool(requested and (shared or publisher.get_num_connections()))
-            drive.update(cmd.get("key", ""), connected)
+            drive.update(
+                cmd.get("key", ""),
+                connected,
+                cmd.get("linear", 0.10),
+                cmd.get("angular", 0.24),
+            )
             if publisher is not None and not requested:
                 # Flush the release before disconnecting.
                 time.sleep(0.04)
@@ -338,6 +398,7 @@ def main(profile, allow_manual=False):
             )
     finally:
         drive.update()
+        reader.run.close()
         time.sleep(0.055)
         rospy.signal_shutdown("view closed")
         del listener, subs

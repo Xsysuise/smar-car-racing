@@ -7,6 +7,14 @@ import threading
 import time
 
 
+def speeds(linear=0.10, angular=0.24):
+    if not all(
+        type(v) in (int, float) and math.isfinite(v) for v in (linear, angular)
+    ) or not (0.04 <= linear <= 0.20 and 0.10 <= angular <= 0.60):
+        raise ValueError("直行限 0.04–0.20 m/s，转弯限 0.10–0.60 rad/s")
+    return linear, angular
+
+
 def request(path, payload=None):
     # No shell, redirects, proxy or arbitrary URL. This runs on the vehicle.
     conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=0.09)
@@ -43,8 +51,8 @@ class Handover:
             return True
         return (
             (self.target is not None or self.clock() < self.cooldown)
-            and abs(v) <= 0.1001
-            and abs(w) <= 0.2401
+            and abs(v) <= 0.2001
+            and abs(w) <= 0.6001
         )
 
     def check(self):
@@ -87,7 +95,8 @@ class Handover:
                 self.cooldown = self.clock() + 0.38
                 self.target = None
                 return
-            if abs(v) != 0.1 or w not in (-0.24, 0, 0.24) or not self.check():
+            speeds(abs(v), abs(w) if w else 0.24)
+            if not self.check():
                 raise ValueError("遥控交接失效")
             self.target = (v, w)
             reply = self.call("/api/cmd", dict(linear=v, angular=w, active=True))

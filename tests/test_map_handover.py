@@ -62,7 +62,7 @@ class MapTests(unittest.TestCase):
     def test_blank_and_live_separate(self):
         self.assertEqual(maps.selection(dict(mode="blank"))["seed"], [0, 0, 0])
         self.assertNotIn("grid", maps.selection(dict(mode="live")))
-        self.assertEqual(maps.START_POSE, [-1.075, 5.425, 0])
+        self.assertEqual(maps.START_POSE, [-1.082, 5.312, 0])
 
     @unittest.skipUnless((check_map.MAP_DIR / "map.yaml").is_file(), "需要本机期末图")
     def test_renamed_official_import(self):

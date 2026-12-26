@@ -50,7 +50,8 @@ class Leg:
     handles: Tuple[float, float] = (0.0, 0.0)  # cubic preview handles, in map cells
 
 
-START = landmark(178, 75, 0)
+# Wall registration and lane corrections are documented in calibration.md.
+START = Pose(-1.082, 5.312, 0.0)
 STAGES = ("装货", "过坡", "卸货", "绕障", "倒库", "出库", "返程")
 
 
@@ -60,20 +61,20 @@ def course(bay):
     lane = 91.5 if bay == "A" else 78.5
     turn = 72 if bay == "A" else 92.5
     return (
-        Leg("load", "装货", "装货区停车", landmark(219, 126, -90), 0.16, 55, 2, handles=(28, 34)),
+        Leg("load", "装货", "装货区停车", Pose(0.909, 3.464, radians(-90)), 0.11, 55, 2, handles=(28, 34)),
         Leg(
             "entry",
             "过坡",
             "坡前对正",
-            landmark(193, 178, 180),
+            Pose(-0.206, 0.275, radians(180)),
             0.14,
             48,
             tolerance=0.045,
             heading=0.07,
             handles=(32, 20),
         ),
-        Leg("cross", "过坡", "直行离坡", landmark(158, 178, 180), 0.14, 24, retries=0),
-        Leg("unload", "卸货", "卸货区停车", landmark(131, 146, 90), 0.15, 35, 2, handles=(18, 20)),
+        Leg("cross", "过坡", "直行离坡", Pose(-2.585, 0.275, radians(180)), 0.14, 24, retries=0),
+        Leg("unload", "卸货", "卸货区停车", Pose(-3.358, 2.056, radians(90)), 0.15, 35, 2, handles=(18, 20)),
         Leg("outer", "绕障", "外侧绕行", landmark(143, 113, 0), 0.14, 35, handles=(19, 12)),
         Leg("island", "绕障", "绕过隔板", landmark(155, 130, -90), 0.13, 25, handles=(9, 13)),
         Leg("inner", "绕障", "穿过内场", landmark(182, 144, 30), 0.15, 32, handles=(15, 13)),
@@ -94,8 +95,8 @@ def course(bay):
             "park",
             "倒库",
             bay + " 库倒车停车",
-            landmark(129, lane, 0),
-            -0.08,
+            landmark(129, lane, 0) if bay == "A" else Pose(-3.55, 5.25, 0),
+            -0.07,
             32,
             2,
             tolerance=0.04,

@@ -60,6 +60,8 @@ def mirror():
         buf = sys.stdin.buffer.read(n)
         if len(buf) != n:
             return
+        if k == b"T" and maps.survey:
+            maps.survey.forward(buf)
         if k == b"M":
             maps.on_map(buf)
             continue

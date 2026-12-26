@@ -166,7 +166,8 @@ class Mission:
         try:
             self.nav.send(self.leg)
         except Exception as exc:
-            return self.fail("目标发送失败 " + type(exc).__name__)
+            detail = str(exc)[:100] if isinstance(exc, RuntimeError) else type(exc).__name__
+            return self.fail("目标发送失败 " + detail)
         self.transition("NAVIGATING", self.leg.name)
 
     @staticmethod

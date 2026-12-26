@@ -150,6 +150,22 @@ class AdapterTests(TestCase):
                 nav.send(self.leg)
         self.client.send_goal.assert_not_called()
 
+    def test_wait_for_actual_teb_connection_and_release_failed_start(self):
+        self.pub.get_num_connections.side_effect = [0, 0, 1]
+        with patch("competition.via.time.sleep") as wait:
+            via = RosViaPoints(self.tf)
+            self.assertEqual(wait.call_count, 2)
+        self.pub.get_num_connections.side_effect = None
+        self.pub.get_num_connections.return_value = 0
+        with self.assertRaises(RuntimeError):
+            via.start(self.leg, 1.6)
+        via.clear()
+        self.assertIsNone(via.window)
+        with patch("competition.via.time.monotonic", side_effect=[0., 1.2]):
+            with self.assertRaisesRegex(RuntimeError,"连接超时"):
+                RosViaPoints(self.tf)
+        self.pub.unregister.assert_called_once()
+
     def test_no_other_writer_or_missing_subscriber(self):
         for graph in (([], [], []), ([(TOPIC, ["/other"])], [(TOPIC, ["/move_base"])], [])):
             self.ros.get_master().getSystemState.return_value = (1, "", graph)

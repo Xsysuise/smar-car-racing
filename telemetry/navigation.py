@@ -424,7 +424,8 @@ class Run:
                     self.pending = None
                     self.status = dict(
                         self.status, state="FAILED",
-                        detail="无法连接导航或规划器参数服务 · " + type(exc).__name__,
+                        detail="无法连接导航或规划器参数服务 · " + (
+                            str(exc)[:100] if isinstance(exc, RuntimeError) else type(exc).__name__),
                     )
                     if self.planner:
                         self.planner.close()

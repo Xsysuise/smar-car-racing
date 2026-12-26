@@ -2,6 +2,7 @@
 
 from itertools import accumulate
 from math import atan2, cos, isfinite, sin
+import time
 
 from .course import Pose, preview_curve
 
@@ -91,6 +92,14 @@ class RosViaPoints:
             self.listener = tf2_ros.TransformListener(tf)
         self.tf = tf
         self.publisher = rospy.Publisher(TOPIC, Path, queue_size=1, latch=False)
+        # Master registration precedes the actual TCPROS connection. Only
+        # the background planner warmup may wait, never the command loop.
+        deadline = time.monotonic() + 1.1
+        while not self.publisher.get_num_connections():
+            if time.monotonic() >= deadline:
+                self.close()
+                raise RuntimeError("等待 TEB 途经点连接超时，未发送目标")
+            time.sleep(.015)
 
     def publish(self, points, stamp):
         from geometry_msgs.msg import PoseStamped
@@ -117,7 +126,13 @@ class RosViaPoints:
             self.publish((), self.ros.Time.now())
         else:
             self.window = Window(leg, horizon)
-            self.refresh()
+            try:
+                self.refresh()
+            except Exception:
+                # No goal was submitted. Do not convert a failed first
+                # publication into a fictitious goal cancellation failure.
+                self.window = None
+                raise
 
     def refresh(self):
         if self.window is None:

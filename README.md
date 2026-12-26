@@ -6,6 +6,10 @@
 
 [标定复用与横向余量](competition/calibration.md) · [定位发车、手动接管、录像与建图](console/README.md#桌面操作区)
 
+## 离线 EKF 实验
+
+执行 `bash scripts/offline_fusion.sh`，在断网容器内比较轮速、里程增量、IMU 与可选激光里程计。生成可直接打开的轨迹对照报告，无需连接车辆或启动操作台。[场景、数据来源与接车前的验证项](fusion/README.md)
+
 ## 实车日志
 
 从操作台打开 [实车日志](http://127.0.0.1:8091/telemetry)，选择本组或共享 ROS 只读采集。车端每秒记录运动、定位、传感器、导航及主机状态，本机通过 SSH 自动同步、断线补传。支持按轮次查看和导出 CSV、JSONL。使用独立的 SCORPIO_LOG_IP 可单独配置日志连接。[采集来源、保留周期与排查说明](telemetry/README.md)

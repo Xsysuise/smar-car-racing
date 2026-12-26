@@ -1,0 +1,13 @@
+# 回放器已对 RF2O 相邻位姿差分、剔除断流和跳变，并转换为车体系速度。
+# 只取 vx 和绕竖直轴的角速度。附加马氏距离门限用于离线实验，待实际数据标定。
+odom1: /fusion/input/laser
+odom1_config: [false, false, false,
+               false, false, false,
+               true,  false, false,
+               false, false, true,
+               false, false, false]
+odom1_differential: false
+odom1_relative: false
+odom1_queue_size: 32
+odom1_nodelay: true
+odom1_twist_rejection_threshold: 4.0

@@ -1,0 +1,44 @@
+<launch>
+  <arg name="use_laser" default="false" doc="另外运行一套使用激光里程计速度的 EKF"/>
+  <arg name="use_delta" default="false" doc="课程记录的相邻里程增量对照"/>
+  <!-- 仅供断网容器内的回放使用。端口不匹配时连全局仿真时钟也不改。 -->
+  <group if="$(eval optenv('ROS_MASTER_URI', '') == 'http://127.0.0.1:11341')" ns="/fusion">
+    <param name="/use_sim_time" value="true" type="bool"/>
+    <node pkg="robot_localization" type="ekf_localization_node" name="ekf"
+          clear_params="true" required="true" output="screen">
+      <rosparam file="$(dirname)/wheel_imu.yaml"/>
+      <remap from="odometry/filtered" to="/fusion/odometry"/>
+      <remap from="/tf" to="/fusion/ekf/tf"/>
+      <remap from="/tf_static" to="/fusion/ekf/tf_static"/>
+      <remap from="/diagnostics" to="/fusion/ekf/diagnostics"/>
+      <remap from="set_pose" to="/fusion/ekf/set_pose"/>
+      <remap from="enable" to="/fusion/ekf/enable"/>
+      <remap from="toggle" to="/fusion/ekf/toggle"/>
+    </node>
+    <node if="$(arg use_laser)" pkg="robot_localization" type="ekf_localization_node"
+          name="ekf_assisted" clear_params="true" required="true" output="screen">
+      <rosparam file="$(dirname)/wheel_imu.yaml"/>
+      <rosparam file="$(dirname)/laser.yaml"/>
+      <remap from="odometry/filtered" to="/fusion/assisted"/>
+      <remap from="/tf" to="/fusion/ekf_assisted/tf"/>
+      <remap from="/tf_static" to="/fusion/ekf_assisted/tf_static"/>
+      <remap from="/diagnostics" to="/fusion/ekf_assisted/diagnostics"/>
+      <remap from="set_pose" to="/fusion/ekf_assisted/set_pose"/>
+      <remap from="enable" to="/fusion/ekf_assisted/enable"/>
+      <remap from="toggle" to="/fusion/ekf_assisted/toggle"/>
+    </node>
+    <node if="$(arg use_delta)" pkg="robot_localization" type="ekf_localization_node" name="ekf_delta"
+          clear_params="true" required="true" output="screen">
+      <rosparam file="$(dirname)/wheel_imu.yaml"/>
+      <remap from="/fusion/input/wheel" to="/fusion/input/delta_wheel"/>
+      <remap from="/fusion/input/imu" to="/fusion/input/delta_imu"/>
+      <remap from="odometry/filtered" to="/fusion/delta"/>
+      <remap from="/tf" to="/fusion/ekf_delta/tf"/>
+      <remap from="/tf_static" to="/fusion/ekf_delta/tf_static"/>
+      <remap from="/diagnostics" to="/fusion/ekf_delta/diagnostics"/>
+      <remap from="set_pose" to="/fusion/ekf_delta/set_pose"/>
+      <remap from="enable" to="/fusion/ekf_delta/enable"/>
+      <remap from="toggle" to="/fusion/ekf_delta/toggle"/>
+    </node>
+  </group>
+</launch>

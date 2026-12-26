@@ -213,20 +213,8 @@ class Live:
         self.watched = now
         self.revision += 1
 
-    def trial_watchdog(self, now):
-        # Only trial launches have an owner on the resident path. SSH/RViz
-        # can stay alive after a browser vanishes and must not renew this lease.
-        if (self.onboard and self.task.key and self.task.owner
-                and now - self.task.heartbeat >= 1.0):
-            sent = self.task.sent
-            self.task.stop()
-            self.pending = None
-            if sent:
-                self.queue(now, interrupt=True)
-
     def outgoing(self, now):
         """Only the SSH writer may consume a one-shot command."""
-        self.trial_watchdog(now)
         if self.onboard and self.pending:
             cmd, self.pending = self.pending, None
             if not cmd.get("interrupt") and (
@@ -245,7 +233,8 @@ class Live:
         return cmd
 
     def control(self, now):
-        self.trial_watchdog(now)
+        # Both resident modes run on the car. Polling, losing a tab or
+        # reconnecting must never synthesize a mission interrupt.
         if self.onboard and (self.task.key or self.pending or self.awaiting):
             return dict(manual=False, key="")
         if self.task.key:
@@ -340,10 +329,9 @@ class Live:
             self.queue(now, relocate=True)
         elif action == "trial_continue":
             index = p.get("index")
-            if (p.get("confirm") is not True or not self.task.owner or p.get("owner") != self.task.owner
-                    or not self.task.key or p.get("run_id") != self.task.key
+            if (p.get("confirm") is not True or not self.task.key or p.get("run_id") != self.task.key
                     or not self.trial_waiting(self.frame, self.task.key, index)):
-                raise ValueError("请在发车页面重新核对本轮试车、停车状态及下一段")
+                raise ValueError("请重新核对本轮试车、停车状态及下一段")
             self.queue(now, trial_continue=index, run_id=self.task.key)
         elif action == "change_bay":
             if (
@@ -522,8 +510,6 @@ class Live:
                     if self.task.key:
                         self.release()
                         self.queue(now, mission=self.task.command(self.observer.bay))
-                        if self.task.owner:
-                            return dict(self.state(), owner=self.task.owner)
                     else:
                         self.revision += 1
                     return self.state()

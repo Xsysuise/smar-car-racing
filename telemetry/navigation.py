@@ -13,7 +13,7 @@ from competition.mission import TERMINAL, TRIAL_HOLD_STATES, Mission, Reading, r
 from competition.move_base import MoveBase
 
 from .matching import partial_g6
-from .quality import MATCH_MIN, axis_issue, corridor_clear
+from .quality import axis_issue, corridor_clear
 from .trial import SCAN_WAIT
 
 # SHA-256 of ROS trinary grid bytes after checking frame, origin, size and resolution.
@@ -21,7 +21,6 @@ GRID = "7a9d66baec89a928064c71ec849630146915b070a9d495dfda43e83d91f91144"
 TEB = "/move_base/TebLocalPlannerROS"
 GLOBAL = "/move_base/GlobalPlanner"
 DWELL_LEGS = ("unload", "park")
-TRIAL_HOLD_SECONDS = 2.0
 EDITABLE = ("NAVIGATING", "VERIFY", "RETRY", "SCAN_HOLD", "AWAITING")
 
 
@@ -83,8 +82,7 @@ def trial_gap(frame):
     reason = frame.get("trial_hold")
     issue = frame.get("localization_issue")
     missing_scan = trial_scan_gap(frame)
-    # An unscored turn cannot clear an AMCL warning. Keep it on the raw
-    # sample, accepting only a stationary wait with the anchored EKF pose.
+    # A missing turn can only wait with the anchored EKF pose.
     if (missing_scan and issue == frame.get("amcl_issue") and frame.get("method") == "TF"
             and frame.get("anchor_stamp", 0) > 0):
         issue = ""
@@ -163,15 +161,15 @@ def axis_check(frame, leg):
     return axis_issue(covariance, leg)
 
 
-def segment_issue(frame, leg):
+def segment_issue(frame, leg, *, confirming=False):
     if frame.get("trial"):
         if leg.speed > 0 and frame.get("front_obstacle"):
             return "前方检测到近障"
         if leg.speed < 0 and frame.get("rear_obstacle"):
             return "后方检测到近障"
-    if leg.speed > 0 and frame.get("front_clear") is False:
+    if leg.speed > 0 and frame.get("front_clear", not confirming) is not True:
         return "前向净空或扫描覆盖不足"
-    if leg.speed < 0 and frame.get("rear_clear") is False:
+    if leg.speed < 0 and frame.get("rear_clear", not confirming) is not True:
         return "后向净空或扫描覆盖不足"
     return axis_check(frame, leg)
 
@@ -266,7 +264,7 @@ class Run:
         self.resident = False
         self.last_trace = None
         self.continuation = None
-        self.trial_hold_until = None
+        self.trial_waiting = False
         self.pending = None
         self.revoked = False
         self.emergency = None
@@ -282,7 +280,7 @@ class Run:
         # MoveBase calls this after dynamic_reconfigure, just before send_goal.
         m = self.mission
         return bool(
-            m and m.active and self.trial_hold_until is None and not self.revoked and self.authorized(self.key)
+            m and m.active and not self.trial_waiting and not self.revoked and self.authorized(self.key)
             and time.monotonic() < self.deadline and self.check_sensors(m.leg)
             and not self.revoked and self.authorized(self.key)
             and time.monotonic() < self.deadline
@@ -327,7 +325,7 @@ class Run:
                     or type(index) is not int or index != m.index or index + 1 >= len(m.legs)
                     or not self.authorized(run_id) or now >= self.deadline):
                 return "拒绝继续，任务编号、已完成路段或停车授权已变化"
-            if self.trial_hold_until is not None:
+            if self.trial_waiting:
                 return "拒绝继续，请在观测恢复后重新确认"
             if self.status.get("confirmation_issue"):
                 return "拒绝继续，" + self.status["confirmation_issue"] + "，恢复后请重新确认"
@@ -440,10 +438,10 @@ class Run:
             return
         self.last_trace = signature
         values = {k: frame.get(k) for k in (
-            "v", "w", "tracking", "match_score", "map_verified", "correction_age",
+            "v", "w", "tracking", "anchor_stamp", "method", "correction_age",
             "uncorrected_distance", "uncorrected_turn", "scan_age", "odom_age",
             "front_sectors", "rear_sectors", "front_obstacle", "rear_obstacle",
-            "front_mask", "rear_mask", "scan_issue", "ray_count", "map_recovery_matches",
+            "front_mask", "rear_mask", "scan_issue", "ray_count",
             "costmap_age", "amcl_issue", "localization_issue", "conflict_reason")}
         try:
             print("race-transition", json.dumps(dict(values, **s), ensure_ascii=False),
@@ -469,7 +467,7 @@ class Run:
             if new:
                 self.key = key
                 self.continuation = None
-                self.trial_hold_until = None
+                self.trial_waiting = False
                 self.emergency = None
                 self.revoked = False
                 trial = request.get("trial") is True
@@ -573,31 +571,22 @@ class Run:
                         # Keep the current goal during a short-lived rise in
                         # uncertainty. The gate still enforces axis_check.
                         gap = axis_check(frame, m.leg)
-                # A supervised, stationary map recheck has its own positive
-                # recovery condition. Keep the original goal and stage deadline.
-                checking_map = (frame.get("map_recovery_matches") is not None
-                                and frame.get("map_verified") is False
-                                and stopped(frame) and not frame.get("scan_issue"))
-                if (gap and not checking_map and m.state != "AWAITING" and self.trial_hold_until is not None
-                        and now >= self.trial_hold_until):
-                    m.fail("分段试车等待超时（2 秒）· " + hold_detail(gap, m.leg.speed < 0))
-                elif gap and self.trial_hold_until is None:
-                    self.trial_hold_until = now + TRIAL_HOLD_SECONDS
-            if not gap:
-                self.trial_hold_until = None
+            # One hold state, no independent two-second failure timer.
+            # No movement can pass the gate during a hold. The current leg
+            # still owns its deadline; lost streams and obstacles are faults.
+            self.trial_waiting = bool(gap)
             advance = bool(confirmed and not gap and m.trial and m.state == "AWAITING"
                            and confirmed[:2] == (key, m.index) and 0 <= now - confirmed[2] < .28)
             lapse = self.resident and not m.trial and not new and scan_lapse(frame)
-            issue = "" if gap else frame.get("localization_issue") or segment_issue(frame, m.leg)
-            if advance and not issue:
-                next_leg = m.legs[m.index + 1]
-                clearance = "rear_clear" if next_leg.speed < 0 else "front_clear"
-                if frame.get(clearance) is not True:
-                    issue = "下一段净空未确认"
-                elif axis_check(frame, next_leg):
-                    # This uncertainty belongs to the future leg. Consume the
-                    # click, keep checking the current stationary checkpoint.
-                    advance = False
+            # A parked checkpoint has no active goal. Check the next
+            # direction once, consume a stale click and stay parked.
+            waiting = m.trial and m.state == "AWAITING"
+            issue = "" if gap else frame.get("localization_issue")
+            if waiting:
+                checkpoint_issue = segment_issue(frame, m.legs[m.index + 1], confirming=True)
+                advance = advance and not checkpoint_issue
+            elif not gap:
+                issue = segment_issue(frame, m.leg) or issue
             if not issue and not lapse and not gap:
                 issue = ("激光断流超时" if frame.get("scan_age", 99) >= 3.0
                          else frame.get("scan_issue"))
@@ -652,20 +641,16 @@ class Run:
                 if gap and m.state in TRIAL_HOLD_STATES:
                     self.status["trial_hold"] = gap
                     self.status["detail"] = "保持停车，等待恢复 · " + hold_detail(gap, m.leg.speed < 0)
-                    if frame.get("map_recovery_matches") is not None:
-                        score = frame.get("match_score")
-                        observed = f"{score:.1%}" if score is not None else "待更新"
-                        self.status["detail"] = (f"原目标保留 · 地图吻合 {observed}，要求 ≥{MATCH_MIN:.0%}"
-                                                 f" · 停稳复核 {frame['map_recovery_matches']}/3")
                     if m.state == "AWAITING":
                         self.status["detail"] += "，恢复后请重新确认"
                 if m.state == "AWAITING":
                     next_leg = m.legs[m.index + 1]
                     self.status["next_name"] = next_leg.name
-                    uncertainty = axis_check(frame, next_leg)
-                    if uncertainty and not gap:
-                        self.status["confirmation_issue"] = uncertainty
-                        self.status["detail"] = uncertainty + "，保持停车，恢复后请重新确认"
+                    if not waiting:  # arrived during this tick
+                        checkpoint_issue = segment_issue(frame, next_leg, confirming=True)
+                    if checkpoint_issue and not gap:
+                        self.status["confirmation_issue"] = checkpoint_issue
+                        self.status["detail"] = checkpoint_issue + "，保持停车，恢复后请重新确认"
             self.trace(frame)
             if m.state in TERMINAL:
                 try:

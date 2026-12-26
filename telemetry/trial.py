@@ -126,27 +126,28 @@ class TrialScans:
 
 
 def tracking(frame, reverse=False):
-    """Use the map check at the scan time, not the last AMCL publication time."""
+    """Follow the anchored EKF transform. A rejected AMCL fix never moves it."""
     side = "rear" if reverse else "front"
-    if frame.get(side + "_obstacle") or frame.get("scan_issue") or frame.get("conflict"):
+    if frame.get("localization_issue") != frame.get("amcl_issue"):
         return
-    if (frame.get("method") != "TF" or frame.get("localization_issue") != frame.get("amcl_issue")
+    if frame.get("method") != "TF" or not frame.get("anchor_stamp", 0) > 0:
+        frame["localization_issue"] = "融合地图变换或起点锚点不可用"
+        return
+    if (frame.get("scan_issue") or frame.get("conflict")
             or not 0 <= frame.get("odom_age", 99) <= .25):
         return
+    frame["localization_issue"] = ""
+    if frame.get(side + "_obstacle"):
+        return  # Surface the obstacle itself, even if AMCL rejected a fix.
     gap = frame.get(side + "_clear") is not True
     age = frame.get("correction_age", 99)
     distance = frame.get("uncorrected_distance", 0.)
-    if not frame.get("anchor_stamp", 0) > 0 or frame.get("map_verified") is not True:
-        reason = "等待当前激光与地图吻合"
-        frame.update(tracking="hold", tracking_detail=reason, trial_hold=reason, localization_issue=reason)
-        return
     # TF retains the last accepted offset. Do not use the rejected AMCL pose.
-    frame["localization_issue"] = ""
     if gap:
         reason = "后方缺少有效观测" if reverse else "前方缺少有效观测"
         frame.update(tracking="hold", tracking_detail=reason, trial_hold=reason)
     elif frame["amcl_issue"] or age > .7:
-        frame.update(tracking="ekf", tracking_detail=f"激光与地图吻合，轮速与 IMU 已推算 {distance:.2f} m")
+        frame.update(tracking="ekf", tracking_detail=f"沿用上次有效校正，轮速与 IMU 已推算 {distance:.2f} m")
     else:
         frame.update(tracking="corrected", tracking_detail="轮速与 IMU 连续跟踪，AMCL 校正地图坐标")
 

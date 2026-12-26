@@ -113,7 +113,7 @@ class Station:
         self.loop, self.location = runtime, location
         self.lock = threading.Lock()
         self.manual_owner = self.last = None
-        self.trial_owner = None
+        self.start_owner = None
         self.until = 0.0
         self.mark = directory / "active-run"
         self.recorded = self.mark.exists()
@@ -132,9 +132,6 @@ class Station:
         self.recorded = True
 
     def reconcile(self):
-        if self.trial_owner is not None and not self.loop.run.busy:
-            self.trial_owner = None
-            self.loop.trial_until = None
         # Never clear an interrupted run just because its client vanished.
         if (self.recorded and not self.loop.closed.is_set()
                 and not self.loop.run.busy and not self.loop.run.unconfirmed):
@@ -143,9 +140,10 @@ class Station:
 
     def disconnect(self, session):
         with self.lock:
-            if self.trial_owner is session:
-                self.loop.interrupt()
-                self.trial_owner = None
+            # The session can maintain a pending start fix or hold a manual
+            # lease. Once launched, both trial and formal runs live on board.
+            if self.start_owner is session:
+                self.start_owner = None
             if self.manual_owner is session:
                 self.manual_owner = None
                 self.loop.interrupt("手动连接已断开")
@@ -171,7 +169,7 @@ class Station:
             "unconfirmed", "can_ack_stop",
         ) if k in raw}
         mission = raw.get("mission") or {}
-        f.update(manualFast=True, displayStream=True, service="ready", autonomous=True,
+        f.update(manualFast=True, displayStream=True, service="ready", autonomous=True, residentTrial=True,
                  route="team", maintenanceGuard=True, exclusive=False,
                  mission={k: mission[k] for k in ("id", "state", "bay", "detail") if k in mission},
                  relocation={"state": "IDLE"}, preflight=["手动模式，禁止自动发车"],
@@ -187,7 +185,7 @@ class Station:
             return self.manual_frame(raw)
         f = raw.copy()
         state = f.get("mission") or {}
-        f.update(autonomous=True, service="ready", maintenanceGuard=True, displayStream=True,
+        f.update(autonomous=True, residentTrial=True, service="ready", maintenanceGuard=True, displayStream=True,
                  relocation=self.location.status(),
                  can_change_bay=(self.loop.run.busy and not self.loop.run.revoked
                      and state.get("state") in ("STARTING", "NAVIGATING", "VERIFY", "RETRY", "SCAN_HOLD")
@@ -230,16 +228,12 @@ class Station:
             run = self.loop.run
             now = time.monotonic()
             self.reconcile()
-            if self.trial_owner is session and self.loop.trial_until is not None:
-                if now >= self.loop.trial_until:
-                    self.loop.interrupt()
-                elif 0 <= now - received < .28:
-                    self.loop.trial_until = received + .8
             if self.manual_owner is not None and (now >= self.until or not self.loop.controls.armed):
                 self.manual_owner = None
                 self.loop.interrupt("手动控制租约失效")
             if op == "interrupt":
                 self.manual_owner = None
+                self.start_owner = None
                 return self.frame(self.loop.exchange(STOP, received))
             if self.manual_owner is not None and self.manual_owner is not session:
                 # An observer must never send an idle packet to the arbiter:
@@ -248,8 +242,6 @@ class Station:
                             driving=self.loop.controls.drive.active,
                             conflict_reason="另一个连接持有手动控制权",
                             intervention="拒绝操作，请先中断并确认停稳" if op != "idle" else "")
-            if op == "trial_continue" and self.trial_owner is not session:
-                return self.frame(self.loop.exchange(IDLE), "拒绝继续，请使用本轮发车连接")
             if op != "idle" and (not 0 <= received - previous < 0.28 or not 0 <= now - received < 0.28):
                 if op == "manual" and self.manual_owner is session:
                     # This private sentinel never enters the wire protocol.
@@ -265,6 +257,7 @@ class Station:
                 if cmd["key"] and self.manual_owner is not session:
                     return self.frame(self.loop.exchange(IDLE), "拒绝行驶，请先松键接管")
                 if self.manual_owner is not session:
+                    self.start_owner = None
                     self.location.cancel()
                 f = self.loop.exchange(cmd, received)
                 if not run.busy and not run.unconfirmed and not f.get("conflict") and self.loop.controls.armed:
@@ -287,7 +280,12 @@ class Station:
                 if run.unconfirmed:
                     return self.frame(f, "拒绝定位，请现场核查停车")
                 purpose = "start" if cmd["relocate"] is True else "current"
-                return self.frame(f, self.location.begin(purpose))
+                generation = self.location.generation
+                note = self.location.begin(purpose)
+                # A second client's rejected duplicate must not adopt the fix.
+                if self.location.generation != generation:
+                    self.start_owner = session if purpose == "start" else None
+                return self.frame(f, note)
             if op == "launch":
                 f = self.frame(self.loop.exchange(IDLE, received))
                 trial = cmd["mission"].get("trial") is True
@@ -295,14 +293,16 @@ class Station:
                         or trial != (f.get("trial") is True)):
                     return dict(f, intervention="拒绝发车，请检查车端预检与停车状态")
                 # Each matching attempt can authorize at most one mission. No relaunch on reconnect.
+                self.start_owner = None
                 self.location.consume()
                 self.remember(cmd["mission"]["id"])
-                if trial:
-                    self.trial_owner = session
-                    self.loop.trial_until = received + .8
             f = self.loop.exchange(cmd, received)
             self.reconcile()
-            return self.frame(f)
+            f = self.frame(f)
+            if (op == "idle" and self.start_owner is session and not run.busy and not run.unconfirmed
+                    and not self.loop.controls.armed and not f["preflight"]):
+                self.location.keep_ready(f)
+            return f
 
 
 class Handler(socketserver.StreamRequestHandler):

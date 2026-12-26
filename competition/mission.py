@@ -326,7 +326,7 @@ class Mission:
             if cross > leg.axis_limit or p.error(target) > leg.heading:
                 return self.fail("偏离坡道或库位轴线")
         if leg.speed < 0:
-            if (not r.rear_clear and not trial_hold) or r.velocity > 0.015:
+            if (not r.rear_clear and not trial_hold and not waiting) or r.velocity > 0.015:
                 return self.fail("倒车方向或后向净空异常")
             if leg.key == "park":
                 # Only the final straight counts towards the parking minimum.
@@ -369,14 +369,12 @@ class Mission:
             if result not in ("SUCCEEDED", "ABORTED", "REJECTED"):
                 return self.fail("未知导航状态")
             self.active = False
+            if result != "SUCCEEDED":
+                return self.retry("规划未完成")
             if trial_hold:
-                if result != "SUCCEEDED":
-                    return self.fail("短暂等待期间导航目标失败")
                 self.trial_reached = True
                 return
             self.trial_reached = False
-            if result != "SUCCEEDED":
-                return self.retry("规划未完成")
             self.transition("VERIFY", "核实位姿与停稳")
         if not self.arrived(leg, r):
             return self.retry("到点误差超限")

@@ -34,14 +34,14 @@ class TrialConsole(TestCase):
 
     def begin(self):
         status = self.call("task_launch", trial=True, confirm=True)
-        self.owner = status["owner"]
+        self.assertNotIn("owner", status)
         self.assertNotIn("owner", self.call("watch"))
         req = self.write()["mission"]
         self.assertEqual(req, dict(id=req["id"], bay="A", trial=True, launch=True))
         self.assertEqual(self.write(), IDLE)
         self.run = dict(id=req["id"], trial=True, state="AWAITING", index=0, next_name="进坡")
         self.feed(mission=self.run)
-        self.fields = dict(confirm=True, owner=self.owner, run_id=req["id"], index=0)
+        self.fields = dict(confirm=True, run_id=req["id"], index=0)
 
     def test_mode_requires_exact_boolean_and_preflight(self):
         for fields in ({}, {"trial": 1}, {"trial": False}):
@@ -55,9 +55,13 @@ class TrialConsole(TestCase):
         self.assertNotIn("owner", self.call("task_launch", trial=True, confirm=True))
         self.assertEqual(self.write(), IDLE)
 
-    def test_continue_once_only_by_current_operator_after_stop(self):
+    def test_continue_once_only_by_authorized_console_after_stop(self):
         self.begin()
-        for fields in (dict(confirm=False), dict(index=1), dict(index=False), dict(owner="guest"),
+        self.app.manual = False
+        with self.assertRaises(ValueError):
+            self.call("trial_continue", **self.fields)
+        self.app.manual = True
+        for fields in (dict(confirm=False), dict(index=1), dict(index=False),
                        dict(run_id="other")):
             with self.assertRaises(ValueError):
                 self.call("trial_continue", **dict(self.fields, **fields))
@@ -74,20 +78,34 @@ class TrialConsole(TestCase):
         with self.assertRaises(ValueError):
             self.call("trial_continue", **self.fields)
 
-    def test_awaiting_owner_watch_and_timeout_even_with_other_viewers(self):
+    def test_hidden_tab_no_watch_and_reconnect_never_interrupt_or_advance(self):
         self.begin()
-        for _ in range(3):
-            self.now += .6
-            self.feed(mission=self.run)
-            self.assertTrue(self.call("watch", owner=self.owner)["autoOwned"])
+        for phase in ("NAVIGATING", "AWAITING"):
+            self.now += 15
+            self.feed(mission=dict(self.run, state=phase))
             self.assertEqual(self.write(), IDLE)
-        self.now += .7
-        self.feed(mission=self.run)
-        self.assertFalse(self.call("watch")["autoOwned"])
-        self.call("trial_continue", **self.fields)
-        self.now += .4
-        self.assertEqual(self.write(), dict(IDLE, interrupt=True))
+            self.assertEqual(self.call("watch")["mode"], "auto")
+        old_revision = self.app.revision
+        self.app.reset(keep_view=True)
+        self.now += 30
+        self.assertEqual(self.call("watch")["mode"], "unknown")
         self.assertEqual(self.write(), IDLE)
+        self.feed(mission=self.run)
+        self.assertEqual(self.call("watch")["task"]["state"], "AWAITING")
+        self.assertEqual(self.write(), IDLE)
+        with self.assertRaises(ValueError):
+            self.app.command(dict(action="trial_continue", revision=old_revision, **self.fields))
+        self.call("trial_continue", **self.fields)
+        self.assertEqual(self.write(), dict(IDLE, run_id=self.run["id"], trial_continue=0))
+        self.assertEqual(self.write(), IDLE)
+
+    def test_expired_continue_does_not_interrupt_current_run(self):
+        self.begin()
+        self.call("trial_continue", **self.fields)
+        self.now += 1.4
+        self.assertEqual(self.write(), IDLE)
+        self.feed(mission=self.run)
+        self.assertEqual(self.call("watch")["task"]["state"], "AWAITING")
 
     def test_refresh_drops_obsolete_continue_and_allows_unowned_stop(self):
         self.begin()

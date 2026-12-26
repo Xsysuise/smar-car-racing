@@ -105,12 +105,17 @@ class TrialChecks(TestCase):
         s[PLANNER_INPUT].append("/other")
         self.assertFalse(trial_graph(ros,p,s))
 
-    def test_expired_operator_and_malformed_confirmations(self):
+    def test_expired_local_supervisor_and_malformed_confirmations(self):
+        from threading import Event
         loop=VehicleLoop.__new__(VehicleLoop)
         loop.epoch=4
         loop.grant=("r",4)
         loop.autonomous=True
-        loop.trial_until=time.monotonic()-1
+        loop.closed=Event()
+        loop.run=Obj(revoked=False)
+        loop.last_poll=loop.last_watch=time.monotonic()
+        self.assertTrue(loop.authorized("r"))
+        loop.last_watch-=1
         self.assertFalse(loop.authorized("r"))
         self.assertEqual(operation(dict(IDLE,trial_continue=0,run_id="r")),"trial_continue")
         with self.assertRaises(ValueError):

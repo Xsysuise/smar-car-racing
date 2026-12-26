@@ -22,7 +22,6 @@ class VehicleLoop:
         self.controls = controls
         self.autonomous = controls.autonomous = autonomous
         self.grant = None
-        self.trial_until = None
         self.seen = set()
         self.epoch = self.processing = 0
         self.revoked_at = -math.inf
@@ -59,10 +58,11 @@ class VehicleLoop:
 
     def authorized(self, key):
         if self.autonomous:
+            # A resident run is bound to the one-shot grant and both local
+            # control threads. The operator's SSH session is not a heartbeat.
             now = time.monotonic()
             return bool(
                 key and self.grant == (key, self.epoch)
-                and (self.trial_until is None or now < self.trial_until)
                 and not self.closed.is_set() and not self.run.revoked
                 and 0 <= now - self.last_poll < 0.45
                 and 0 <= now - self.last_watch < 0.22
@@ -162,8 +162,7 @@ class VehicleLoop:
                 idle and set(cmd) == {"manual", "key", "mission"}
                 and isinstance(key, str) and key.strip() == key and 0 < len(key) <= 128
                 and (set(request) == {"id", "bay", "launch"} or
-                     (set(request) == {"id", "bay", "launch", "trial"}
-                      and request["trial"] is True and self.trial_until is not None))
+                     (set(request) == {"id", "bay", "launch", "trial"} and request["trial"] is True))
                 and request.get("bay") in ("A", "B") and request.get("launch") is True
             ):
                 return c.observe("拒绝启动，需完整的一次性确认")
@@ -189,8 +188,10 @@ class VehicleLoop:
             return frame
 
         if "trial_continue" in cmd:
+            # A reconnected operator can confirm this exact run and checkpoint.
+            # Run.continue_trial validates the paused state and consumes one click.
             if not (fresh and idle and set(cmd) == {"manual", "key", "trial_continue", "run_id"}
-                    and self.trial_until is not None and self.authorized(cmd["run_id"])):
+                    and self.authorized(cmd["run_id"])):
                 return c.observe("拒绝继续，分段测试授权已失效")
             return c.observe(run.continue_trial(cmd["run_id"], cmd["trial_continue"]))
 

@@ -623,7 +623,7 @@ class VehicleControl(TestCase):
         publish.assert_not_called()
 
     @patch.object(course, "CALIBRATED", True)
-    def test_moving_planner_timeout_brakes_and_revokes(self):
+    def test_moving_planner_timeout_discards_speed_but_preserves_the_action(self):
         gate, publish = self.prepare_gate()
         gate.receive(message(PLANNER, 0.08, -0.09))
         self.assertEqual(publish.call_args[0][0].linear.x, 0.08)
@@ -631,9 +631,19 @@ class VehicleControl(TestCase):
         self.controls.sample(False)
         gate.watchdog()
         self.assertEqual(publish.call_args[0][0].linear.x, 0)
-        self.assertTrue(self.reader.run.revoked)
-        gate.receive(message(PLANNER, 0.08))
+        self.assertFalse(self.reader.run.revoked)
+        gate.watchdog()
         self.assertEqual(publish.call_count, 2)
+        gate.receive(message(PLANNER, 0.04))
+        self.assertEqual(publish.call_args[0][0].linear.x, .04)
+        self.now += .24
+        self.controls.sample(False)
+        self.reader.run.deadline = self.now + .4
+        gate.receive(message(PLANNER, 0.08))
+        self.assertEqual(publish.call_args[0][0].linear.x, 0)
+        self.assertFalse(self.reader.run.revoked)
+        gate.receive(message(PLANNER, 0.03))
+        self.assertEqual(publish.call_args[0][0].linear.x, .03)
 
     @patch.object(course, "CALIBRATED", True)
     def test_reverse_gate_and_manual_switch_brake(self):

@@ -13,6 +13,7 @@ class Element extends EventTarget {
   dataset = {};
   setAttribute(){}
   setPointerCapture(){}
+  after(node) {this.next = node;}
   replaceChildren(...nodes) {this.children = nodes;}
   getBoundingClientRect() {return {width:0, height:0};}
   getContext() {return {setTransform(){}, clearRect(){}};}
@@ -469,6 +470,31 @@ for (const reason of ["blur","pagehide","hidden"]) {
     assert.deepEqual(drive(),["w"]);
   });
 }
+
+test("reopening a resident trial can confirm the live checkpoint without replaying a launch", async () => {
+  const {state,$,backend,window,document,calls,tick} = await desk();
+  Object.assign(state, {profile:"team", mode:"auto", autonomous:true, vehicleOnline:true,
+    canControl:true, sample:{trial:true, residentTrial:true},
+    task:{id:"race", state:"NAVIGATING", trial:true, active:true, index:2}});
+  await tick(200);
+  assert.match($("onboardDetail").textContent, /断网续行/);
+  window.dispatchEvent(new Event("pagehide"));
+  document.hidden = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  await tick(2000);
+  Object.assign(state.task, {state:"AWAITING", next_name:"上坡"});
+  document.hidden = false;
+  await tick(650);
+  assert.equal(calls("stop").length + calls("task_launch").length + calls("trial_continue").length, 0);
+  const button = $("begin").next;
+  assert.equal(button.textContent, "确认上坡");
+  backend.trial_continue = () => state;
+  const pending = button.click();
+  assert.match($("description").textContent, /断网期间无法远程停车/);
+  $("dialog").close("ok");
+  await pending;
+  assert.deepEqual(calls("trial_continue"), [{action:"trial_continue", confirm:true, revision:1, run_id:"race", index:2}]);
+});
 
 test("an observer cannot steer or renew another page's control", async () => {
   const {state,$,key,tick,drive,calls} = await desk();

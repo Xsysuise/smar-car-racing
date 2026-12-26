@@ -8,8 +8,8 @@ from competition import course
 from .matching import partial_g6
 from .trial import trial_graph, epoch, fusion_ok, tracking
 from .navigation import GRID, at_start, stopped
-from .quality import MATCH_MIN, MatchWindow
-from .view import pose, ready
+from .quality import MATCH_MIN
+from .view import ready
 
 
 class Amcl:
@@ -97,8 +97,8 @@ class Relocation:
         self.result = dict(state="IDLE", detail="等待定位请求")
         self.deadline = 0
         self.worker = self.refresh_worker = None
-        self.window = None
-        self.recovery_matches = None
+        self.run_key = None
+        self.ready_seq = -1
         self.still_since = None
         self.next_update = 0.0
         self.refresh_error = ""
@@ -112,23 +112,11 @@ class Relocation:
             if (run.busy and run.key == key and not run.revoked
                     and generation == self.generation and self.still_since is not None):
                 self.amcl.update()
-                if self.window and self.window.key == key and generation == self.generation:
+                if self.run_key == key and generation == self.generation:
                     self.refresh_error = ""
         except Exception:
-            if self.window and self.window.key == key and generation == self.generation:
+            if self.run_key == key and generation == self.generation:
                 self.refresh_error = "车端 AMCL 静止更新服务或定位来源异常"
-
-    def _scan_pose(self, frame, header):
-        """Use the historical map pose at the first ray, never a future seed."""
-        r = self.reader
-        try:
-            t = r.tf.lookup_transform("map", "base_footprint", header.stamp)
-            return pose(t.transform.translation, t.transform.rotation)
-        except (LookupError, RuntimeError, r.tf_error):
-            # A scan can arrive just before its odom transform. For nearly
-            # simultaneous measurements, tolerate a single control period.
-            if abs(frame["pose_age"] - frame["scan_age"]) <= 0.10:
-                return frame["mapped"]
 
     def _score(self, pose, frame):
         if frame.get("trial") is True:
@@ -141,91 +129,29 @@ class Relocation:
         run = r.run
         if not run.busy or run.revoked:
             return
-        if self.window is None or self.window.key != run.key:
-            self.window = MatchWindow(run.key)
-            self.recovery_matches = None
+        if self.run_key != run.key:
+            self.run_key = run.key
             self.still_since = None
             self.next_update = 0.0
             self.refresh_error = ""
+
+        # Static wall overlap is an initial-pose check. Once the car owns
+        # the run, use the live TF, wheel/IMU epoch and local costmap. Never
+        # cancel a goal because the current scene differs from the PGM.
         trial = frame.get("trial") is True
         if trial:
-            frame["map_verified"] = False
-        if frame.get("localization_issue") and (
-                not trial or frame["localization_issue"] != frame.get("amcl_issue")):
-            return
-        if self.matcher is None or (self.refresh_error and not trial):
-            frame["localization_issue"] = self.refresh_error or "车端地图原件校验失败"
-            return
-        if not (frame.get("grid") == GRID and ready(frame) and frame.get("mapped")
-                and 0 <= frame.get("pose_age", 99) <= 0.5):
-            # Stale scans and invalid odometry never advance matching.
-            self.still_since = None
-            if self.recovery_matches is not None:
-                self.recovery_matches = 0
-            return
-        scan, record = frame["scan"], r.last_scan
-        stamp = score = None
-        if record and record[2]["seq"] == scan.get("seq"):
-            stamp = record[0].stamp.to_sec()
-            if self.window.stamp is None or stamp > self.window.stamp:
-                at_scan = self._scan_pose(frame, record[0])
-                if at_scan is not None:
-                    score = self._score(at_scan, frame)
-                else:
-                    stamp = None
-        previous_good = self.window.last_good
-        issue = self.window.observe(now, stamp, score)
-        frame["match_score"] = self.window.score if stamp == self.window.stamp else None
-        if issue and (not trial or frame.get("method") != "TF"
-                      or not frame.get("anchor_stamp", 0) > 0):
-            frame["localization_issue"] = issue
-            return
-        recovering = still = False
-        if trial:
-            if issue and self.window.misses:
-                self.recovery_matches = 0
-            if self.recovery_matches is not None:
-                # A pre-launch loss can be latched in continuity. The epoch
-                # binds this recovery to the same uninterrupted run.
-                fusion = frame.get("fusion")
-                turns = getattr(r, "turns", None)
-                if (not fusion_ok(fusion) or epoch(fusion) != getattr(turns, "confirmed", None)
-                        or frame.get("method") != "TF" or not frame.get("anchor_stamp", 0) > 0
-                        or not 0 <= frame.get("odom_age", 99) <= .25):
-                    frame["localization_issue"] = issue or "地图复核期间融合定位中断"
-                    return
-                # Polling the same scan, including a cached good score, never
-                # counts towards the three fresh stationary observations.
-                still = stopped(frame) and fusion.get("stationary") is True
-                if not still or stamp is None or previous_good is None or now - previous_good > .30:
-                    self.recovery_matches = 0
-                if score is not None:
-                    valid = still and MATCH_MIN <= score <= 1.
-                    self.recovery_matches = self.recovery_matches + 1 if valid else 0
-                if self.recovery_matches >= 3:
-                    self.recovery_matches = None
-                else:
-                    recovering = True
-            # Never feed rejected AMCL estimates into move_base. A new
-            # geometric match of the EKF pose is independent evidence even
-            # when AMCL has not published an acceptable correction recently.
-            last = self.window.last_good
-            # MatchWindow already debounces isolated misses. Never extend
-            # the time of the last good match with a rejected measurement.
-            frame["map_verified"] = (not issue and not recovering
-                                     and last is not None and 0 <= now - last <= .30)
-            if self.refresh_error:
-                frame["amcl_refresh_warning"] = self.refresh_error
-            m = run.mission
-            tracking(frame, bool(m and m.leg.speed < 0))
-            if recovering and frame.get("trial_hold"):
-                reason = "激光与期末地图连续不吻合"
-                frame.update(localization_issue=reason, trial_hold=reason, tracking_detail=reason,
-                             map_recovery_matches=self.recovery_matches)
-            elif issue and not frame.get("trial_hold"):
-                frame["localization_issue"] = issue
-                return
-        if not stopped(frame) or frame["odom_age"] > 0.25:
+            turns = getattr(r, "turns", None)
+            fusion = frame.get("fusion")
+            if not fusion_ok(fusion) or epoch(fusion) != getattr(turns, "confirmed", None):
+                frame["localization_issue"] = "本轮定位后轮速或 IMU 融合中断"
+            else:
+                m = run.mission
+                tracking(frame, bool(m and m.leg.speed < 0))
+        if self.refresh_error:
+            frame["amcl_refresh_warning"] = self.refresh_error
+        if (frame.get("grid") != GRID or not ready(frame) or not frame.get("mapped")
+                or not 0 <= frame.get("pose_age", 99) <= 0.5 or not stopped(frame)
+                or frame["odom_age"] > .25 or frame.get("localization_issue")):
             self.still_since = None
             return
         if self.still_since is None:
@@ -233,11 +159,10 @@ class Relocation:
         if (
             now - self.still_since >= 0.30
             and (frame["amcl_age"] >= 0.85 or (trial and frame.get("correction_age", 99) > .85))
-            and now >= self.next_update and score is not None
-            and (score >= MATCH_MIN or (recovering and still and frame.get("trial_hold")))
+            and now >= self.next_update
             and (not self.refresh_worker or not self.refresh_worker.is_alive())
         ):
-            self.next_update = now + (.25 if trial and frame.get("trial_hold") else .75)
+            self.next_update = now + .75
             self.refresh_worker = threading.Thread(
                 target=self._refresh, args=(run.key, self.generation),
                 name="amcl-stationary", daemon=True,
@@ -262,9 +187,25 @@ class Relocation:
             if self.result["state"] in ("WAITING", "MATCHING", "READY"):
                 left = self.deadline - self.clock()
                 if left > 0:
+                    if self.result["state"] == "READY" and self.ready_seq >= 0 and left > 29:
+                        return dict(self.result, detail="起点已匹配，保持静止，等待确认发车")
                     return dict(self.result, remaining=math.ceil(left))
                 self.cancel("定位超时或已过期，请重新定位")
             return self.result.copy()
+
+    def keep_ready(self, frame):
+        """Only the originating idle session calls this after a full launch check."""
+        with self.lock:
+            seq = (frame.get("scan") or {}).get("seq")
+            now = self.clock()
+            if (frame.get("preflight") != [] or frame.get("trial") is not True
+                    or self.result.get("trial") is not True or self.result.get("purpose") != "start"
+                    or self.result["state"] != "READY" or now >= self.deadline
+                    or type(seq) is not int or seq <= self.ready_seq):
+                return
+            self.ready_seq = seq
+            self.deadline = now + 30
+            frame["relocation"] = self.status()
 
     def begin(self, purpose):
         with self.lock:
@@ -274,6 +215,7 @@ class Relocation:
             if self.worker and self.worker.is_alive():
                 return "拒绝重复定位，请等待当前请求结束"
             self.generation += 1
+            self.ready_seq = -1
             self.deadline = self.clock() + 12
             self.result = dict(state="WAITING", purpose=purpose, detail="等待车端确认停稳")
             self.worker = threading.Thread(
@@ -332,9 +274,8 @@ class Relocation:
         if not at_start(frame.get("mapped")):
             return "等待地图位姿与起点吻合"
         if (frame.get("localization_issue") or not 0 <= frame["pose_age"] <= 0.5
-                or not 0 <= frame["amcl_age"] <= 2.0
-                or not MATCH_MIN <= self._score(frame["mapped"], frame) <= 1.0):
-            return frame.get("localization_issue") or "等待激光与起点位姿重新匹配"
+                or not 0 <= frame["amcl_age"] <= 2.0):
+            return frame.get("localization_issue") or "等待当前起点位姿更新"
         return ""
 
     def _work(self, generation, purpose):
@@ -407,7 +348,7 @@ class Relocation:
             confirming = window_odom is not None and hits >= 3
             if not confirming and (window_odom is None or still(frame)):
                 self.amcl.update()
-            time.sleep(0.2 if confirming else 0.16)
+            time.sleep(0.35 if confirming and trial else 0.2 if confirming else 0.16)
             if not self._valid(generation):
                 return
             frame = r.snapshot()
@@ -435,7 +376,7 @@ class Relocation:
                             self.amcl.update()
                         continue
                     # Close the launch gate before collecting fresh matches.
-                    # Never reseed or extend the original confirmation window.
+                    # Only fresh, qualified owner observations may extend the window.
                     hits = 0
                     with self.lock:
                         if not self._valid(generation):

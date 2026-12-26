@@ -102,6 +102,76 @@ class Onboard(TestCase):
         self.assertTrue(restored.mark.exists())
         self.assertIn("old", self.loop.seen)
 
+    def test_trial_outlives_ssh_and_new_session_can_intervene(self):
+        self.location.launch_issue.return_value = ""
+        self.c.sample = lambda refresh: dict(observations(), trial=True, route="team")
+        self.run.prepare_trial = lambda: True
+        nav = self.run.factory.return_value.nav
+        nav.result.return_value = "ACTIVE"
+        sender, reconnected = object(), object()
+
+        def send(session, cmd, previous=None):
+            now = time.monotonic()
+            return self.station.exchange(session, cmd, now, now if previous is None else previous)
+
+        start = dict(IDLE, mission=dict(id="lap", bay="B", trial=True, launch=True))
+        self.assertTrue(send(sender, IDLE)["residentTrial"])
+        self.assertEqual(send(sender, start)["mission"]["state"], "STARTING")
+        self.station.disconnect(sender)
+        # No SSH or browser packet across the former 800 ms lease boundary.
+        until = time.monotonic() + 1.8
+        while self.run.status.get("elapsed", 0) < 1 and self.run.busy and time.monotonic() < until:
+            time.sleep(.02)
+        self.assertGreaterEqual(self.run.status.get("elapsed", 0), 1, self.run.status)
+        self.assertTrue(self.loop.authorized("lap"))
+        self.assertTrue(self.station.mark.exists())
+        nav.cancel.assert_not_called()
+        confirm = dict(IDLE, trial_continue=1, run_id="lap")
+        with patch.object(self.run, "continue_trial", wraps=self.run.continue_trial) as check:
+            self.assertIn("过期", send(reconnected, confirm, -float("inf"))["intervention"])
+            self.assertEqual(send(reconnected, IDLE)["mission"]["state"], "NAVIGATING")
+            self.assertIn("拒绝", send(reconnected, dict(confirm, run_id="old"))["intervention"])
+            check.assert_not_called()
+            # A reconnect reaches the on-board checkpoint check. No early advance.
+            self.assertIn("拒绝", send(reconnected, confirm)["intervention"])
+            check.assert_called_once_with("lap", 1)
+        nav.send.assert_called_once()
+        send(reconnected, STOP)
+        self.assertFalse(self.loop.authorized("lap"))
+        nav.cancel.assert_called_once()
+
+    def test_only_start_session_can_maintain_a_verified_fix(self):
+        owner, other = object(), object()
+        loc = self.location
+        loc.generation = 0
+        def begin(purpose):
+            if not loc.generation:
+                loc.generation += 1
+                return "已请求车端重定位"
+            return "拒绝重复定位"
+        loc.begin.side_effect = begin
+        self.c.sample = lambda refresh: dict(observations(), trial=True)
+        self.reader.snapshot = lambda manual: observations()
+        def send(session, cmd):
+            now = time.monotonic()
+            return self.station.exchange(session, cmd, now, now)
+        start = dict(IDLE, relocate=True)
+        send(owner, start)
+        send(owner, IDLE)
+        loc.keep_ready.assert_not_called()
+        loc.launch_issue.return_value = ""
+        loc.status.return_value = dict(state="READY", purpose="start", trial=True)
+        send(other, start)
+        send(other, IDLE)
+        send(owner, OBSERVE)
+        loc.keep_ready.assert_not_called()
+        frame = send(owner, IDLE)
+        loc.keep_ready.assert_called_once_with(frame)
+        self.station.disconnect(owner)
+        send(owner, IDLE)
+        send(other, IDLE)
+        loc.keep_ready.assert_called_once()
+
     def test_reject_malformed_stale_or_unlocalized_launch(self):
         for cmd in [dict(IDLE, mission={"id": "x"}), dict(STOP, mission={}),
                     dict(OBSERVE, interrupt=True), dict(OBSERVE, observe=1),

@@ -41,37 +41,6 @@ def map_issue(age, covariance, distance, turn):
 MATCH_MIN = 0.55
 
 
-class MatchWindow:
-    """Count distinct, time-aligned observations. Polling cannot produce evidence."""
-
-    def __init__(self, key):
-        self.key = key
-        self.stamp = None
-        self.score = None
-        self.last_good = None
-        self.misses = 0
-        self.since = None
-
-    def observe(self, now, stamp, score):
-        if stamp is not None and (self.stamp is None or stamp > self.stamp):
-            self.stamp, self.score = stamp, score
-            if score is not None and MATCH_MIN <= score <= 1.0:
-                self.last_good = now
-                self.misses = 0
-                self.since = None
-                return ""
-            self.misses += 1
-        elif self.since is None and stamp == self.stamp and stamp is not None:
-            return ""
-        if self.since is None:
-            self.since = now
-        # One transient TF/scan skew must not cancel a goal. Limit elapsed
-        # time too: missing transforms cannot defer a decision indefinitely.
-        if self.misses >= 3 or now - self.since >= 0.30:
-            return "激光与期末地图连续不吻合" if self.misses else "扫描时刻的地图位姿不可用"
-        return ""
-
-
 def axis_issue(covariance, leg):
     """Project one sigma onto the corridor normal at both ends of a 60 cm body."""
     if not leg.axis_limit:

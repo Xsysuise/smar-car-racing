@@ -392,7 +392,9 @@ class Reader:
             elif self.trial:
                 self.turns.qualify(frame, wall, self.run.busy)
                 frame["correction_age"] = stamp_age(c[1], wall) if c and 0 <= now-c[0] <= .25 else 99.
-                frame["anchor_stamp"] = c[1] if c else 0.
+                # The anchor publishes on every EKF update. A rejected AMCL
+                # observation ages the correction, not the live transform.
+                frame["anchor_stamp"] = c[1] if c and 0 <= now - c[0] <= .5 else 0.
                 frame["uncorrected_distance"] = self.distance - c[2] if c else 99.
                 frame["uncorrected_turn"] = self.turn - c[3] if c else 99.
                 if (self.run.mission and self.run.mission.leg.axis_limit and c and amcl
@@ -607,7 +609,7 @@ class Controller:
         if not self.assessment:
             return deny("尚无控制采样")
         sampled, frame = self.assessment
-        if trial != (frame.get("trial") is True) or (trial and getattr(run, "trial_hold_until", None) is not None):
+        if trial != (frame.get("trial") is True) or (trial and run.trial_waiting):
             return deny(frame.get("trial_hold") or "等待试车条件恢复")
         lag = now - sampled
         # A fusion callback may have revoked the scan since the 10 Hz sample.
@@ -628,8 +630,6 @@ class Controller:
                 return deny(latest["scan_issue"] or latest["localization_issue"])
         if not 0 <= lag <= .22:
             return deny("控制采样过期")
-        if frame.get("trial_hold"):
-            return deny(frame["trial_hold"])
         errors = blockers(frame, False)
         if errors:
             return deny(errors[0])
@@ -642,9 +642,8 @@ class Controller:
             return deny("里程计或扫描过期")
         if frame.get("costmap_age", 0) + lag > .75:
             return deny("避障地图过期")
-        if (trial and frame.get("map_verified") is not True) or (
-                not trial and frame.get("amcl_age", 0) + lag > 5.0):
-            return deny("地图定位校验未通过")
+        if not trial and frame.get("amcl_age", 0) + lag > 5.0:
+            return deny("AMCL 更新过期")
         if frame.get("pose_age", 99) + lag > .5:
             return deny("定位变换过期")
         return goal, m.leg
@@ -666,8 +665,7 @@ class Controller:
             return False
         state = self.reader.run.mission.state
         return bool(
-            ready(frame) and not frame.get("trial_hold") and not blockers(frame, state == "CHECK")
-            and (not frame.get("trial") or frame.get("map_verified") is True)
+            ready(frame) and not blockers(frame, state == "CHECK")
             and (state not in ("SCAN_HOLD", "AWAITING") or (frame["odom_age"] <= 0.25 and stopped(frame)))
             and frame.get("pose_age", 99) <= 0.5
             and not segment_issue(frame, leg)

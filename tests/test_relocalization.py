@@ -50,6 +50,31 @@ class StartWindowTests(TestCase):
             self.loc._work(0, "start")
         self.amcl.seed.assert_called_once()
 
+    def test_confirmed_start_pending_after_one_minute_without_reseeding(self):
+        self.frame["preflight"] = []
+        seen = []
+        def tick(state):
+            if state != "READY":
+                return
+            self.assertFalse(self.loc.launch_issue(self.frame))
+            if self.now < 65:
+                self.loc.keep_ready(self.frame)
+                self.assertNotIn("remaining", self.frame["relocation"])
+                seen.append(self.now)
+            else:
+                deadline = self.loc.deadline
+                self.frame["scan"]["seq"] = self.loc.ready_seq
+                self.loc.keep_ready(self.frame)
+                self.assertEqual(deadline, self.loc.deadline)
+                self.now = deadline
+                self.frame["scan"]["seq"] += 1
+                self.loc.keep_ready(self.frame)
+                self.assertEqual(deadline, self.loc.deadline)
+        self.drive_clock(tick)
+        self.assertGreater(seen[-1], 64)
+        self.assertEqual(self.loc.matcher.score.call_count, 6)  # 3 AMCL / TF pairs, no repeated wall scoring
+        self.assertEqual(self.loc.status()["state"], "FAILED")
+
     def test_glitch_closes_launch_gate_until_three_new_matches_without_extending_window(self):
         deadlines, matches = [], []
 

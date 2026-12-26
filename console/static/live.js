@@ -427,7 +427,12 @@
   function trialMode() {
     return state.autonomous && state.sample?.trial === true;
   }
-  const trialNotice = "仅在上坡前和倒库前停车等待确认，其他路段自动衔接。前进最高 0.08 m/s，倒车最高 0.05 m/s。雷达扫描存在缺口，仅限封闭空场且有人值守急停。请保持发车页面在线并在前台。";
+  function trialNotice() {
+    const link = state.sample?.residentTrial === true ?
+      "断网或关闭页面后车端仍会行驶。断网期间无法远程停车，重连后可继续操作。" :
+      "旧版车端断联会停车，请保持操作台连接。";
+    return "仅在上坡前和倒库前停车等待确认，其他路段自动衔接。前进最高 0.08 m/s，倒车最高 0.05 m/s。雷达扫描存在缺口，仅限封闭空场且有人值守急停。" + link;
+  }
   function awaitingTrial() {
     const t = state.task;
     return trialMode() && state.mode === "auto" && t.state === "AWAITING" && t.trial === true &&
@@ -455,25 +460,25 @@
     trialButton.hidden = false;
     trialButton.textContent = "确认" + trialCheckpoint(state.task);
     const pending = state.task.confirmation_issue || state.task.trial_hold;
-    trialButton.title = pending || (owner ? state.task.next_name + " · 确认后恢复自动行驶" : "仅发车页面可确认");
-    trialButton.disabled = !!pending || continuing || !owner || !canIntervene() ||
+    trialButton.title = pending || state.task.next_name + " · 确认后恢复自动行驶";
+    trialButton.disabled = !!pending || continuing || !canIntervene() ||
       !!state.sample.conflict || !!state.sample.unconfirmed;
   }
   async function confirmNext() {
     if (!awaitingTrial() || trialButton.disabled) return;
-    const {revision,task,bay} = state, operator = owner;
+    const {revision,task,bay} = state;
     continuing = true;
     syncTrial();
     try {
       const checkpoint = trialCheckpoint(task);
       if (!(await ask("确认" + checkpoint, "即将执行「" + task.next_name + "」。请核实车辆已停稳、路线清空。确认后恢复自动行驶。" +
-        trialNotice, "确认" + checkpoint))) return;
+        trialNotice(), "确认" + checkpoint))) return;
       if (!focused() || !awaitingTrial() || !canIntervene() || state.revision !== revision ||
-          owner !== operator || !operator || state.task.id !== task.id || state.task.index !== task.index ||
+          state.task.id !== task.id || state.task.index !== task.index ||
           state.task.next_name !== task.next_name || state.task.confirmation_issue || state.task.trial_hold ||
           bay !== state.bay || state.sample.conflict || state.sample.unconfirmed)
         return notify("试车状态已变化，请重新核对下一段");
-      await choose("trial_continue", {confirm:true, owner:operator, revision, run_id:task.id, index:task.index});
+      await choose("trial_continue", {confirm:true, revision, run_id:task.id, index:task.index});
     } finally {
       continuing = false;
       syncTrial();
@@ -568,7 +573,8 @@
     const risk = f?.conflict_reason || f?.scan_issue || f?.localization_issue;
     const total = plan?.routes[state.bay]?.length;
     const progress = [state.bay + " 库", Number.isInteger(t.index) && total && "路段 " + (t.index + 1) + "/" + total,
-      Number.isFinite(t.elapsed) && Math.floor(t.elapsed) + " s", t.trial ? "保持发车页面在线" : "断网续行"].filter(Boolean).join(" · ");
+      Number.isFinite(t.elapsed) && Math.floor(t.elapsed) + " s",
+      t.trial && f?.residentTrial !== true ? "旧版车端断联会停车" : "断网续行"].filter(Boolean).join(" · ");
     const location = show && [locating && !loc.preview && risk || loc.detail, Number.isFinite(loc.score) && loc.state !== "FAILED" &&
       "吻合率 " + percent(loc.score) + " · " + loc.matches + "/3 帧",
       Number.isFinite(loc.remaining) && loc.state !== "FAILED" && "剩余 " + Math.ceil(loc.remaining) + " s"]
@@ -617,7 +623,7 @@
     const retry = retryLocalization();
     const loc = state.sample?.relocation;
     details("taskDetail",awaitingTrial() ? trialCheckpoint(t) + "前已停稳 · " +
-      (t.confirmation_issue || t.trial_hold || t.next_name) + (owner ? "" : " · 仅发车页可确认") :
+      (t.confirmation_issue || t.trial_hold || t.next_name) :
       previewMatch ? loc.detail : state.autonomous && t.preparing ?
       (state.intervening ? "等待车端起点定位" : retry ? loc?.detail || t.detail : !ready ? "等待车端起点匹配，保持车辆静止" :
       !passed ? state.preflight?.join(" · ") || "等待车端预检" : "车端预检通过，请核对起点和车头方向") :
@@ -684,7 +690,7 @@
     if (!t.preparing) return $("stop").click();
     const trial = trialMode();
     const description = "目标为 " + bay + " 库。请确认起点、车头方向、停车状态和控制权，检查通过后立即发车。" +
-      (trial ? trialNotice : state.autonomous ? "断网或关闭页面后车端仍会继续执行，需明确停止任务才会取消。" : "");
+      (trial ? trialNotice() : state.autonomous ? "断网或关闭页面后车端仍会继续执行，需明确停止任务才会取消。" : "");
     if (await ask(trial ? "确认期末路线试车" : "确认开启期末自动驾驶", description,
         trial ? "确认试车发车" : "确认自动驾驶")) {
       if (trialMode() !== trial || !focused() || setupLocked() || state.revision !== revision || !state.task.preparing || bay !== state.bay ||
@@ -806,7 +812,7 @@
       token ? "解除手动接管" : unconfirmed ? "核实停车并接管" : "确认手动接管");
     text("route", state.profile === "shared" ? "共享遥控 · " + (token ? "已确认交接" : "需确认交接") : "本组遥控 · 独立 ROS");
     text("hint", paused ? (pauseReason ? "手动暂停 · " + pauseReason : "已清除方向键，等待底盘确认停车") : releaseRequired() ? "请松开方向键后重新按下" :
-      unknown ? "连接中断，请现场核实车辆及停车状态" : waiting ? "等待车端撤销导航目标并停稳" : auto ? (state.task.trial ? "路线试车 · 发车页须在线，可随时停车接管" : "切回手动将结束任务，保留地图和感知") :
+      unknown ? "连接中断，请现场核实车辆及停车状态" : waiting ? "等待车端撤销导航目标并停稳" : auto ? "切回手动将结束任务，保留地图和感知" :
       unconfirmed ? (state.blocked || "请在现场核实车辆已停稳") : state.blocked || (connected ?
       "按住 WASD 或方向键行驶，松开停车" : pendingClaim || token ? "等待底盘连接，超时请松开重按" :
       other ? "请先在控制页面解除手动接管" : "在下方确认手动接管后可使用方向键"));

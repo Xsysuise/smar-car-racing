@@ -12,7 +12,7 @@ class Task:
         self.status = dict(state="IDLE", detail="")
         self.key = None
         self.sent = False
-        # The mission id is visible to observers. Only the launch tab gets this secret.
+        # Only legacy host-driven navigation needs a launch-tab heartbeat.
         self.owner = None
         self.heartbeat = -1e9
 
@@ -120,7 +120,7 @@ class Task:
             )
             return
         self.key = secrets.token_hex(12)
-        self.owner = None if live.onboard and not trial else secrets.token_urlsafe(24)
+        self.owner = None if live.onboard else secrets.token_urlsafe(24)
         self.heartbeat = now
         self.sent = False
         self.deadline = now + 0.8
@@ -197,10 +197,7 @@ class Task:
                 detail = (loc.get("detail") if start else None) or "未获得车端起点定位，请重新定位"
                 self.status = dict(state="BLOCKED", detail=detail)
                 return
-        # Preserve the trial operator only for this exact run, including
-        # AWAITING. A reconnect or a different run never grants ownership.
-        if not active or self.key != response.get("id"):
-            self.owner = None
+        self.owner = None
         self.key = response["id"] if active else None
         self.sent = bool(active)
         self.status = dict(response) if response.get("state") else dict(state="IDLE", detail="")

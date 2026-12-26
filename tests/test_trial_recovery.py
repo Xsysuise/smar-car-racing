@@ -134,33 +134,31 @@ class TrialRecovery(TestCase):
         self.nav.result.assert_called_once()
         self.assertEqual(self.nav.send.call_count, 2)
 
-    def test_stationary_map_recheck_keeps_goal_and_original_deadline(self):
+    def test_short_observation_hold_uses_leg_deadline_not_a_second_timer(self):
         self.launch()
         original = self.run.mission.deadline
-        reason = "激光与期末地图连续不吻合"
-        for i in range(35):
-            count = max(0, i - 32)
-            status = self.tick(trial_hold=reason, localization_issue=reason, map_verified=False,
-                               match_score=.658 if count else .463, map_recovery_matches=count)
+        for _ in range(35):
+            status = self.tick(**self.gap)
             self.assertEqual(status["state"], "NAVIGATING")
-            self.assertIn(f"{count}/3", status["detail"])
             self.assertFalse(self.run.permitted())
-        self.assertNotIn("trial_hold", self.tick(map_verified=True, match_score=.577))
+        self.assertNotIn("trial_hold", self.tick())
         self.assertTrue(self.run.permitted())
         self.assertEqual(self.run.mission.deadline, original)
         self.nav.send.assert_called_once()
         self.nav.cancel.assert_not_called()
+        self.run.mission.deadline = self.now + .05
+        self.assertEqual(self.tick(**self.gap)["state"], "STOPPING")
 
-    def test_hold_expires_after_two_seconds_even_when_reason_changes(self):
+    def test_planner_abort_in_hold_uses_normal_retry_without_dispatching_blind(self):
         self.launch()
-        for i in range(20):
-            status = self.tick(trial_hold="缺口" + str(i))
-            self.assertEqual(status["state"], "NAVIGATING")
-        timeout = self.tick(trial_hold="等待行驶方向扫描补齐", front_clear=False)
-        self.assertEqual(timeout["state"], "STOPPING")
-        self.assertIn("前向扫描补齐", timeout["detail"])
-        self.nav.cancel.assert_called_once()
+        self.nav.result.return_value = "ABORTED"
+        for _ in range(25):
+            self.assertEqual(self.tick(**self.gap)["state"], "RETRY")
         self.nav.send.assert_called_once()
+        for _ in range(7):
+            status = self.tick()
+        self.assertEqual(status["state"], "NAVIGATING")
+        self.assertEqual(self.nav.send.call_count, 2)
 
     def test_dwell_and_retry_require_a_fresh_continuous_stop(self):
         for state, result, ticks in (("VERIFY", "SUCCEEDED", 20), ("RETRY", "ABORTED", 6)):

@@ -66,10 +66,6 @@ class VelocityGate:
                 return
             goal, leg = authorized
             v, w = msg.linear.x, msg.angular.z
-            if self.goal is not None and now >= self.until:
-                self.revoke("规划器指令超时")
-                self.stop("规划器指令超时")
-                return
             if (
                 (getattr(msg, "_connection_header", None) or {}).get("callerid") != "/move_base"
                 or not math.isfinite(v) or not math.isfinite(w)
@@ -84,6 +80,11 @@ class VelocityGate:
             ):
                 self.revoke("规划器来源、方向或速度越界")
                 self.stop("规划器来源、方向或速度越界")
+                return
+            # Discard the late command. Only a new valid callback can drive
+            # again. Silence does not invalidate the move_base action.
+            if self.goal is not None and now >= self.until:
+                self.stop("规划器指令超时")
                 return
             if not v:
                 self.stop("move_base 输出零速")
@@ -103,7 +104,6 @@ class VelocityGate:
             if not granted or self.goal != granted[0]:
                 self.stop((self.denial or "速度授权中止") if not granted else "目标切换")
             elif now >= self.until:
-                self.revoke("规划器指令超时")
                 self.stop("规划器指令超时")
 
     def close(self):

@@ -156,7 +156,7 @@ class TrialMission(TestCase):
 
     def test_fresh_stop_and_authorization_required_after_click(self):
         for n,failed in enumerate((dict(v=.08),dict(odom_age=.30),dict(scan_issue="失效"),
-                                    dict(trial=False),dict(front_clear=False),dict(costmap=False))):
+                                    dict(trial=False),dict(costmap=False))):
             self.cmd.update(id="run"+str(n))
             self.car = VirtualCar("B","normal")
             self.assertEqual(self.pause()["state"], "AWAITING")
@@ -166,6 +166,17 @@ class TrialMission(TestCase):
             for _ in range(6):
                 self.tick()
             self.assertEqual(self.car.calls, ["load","entry"])
+
+    def test_obstacle_while_parked_invalidates_click_without_losing_checkpoint(self):
+        self.assertEqual(self.pause()["index"], 1)
+        for fault in (dict(front_clear=False), dict(front_obstacle=True, front_clear=False)):
+            self.assertIn("已接受", self.run.continue_trial("first", 1))
+            status = self.tick(**fault)
+            self.assertEqual(status["state"], "AWAITING")
+            self.assertTrue(status["confirmation_issue"])
+            self.assertIn("拒绝", self.run.continue_trial("first", 1))
+            self.assertEqual(self.tick(front_clear=True, front_obstacle=False)["state"], "AWAITING")
+            self.assertEqual(self.car.calls, ["load", "entry"])
 
     def test_trial_limits_survive_future_bay_and_dwell_changes(self):
         self.assertEqual(self.pause()["state"],"AWAITING")

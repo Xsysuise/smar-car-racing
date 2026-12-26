@@ -24,7 +24,7 @@ class VelocityGate:
         self.goal = None
         self.denial = ""
         self.trial = trial
-        self.rejected = self.recovery = None
+        self.rejected_goal = self.recovery = None
         self.notice = None
         self.stops = deque(maxlen=16)
 
@@ -92,15 +92,15 @@ class VelocityGate:
                 detail = (f"{reason} · v={v:.4f} m/s，ω={w:.4f} rad/s"
                           f" · 本段 v={leg.speed:.3f}，|ω|≤{angular:.2f}")
                 self.notice = (goal, now, detail)
-                # Never transmit the bad pulse. A trial TEB reversal or spin
-                # within its own limits can clear on the next replan.
-                if not self.rejected or self.rejected[0] != goal:
-                    self.rejected = (goal, now)
+                # TEB can ask for several reverse/spin pulses while replanning.
+                # Hold zero until valid commands resume. The existing leg and
+                # mission deadlines still bound the wait.
+                self.rejected_goal = goal
                 self.recovery = None
                 if self.goal is None:
                     self.stops.append((time.time(), detail))
                 self.stop(detail)
-                if not recoverable or now - self.rejected[1] >= .6:
+                if not recoverable:
                     self.revoke(detail)
                 return
             # Discard the late command. Only a new valid callback can drive
@@ -115,12 +115,12 @@ class VelocityGate:
             if self.goal is not None and self.goal != goal:
                 self.stop("目标切换")
                 return
-            if self.rejected and self.rejected[0] == goal:
+            if self.rejected_goal == goal:
                 # Require two fresh consecutive legal commands for this goal.
                 if self.recovery is None or now - self.recovery >= self.TIMEOUT:
                     self.recovery = now
                     return
-            self.rejected = self.recovery = None
+            self.rejected_goal = self.recovery = None
             self.goal, self.until = goal, now + self.TIMEOUT
             self.write(v, w)
 

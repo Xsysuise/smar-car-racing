@@ -58,6 +58,7 @@ batch() {
     for pid in "${pids[@]}"; do wait "$pid" || status=1; done
 }
 
+batch A_entry_load A_entry_bend A_entry_inside A_entry_exit
 batch A_load A_entry A_unload A_outer A_island A_home B_home
 batch A_inner A_gate A_turn A_align B_align A_turn_left A_turn_right
 batch A_cross A_park B_park A_exit B_exit

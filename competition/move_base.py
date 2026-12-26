@@ -56,6 +56,11 @@ def profile(leg):
     weight = 8.0 if leg.key in ("load", "unload", "island", "home") else 1.0
     if leg.key == "turn":
         weight = 2.0
+    horizon = 1.10 if backing_curve else 1.60
+    # In the slow trial, looking through the whole entry bend made TEB
+    # initialize backwards after local trajectory resets near the inside wall.
+    if leg.key == "entry" and 0 < leg.speed <= 0.08:
+        horizon, weight, inner, outer = 0.85, 8.0, 20, 10
     return dict(
         max_vel_x=0.04 if reverse else leg.speed,
         acc_lim_x=0.45 if course.crossing(leg) else 0.35,
@@ -67,7 +72,7 @@ def profile(leg):
         no_outer_iterations=outer,
         # Reset the curve settings before the final straight. The shorter
         # horizon is unsuitable for checking the entire bay from its mouth.
-        max_global_plan_lookahead_dist=1.10 if backing_curve else 1.60,
+        max_global_plan_lookahead_dist=horizon,
         min_turning_radius=0.35 if backing_curve else course.MIN_TURNING_RADIUS,
         weight_kinematics_turning_radius=200.0 if backing_curve else 40.0,
         max_vel_theta=0.30 if backing_curve else 0.60,

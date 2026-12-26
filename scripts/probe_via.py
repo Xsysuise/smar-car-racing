@@ -32,7 +32,16 @@ def main():
     bay, key, *offset = fixture.split("_")
     leg = next(item for item in course(bay) if item.key == key)
     start = leg.start
-    if offset:
+    if key == "entry" and offset:
+        from competition.mission import route
+        leg = next(item for item in route(bay, trial=True) if item.key == key)
+        start = {
+            "load": Pose(.93162, 3.24659, -1.5242),
+            "bend": Pose(.7592, 1.86143, -1.80153),
+            "inside": Pose(.72413, 1.72438, -1.81828),
+            "exit": Pose(.1934, .75261, -2.49257),
+        }[offset[0]]
+    elif offset:
         assert key == "turn" and len(offset) == 1
         sign = {"left": 1, "right": -1}[offset[0]]
         start = Pose(start.x - sign * 0.01 * math.sin(start.yaw),
@@ -118,7 +127,7 @@ def main():
     assert bool(expected) == (not leg.axis_limit)
     action.send_goal(build_goal(leg, MoveBaseGoal, rospy.Time.now()))
     try:
-        for _ in range(8):
+        for _ in range(16 if key == "entry" and offset else 8):
             time.sleep(0.105)
             hints.refresh()
         check_graph()

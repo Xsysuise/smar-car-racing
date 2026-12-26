@@ -608,6 +608,29 @@ class VehicleControl(TestCase):
         self.assertIn("来源异常", self.reader.run.mission.reason)
 
     @patch.object(course, "CALIBRATED", True)
+    def test_trial_waits_through_teb_reversal_burst_then_requires_two_fresh_commands(self):
+        gate, publish = self.prepare_gate()
+        gate.trial = lambda: True
+        gate.permission = lambda now: ("owned", self.reader.run.mission.leg)
+        gate.receive(message(PLANNER, .05))
+        for v in [-.04] * 8 + [0.] * 8:
+            self.now += .1
+            gate.receive(message(PLANNER, v, .18))
+            self.assertFalse(self.reader.run.revoked)
+            self.assertEqual(publish.call_args.args[0].linear.x, 0.)
+            self.assertEqual(publish.call_args.args[0].angular.z, 0.)
+        for delay in (.1, .25):
+            self.now += delay
+            gate.receive(message(PLANNER, .05))
+            self.assertEqual(publish.call_args.args[0].linear.x, 0.)
+        self.now += .1
+        gate.receive(message(PLANNER, .06))
+        self.assertEqual([c.args[0].linear.x for c in publish.call_args_list], [.05, 0., .06])
+        self.now += .25
+        gate.watchdog()
+        self.assertEqual(publish.call_args.args[0].linear.x, 0.)
+
+    @patch.object(course, "CALIBRATED", True)
     def test_invalid_first_twist_is_never_forwarded(self):
         gate, publish = self.prepare_gate()
         for bad in (

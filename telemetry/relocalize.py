@@ -102,15 +102,25 @@ class Relocation:
         self.still_since = None
         self.next_update = 0.0
         self.refresh_error = ""
+        self.stop_key = None
+        self.stop_started = 0.
+        self.stop_scan = -1
+        self.stop_score = None
+        self.stop_fixes = 0
+        self.stop_anchor = 0.
+        self.pulse = None
 
-    def _refresh(self, key, generation):
+    def _refresh(self, key, generation, pulse):
         # XML-RPC and the ROS service may stall. Never call them from the
         # controller or watchdog and never queue another request behind one.
         try:
             self.amcl.check()
             run = self.reader.run
             if (run.busy and run.key == key and not run.revoked
-                    and generation == self.generation and self.still_since is not None):
+                    and generation == self.generation and self.still_since is not None
+                    and pulse is self.pulse and not getattr(self.reader, "active_goal", None)
+                    and getattr(getattr(run, "mission", None), "active", False) is not True
+                    and self.clock() - pulse[0] < .25):
                 self.amcl.update()
                 if self.run_key == key and generation == self.generation:
                     self.refresh_error = ""
@@ -135,9 +145,8 @@ class Relocation:
             self.next_update = 0.0
             self.refresh_error = ""
 
-        # Static wall overlap is an initial-pose check. Once the car owns
-        # the run, use the live TF, wheel/IMU epoch and local costmap. Never
-        # cancel a goal because the current scene differs from the PGM.
+        # Stationary overlap is a diagnostic only. Never reject a running
+        # goal because a moving object changes the scene.
         trial = frame.get("trial") is True
         if trial:
             turns = getattr(r, "turns", None)
@@ -149,22 +158,56 @@ class Relocation:
                 tracking(frame, bool(m and m.leg.speed < 0))
         if self.refresh_error:
             frame["amcl_refresh_warning"] = self.refresh_error
+        mission = getattr(run, "mission", None)
+        state = getattr(mission, "state", None)
+        parked = (trial and state in ("VERIFY", "AWAITING", "RETRY", "PLAN_HOLD")
+                  and not mission.active and (frame.get("fusion") or {}).get("stationary") is True
+                  and r.planner_idle and 0 <= now - r.last_status <= .5)
         if (frame.get("grid") != GRID or not ready(frame) or not frame.get("mapped")
                 or not 0 <= frame.get("pose_age", 99) <= 0.5 or not stopped(frame)
                 or frame["odom_age"] > .25 or frame.get("localization_issue")):
-            self.still_since = None
+            self.still_since = self.pulse = None
             return
         if self.still_since is None:
             self.still_since = now
-        if (
-            now - self.still_since >= 0.30
-            and (frame["amcl_age"] >= 0.85 or (trial and frame.get("correction_age", 99) > .85))
-            and now >= self.next_update
-            and (not self.refresh_worker or not self.refresh_worker.is_alive())
-        ):
-            self.next_update = now + .75
+        burst = False
+        if parked:
+            # Use the existing dwell. No extra waypoint or minimum dwell,
+            # no particle reset to a planned coordinate, no blocking RPC.
+            key = (run.key, mission.index, mission.attempt, state == "RETRY")
+            if self.stop_key != key:
+                self.stop_key, self.stop_started = key, now
+                self.stop_anchor, self.stop_fixes = frame["anchor_stamp"], 0
+                self.stop_scan, self.stop_score = -1, None
+                self.next_update = now
+            seq = frame["scan"].get("seq")
+            burst = now - self.stop_started < 2.0
+            fresh = type(seq) is int and seq > self.stop_scan
+            if fresh and burst and self.matcher is not None:
+                self.stop_score = round(self._score(frame["mapped"], frame), 3)
+            if frame["anchor_stamp"] > self.stop_anchor:
+                self.stop_anchor = frame["anchor_stamp"]
+                self.stop_fixes += 1
+            # Repeatedly resampling an already converged cloud in a
+            # featureless aisle can reduce diversity without fixing drift.
+            if (self.stop_fixes >= 3 and (self.stop_score or 0.) >= .85
+                    and frame.get("correction_age", 99) < .5):
+                burst = False
+            frame.update(stop_fixes=self.stop_fixes, stop_score=self.stop_score, stop_matching=burst)
+            if not fresh:
+                return
+        elif state in ("STOPPING", "OBSTACLE_HOLD") or (trial and state == "NAVIGATING"):
+            self.pulse = None
+            return
+        stale = frame["amcl_age"] >= .85 or (trial and frame.get("correction_age", 99) > .85)
+        if ((burst or (now - self.still_since >= .30 and stale)) and now >= self.next_update
+                and (not self.refresh_worker or not self.refresh_worker.is_alive())):
+            if parked:
+                self.stop_scan = seq
+            self.next_update = now + (.20 - 1e-6 if burst else .75)
+            self.pulse = (now, self.stop_key)
             self.refresh_worker = threading.Thread(
-                target=self._refresh, args=(run.key, self.generation),
+                target=self._refresh, args=(run.key, self.generation, self.pulse),
                 name="amcl-stationary", daemon=True,
             )
             self.refresh_worker.start()
@@ -172,8 +215,8 @@ class Relocation:
     def cancel(self, reason="已取消车端定位"):
         with self.lock:
             self.generation += 1
-            if self.result["state"] == "OBSERVED":
-                self.result = dict(state="IDLE", detail="预览已结束")
+            if self.result["state"] in ("OBSERVED", "MATCHED"):
+                self.result = dict(state="IDLE", detail="定位已结束")
             elif self.result["state"] in ("WAITING", "MATCHING", "READY"):
                 self.result = dict(self.result, state="FAILED", detail=reason)
 
@@ -435,6 +478,7 @@ class Relocation:
                     if window_odom is None:
                         self.deadline = self.clock() + (30 if trial else 15)
                         window_odom = course.Pose(*frame["odom"])
-                    self.result.update(state="READY", detail="车端已连续三帧匹配")
                     if purpose != "start":
+                        self.result.update(state="MATCHED", detail="原地定位已完成，连续三帧匹配")
                         return
+                    self.result.update(state="READY", detail="车端已连续三帧匹配")

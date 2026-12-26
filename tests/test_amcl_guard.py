@@ -87,6 +87,31 @@ class AmclGuard(TestCase):
         self.assertTrue(trial_gap(self.tick(**data)))
         self.assertFalse(trial_gap(self.tick(front_obstacle=True, **data)))
 
+    def test_trial_stop_updates_fresh_amcl_without_resetting_the_pose(self):
+        data = self.tracking_trial()
+        data.update(amcl_age=.15, correction_age=.16, amcl_issue="", localization_issue="")
+        self.run.mission = Obj(index=0, attempt=1, active=False, state="VERIFY", leg=Obj(speed=.08))
+        self.reader.planner_idle = True
+        self.matcher.score.return_value = .32
+        for i in range(20):
+            self.reader.last_status = self.time
+            data["anchor_stamp"] = 10. + .2 * (i // 2)
+            f = self.tick(**data)
+            self.assertFalse(f["localization_issue"])
+            self.assertTrue(f["stop_matching"])
+        self.assertEqual(f["stop_score"], .32)
+        self.assertEqual(f["stop_fixes"], 9)
+        self.assertEqual(self.amcl.update.call_count, 10)
+        for _ in range(15):
+            self.reader.last_status = self.time
+            self.tick(**data)
+        self.assertEqual(self.amcl.update.call_count, 10)
+        self.run.mission.state = "NAVIGATING"
+        self.run.mission.active = True
+        self.tick(v=.06, **data)
+        self.amcl.seed.assert_not_called()
+        self.assertEqual(self.amcl.update.call_count, 10)
+
     def test_static_requests_during_ten_second_dwell_are_bounded(self):
         for _ in range(100):
             self.tick()

@@ -115,6 +115,15 @@ class TrialConsole(TestCase):
         self.call("trial_continue", hold_id=4, **self.fields)
         self.assertEqual(self.write(), dict(IDLE, run_id=self.run["id"], hold_id=4, trial_continue=0))
 
+    def test_trial_uses_live_vehicle_map_and_preserves_current_plan_hold(self):
+        self.app.renderer.selected = dict(mode="race", id=2)
+        self.begin()
+        self.assertEqual(self.app.renderer.selected["mode"], "live")
+        self.feed(mission=dict(self.run, state="PLAN_HOLD", hold_id=1))
+        self.assertEqual(self.call("watch")["mode"], "auto")
+        self.call("trial_continue", hold_id=1, **self.fields)
+        self.assertEqual(self.write(), dict(IDLE, run_id=self.run["id"], hold_id=1, trial_continue=0))
+
     def test_expired_continue_does_not_interrupt_current_run(self):
         self.begin()
         self.call("trial_continue", **self.fields)

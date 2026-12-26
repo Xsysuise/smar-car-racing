@@ -125,6 +125,17 @@ class RaceStack(unittest.TestCase):
             self.assertEqual(marker.read_text().strip(), "replacement")
             self.assertFalse(list(marker.parent.glob(".segmented-trial.*")))
 
+    def test_move_base_noetic_planner_abort_is_distinct_from_control_abort(self):
+        client = Mock()
+        client.get_state.return_value = 4
+        nav = move_base.MoveBase(client, Mock(), via=Mock())
+        for why, expected in (("plan", True), ("control", False)):
+            nav.sent = True
+            client.get_goal_status_text.return_value = (
+                "Failed to find a valid " + why + ". Even after executing recovery behaviors.")
+            self.assertEqual(nav.result(), "ABORTED")
+            self.assertEqual(nav.no_global_plan, expected)
+
     def test_segment_switch_and_restore_both_planners(self):
         p = Planner.__new__(Planner)
         p.local = Mock()

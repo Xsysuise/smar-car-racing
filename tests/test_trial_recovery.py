@@ -149,6 +149,49 @@ class TrialRecovery(TestCase):
         self.run.mission.deadline = self.now + .05
         self.assertEqual(self.tick(**self.gap)["state"], "STOPPING")
 
+    def test_global_plan_failure_probes_without_spending_last_retry(self):
+        self.launch()
+        self.place(1)
+        self.nav.no_global_plan = True
+        self.nav.result.return_value = "ABORTED"
+        self.nav.probe.return_value = False
+        for _ in range(20):
+            self.assertEqual(self.tick()["state"], "RETRY")
+            if self.run.probe:
+                self.run.probe[0].join(1)
+        self.nav.send.assert_called_once()
+        self.assertTrue(self.nav.probe.called)
+        self.nav.probe.return_value = True
+        for _ in range(15):
+            status = self.tick()
+            if self.run.probe:
+                self.run.probe[0].join(1)
+            if status["state"] == "NAVIGATING":
+                break
+        self.assertEqual((status["state"], status["index"]), ("NAVIGATING", 1))
+        self.assertEqual(self.nav.send.call_count, 2)
+        held = self.tick()
+        self.assertEqual(held["state"], "PLAN_HOLD")
+        for i in range(20):
+            self.assertEqual(self.tick(scan=dict(seq=i+1))["state"], "PLAN_HOLD")
+        self.assertEqual(self.nav.send.call_count, 2)
+        self.assertIn("已接受", self.run.continue_trial("trial", 1, held["hold_id"]))
+        self.assertEqual(self.tick(scan=dict(seq=21))["state"], "NAVIGATING")
+        self.nav.send.assert_called_with(self.run.mission.leg)
+
+    def test_unavailable_planning_service_parks_without_aborting_or_skipping(self):
+        self.launch()
+        self.nav.no_global_plan = True
+        self.nav.result.return_value = "ABORTED"
+        self.nav.probe.side_effect = RuntimeError("unavailable")
+        for _ in range(85):
+            status = self.tick()
+        self.assertEqual((status["state"], status["index"]), ("PLAN_HOLD", 0))
+        self.nav.send.assert_called_once()
+        self.assertFalse(self.run.permitted())
+        self.run.cancel("人工终止")
+        self.assertEqual(self.tick()["state"], "STOPPING")
+
     def test_planner_abort_in_hold_uses_normal_retry_without_dispatching_blind(self):
         self.launch()
         self.nav.result.return_value = "ABORTED"

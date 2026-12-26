@@ -300,10 +300,10 @@ class Live:
     def trial_waiting(frame, key, index, hold_id=None):
         mission = frame.get("mission") or {}
         checkpoint = mission.get("state") == "AWAITING" and hold_id is None
-        obstacle = (mission.get("state") == "OBSTACLE_HOLD" and type(hold_id) is int
+        retained = (mission.get("state") in ("OBSTACLE_HOLD", "PLAN_HOLD") and type(hold_id) is int
                     and hold_id > 0 and mission.get("hold_id") == hold_id)
         return (frame.get("trial") is True and mission.get("trial") is True
-                and mission.get("id") == key and (checkpoint or obstacle)
+                and mission.get("id") == key and (checkpoint or retained)
                 and not mission.get("confirmation_issue") and not mission.get("trial_hold")
                 and type(index) is int and index >= 0 and type(mission.get("index")) is int
                 and mission["index"] == index and bool(mission.get("next_name"))
@@ -328,6 +328,10 @@ class Live:
                 raise ValueError("任务状态已变化")
             if not stopped(self.frame):
                 raise ValueError("请先在起点停稳")
+            if self.renderer.selected["mode"] in ("race", "snapshot"):
+                # The local matcher stops after a fix. Use the vehicle's map
+                # and corrected TF through the run and subsequent takeover.
+                self.renderer.load_map(dict(mode="live"))
             self.task.status = dict(state="LOCALIZING", detail="等待车端起点定位")
             self.release()
             self.queue(now, relocate=True)
@@ -514,6 +518,8 @@ class Live:
                 self.task.launch(self, now, trial=p.get("trial", False))
                 if self.onboard:
                     if self.task.key:
+                        if self.renderer.selected["mode"] in ("race", "snapshot"):
+                            self.renderer.load_map(dict(mode="live"))
                         self.release()
                         self.queue(now, mission=self.task.command(self.observer.bay))
                     else:

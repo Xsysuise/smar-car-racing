@@ -9,7 +9,7 @@ import threading
 import time
 
 from competition import course
-from competition.mission import TERMINAL, TRIAL_HOLD_STATES, Mission, Reading, route
+from competition.mission import RESUME_STATES, TERMINAL, TRIAL_HOLD_STATES, Mission, Reading, route
 from competition.move_base import MoveBase
 
 from .matching import partial_g6
@@ -188,7 +188,41 @@ class Planner:
         self.local = Client(TEB, timeout=0.5)
         self.global_planner = Client(GLOBAL, timeout=0.5)
         self.original = {}
+        self.recording = None
         self.nav = MoveBase(self.client, self.apply, via=RosViaPoints(tf))
+
+    def record_grid(self, context):
+        """Save only the latest post-failure grid, outside the control loop."""
+        if self.recording and self.recording.is_alive():
+            return
+
+        def record():
+            try:
+                import gzip
+                import os
+                from pathlib import Path
+                from tempfile import NamedTemporaryFile
+                import rospy
+                from nav_msgs.msg import OccupancyGrid
+                topic = "/move_base/global_costmap/costmap"
+                msg = rospy.wait_for_message(topic, OccupancyGrid, timeout=1.6)
+                if (msg._connection_header.get("callerid") != "/move_base"
+                        or msg.header.frame_id != "map" or len(msg.data) != 384 * 384):
+                    return
+                folder = Path.home() / "xsysuise_racing/run/onboard"
+                data = dict(context, stamp=msg.header.stamp.to_sec(), width=msg.info.width,
+                            height=msg.info.height, resolution=msg.info.resolution,
+                            origin=[msg.info.origin.position.x, msg.info.origin.position.y],
+                            cells=list(msg.data))
+                raw = gzip.compress(json.dumps(data, allow_nan=False).encode(), compresslevel=1)
+                with NamedTemporaryFile(dir=folder, delete=False) as temp:
+                    temp.write(raw)
+                os.replace(temp.name, folder / "last-no-plan.json.gz")
+            except Exception as exc:
+                print("race-plan-grid", type(exc).__name__, file=sys.stderr, flush=True)
+
+        self.recording = threading.Thread(target=record, name="race-plan-grid", daemon=True)
+        self.recording.start()
 
     def configure(self, client, values):
         previous = client.get_configuration(timeout=0.35)
@@ -268,6 +302,8 @@ class Run:
         self.pending = None
         self.revoked = False
         self.revoke_reason = ""
+        self.probe = None
+        self.next_probe = 0.
         self.emergency = None
         self.authorized = lambda key: True
         self.check_sensors = lambda leg: True
@@ -320,7 +356,7 @@ class Run:
         """Authorize one next-leg check. Only the next fresh vehicle tick can dispatch."""
         with self.lock:
             m, now = self.mission, time.monotonic()
-            resuming = m and m.state == "OBSTACLE_HOLD"
+            resuming = m and m.state in RESUME_STATES
             if (not self.resident or not m or not m.trial
                     or not ((resuming and type(hold_id) is int and hold_id == m.hold_id)
                             or (m.state == "AWAITING" and hold_id is None and m.index + 1 < len(m.legs)))
@@ -434,6 +470,35 @@ class Run:
             self.planner.close()
             self.planner = None
 
+    def path_available(self, m, now, pose):
+        """Do not spend the last retry on the same empty global path."""
+        if self.probe:
+            worker, owner, leg, origin, started, reply = self.probe
+            if worker.is_alive():
+                return False
+            self.probe = None
+            if (owner is m and leg is m.leg and 0 <= now - started <= .7
+                    and pose.distance(origin) < .04 and pose.error(origin) < .06
+                    and reply.result() is True):
+                return True
+        if now < self.next_probe:
+            return False
+        reply, leg = Future(), m.leg
+
+        def query():
+            try:
+                ok = (self.mission is m and m.state == "RETRY" and m.leg is leg and not m.active
+                      and not self.revoked and self.authorized(self.key) and m.nav.probe(leg))
+            except Exception:
+                ok = False
+            reply.set_result(ok)
+
+        worker = threading.Thread(target=query, name="race-get-plan", daemon=True)
+        self.probe = (worker, m, leg, pose, now, reply)
+        self.next_probe = now + .8
+        worker.start()
+        return False
+
     def trace(self, frame):
         """Journal only transitions, including brief stops, without raw scan data."""
         if not self.resident:
@@ -448,7 +513,15 @@ class Run:
             "uncorrected_distance", "uncorrected_turn", "scan_age", "odom_age",
             "front_sectors", "rear_sectors", "front_obstacle", "rear_obstacle",
             "front_mask", "rear_mask", "scan_issue", "ray_count",
-            "costmap_age", "amcl_issue", "localization_issue", "conflict_reason")}
+            "costmap_age", "amcl_issue", "localization_issue", "conflict_reason",
+            "mapped", "amcl_covariance", "stop_fixes", "stop_score", "amcl_refresh_warning")}
+        values["target"] = vars(self.mission.leg.target)
+        failure = getattr(self.mission.nav, "failure", "")
+        if isinstance(failure, str) and failure:
+            values["move_base_reason"] = failure
+        if (s["state"] in ("RETRY", "PLAN_HOLD") and getattr(self.mission.nav, "no_global_plan", False) is True
+                and isinstance(self.planner, Planner)):
+            self.planner.record_grid(dict(values, **s))
         try:
             print("race-transition", json.dumps(dict(values, **s), ensure_ascii=False),
                   file=sys.stderr, flush=True)
@@ -472,6 +545,8 @@ class Run:
             )
             if new:
                 self.key = key
+                self.probe = None
+                self.next_probe = 0.
                 self.continuation = None
                 self.trial_waiting = False
                 self.emergency = None
@@ -587,7 +662,7 @@ class Run:
             self.trial_waiting = bool(gap or blocked)
             advance = bool(confirmed and not gap and not blocked and m.trial
                            and ((m.state == "AWAITING" and confirmed[3] is None)
-                                or (m.state == "OBSTACLE_HOLD" and confirmed[3] == m.hold_id))
+                                or (m.state in RESUME_STATES and confirmed[3] == m.hold_id))
                            and confirmed[:2] == (key, m.index) and 0 <= now - confirmed[2] < .28)
             lapse = self.resident and not m.trial and not new and scan_lapse(frame)
             # A parked checkpoint has no active goal. Check the next
@@ -597,7 +672,7 @@ class Run:
             if waiting:
                 checkpoint_issue = segment_issue(frame, m.legs[m.index + 1], confirming=True)
                 advance = advance and not checkpoint_issue
-            elif not gap and not blocked and m.state != "OBSTACLE_HOLD":
+            elif not gap and not blocked and m.state not in RESUME_STATES:
                 issue = segment_issue(frame, m.leg) or issue
             if not issue and not lapse and not gap:
                 issue = ("激光断流超时" if frame.get("scan_age", 99) >= 3.0
@@ -632,11 +707,16 @@ class Run:
                 frame["costmap"],
                 frame["rear_clear"] if "rear_clear" in frame else rear_clear(frame["scan"]),
                 blocked=blocked,
-                direction_clear=(m.state == "OBSTACLE_HOLD" and frame.get(side + "_clear") is True and not blocked
+                direction_clear=(m.state in RESUME_STATES and frame.get(side + "_clear") is True and not blocked
                                  and not segment_issue(frame, m.leg, confirming=True)),
                 scan_seq=(frame.get("scan") or {}).get("seq"),
                 scan_lapse=lapse,
             )
+            if (m.state == "RETRY" and m.recheck_until and m.trial and self.resident
+                    and not blocked and not gap and not r.issue() and r.stopped()
+                    and m.since is not None and now - m.since >= .5
+                    and frame.get(side + "_clear") is True and key == self.key):
+                r = replace(r, path_ready=self.path_available(m, now, r.pose))
             if new:
                 m.start(now, r)
             else:
@@ -658,11 +738,17 @@ class Run:
                     self.status["detail"] = "保持停车，等待恢复 · " + hold_detail(gap, m.leg.speed < 0)
                     if m.state == "AWAITING":
                         self.status["detail"] += "，恢复后请重新确认"
-                if m.state == "OBSTACLE_HOLD":
+                if m.state == "RETRY" and m.recheck_until and not gap:
+                    self.status["detail"] = "全局规划无路 · 停车复核定位，查询可行路径"
+                if m.state in RESUME_STATES:
                     self.status.update(hold_id=m.hold_id, next_name=m.leg.name)
+                    plan = m.state == "PLAN_HOLD"
                     if gap or m.hold_issue:
                         reason = hold_detail(gap, m.leg.speed < 0) if gap else m.hold_issue
-                        self.status.update(confirmation_issue=reason, detail="近障停车 · " + reason)
+                        label = "全局规划无路" if plan else "近障停车"
+                        self.status.update(confirmation_issue=reason, detail=label + " · " + reason)
+                    elif plan:
+                        self.status["detail"] = "全局规划无路，核实路线后可重试「" + m.leg.name + "」"
                     else:
                         self.status["detail"] = "净空已恢复，点击继续「" + m.leg.name + "」"
                 if m.state == "AWAITING":

@@ -522,6 +522,23 @@ test("an obstruction requires a clear corridor and a click for the same incident
   assert.deepEqual(calls("trial_continue"), [{action:"trial_continue",confirm:true,revision:1,run_id:"race",index:2,hold_id:2}]);
 });
 
+test("an empty global plan can only be retried from its own paused segment", async () => {
+  const {state,$,backend,calls,tick} = await desk();
+  Object.assign(state, {profile:"team", mode:"auto", autonomous:true, vehicleOnline:true,
+    canControl:true, sample:{trial:true, residentTrial:true},
+    task:{id:"race", state:"PLAN_HOLD", trial:true, active:true, index:1,
+      next_name:"坡前对正", hold_id:3, detail:"全局规划无路"}});
+  await tick(200);
+  const button = $("begin").next;
+  assert.equal(button.textContent,"重新规划当前路段");
+  assert.equal(calls("trial_continue").length,0);
+  backend.trial_continue = () => state;
+  const pending = button.click();
+  $("dialog").close("ok");
+  await pending;
+  assert.deepEqual(calls("trial_continue"), [{action:"trial_continue",confirm:true,revision:1,run_id:"race",index:1,hold_id:3}]);
+});
+
 test("an observer cannot steer or renew another page's control", async () => {
   const {state,$,key,tick,drive,calls} = await desk();
   state.armed = true;

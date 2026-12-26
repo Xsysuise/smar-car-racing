@@ -668,7 +668,7 @@ class Controller:
         state = self.reader.run.mission.state
         return bool(
             ready(frame) and not blockers(frame, state == "CHECK")
-            and (state not in ("SCAN_HOLD", "AWAITING", "OBSTACLE_HOLD")
+            and (state not in ("SCAN_HOLD", "AWAITING", "OBSTACLE_HOLD", "PLAN_HOLD")
                  or (frame["odom_age"] <= 0.25 and stopped(frame)))
             and frame.get("pose_age", 99) <= 0.5
             and not segment_issue(frame, leg)

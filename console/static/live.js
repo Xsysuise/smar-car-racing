@@ -436,10 +436,11 @@
   function awaitingTrial() {
     const t = state.task;
     return trialMode() && state.mode === "auto" && t.trial === true &&
-      (t.state === "AWAITING" || (t.state === "OBSTACLE_HOLD" && Number.isInteger(t.hold_id))) &&
+      (t.state === "AWAITING" || (["OBSTACLE_HOLD","PLAN_HOLD"].includes(t.state) && Number.isInteger(t.hold_id))) &&
       !!t.id && Number.isInteger(t.index) && t.index >= 0 && !!t.next_name;
   }
   function trialCheckpoint(task) {
+    if (task.state === "PLAN_HOLD") return "重新规划当前路段";
     if (task.state === "OBSTACLE_HOLD") return "继续当前路段";
     const stage = plan?.routes[state.bay]?.[task.index + 1]?.stage;
     if (stage === "过坡" || task.next_name.includes("坡")) return "上坡";
@@ -460,7 +461,7 @@
       $("begin").after(trialButton);
     }
     trialButton.hidden = false;
-    trialButton.textContent = state.task.state === "OBSTACLE_HOLD" ? "继续当前路段" : "确认" + trialCheckpoint(state.task);
+    trialButton.textContent = (state.task.state === "AWAITING" ? "确认" : "") + trialCheckpoint(state.task);
     const pending = state.task.confirmation_issue || state.task.trial_hold;
     trialButton.title = pending || state.task.next_name + " · 确认后恢复自动行驶";
     trialButton.disabled = !!pending || continuing || !canIntervene() ||
@@ -481,7 +482,7 @@
           state.task.next_name !== task.next_name || state.task.confirmation_issue || state.task.trial_hold ||
           bay !== state.bay || state.sample.conflict || state.sample.unconfirmed)
         return notify("试车状态已变化，请重新核对下一段");
-      const extra = task.state === "OBSTACLE_HOLD" ? {hold_id:task.hold_id} : {};
+      const extra = task.state === "AWAITING" ? {} : {hold_id:task.hold_id};
       await choose("trial_continue", {confirm:true, revision, run_id:task.id, index:task.index, ...extra});
     } finally {
       continuing = false;
@@ -546,6 +547,7 @@
     const amclIssue = f?.amcl_issue ?? f?.localization_issue;
     const drift = f?.trial && f.anchor_stamp > 0 && f.correction_age > .7 && Number.isFinite(f.uncorrected_distance);
     const tracking = f?.trial === true && (
+      f.stop_matching ? "停点校正 " + f.stop_fixes + " 次" :
       drift ? "推算 " + fmt(f.uncorrected_distance,2) + " m" :
       f.tracking === "ekf" ? "轮速与 IMU 推算中" : f.tracking === "corrected" ? "融合校正" :
       f.tracking === "hold" ? f.tracking_detail || "定位恢复中" : "");
@@ -555,6 +557,8 @@
     $("amclState").title = [tracking ? f.tracking_detail || tracking :
       observed ? "上次静止匹配已结束，未持续请求定位" : amclIssue, "车端 AMCL 帧龄" + (known ? " " + fmt(age,1) + " s" : ""),
       drift && "距上次有效地图校正 " + (f.correction_age >= 99 ? "≥60" : fmt(f.correction_age,1)) + " s，推算距离不代表误差",
+      Number.isFinite(f?.stop_score) && "停车墙线吻合率 " + percent(f.stop_score),
+      f?.amcl_refresh_warning,
       Number.isFinite(f?.match_score) && "激光吻合率 " + percent(f.match_score)].filter(Boolean).join(" · ");
     flag("scanCoverage", "扫描覆盖 " + percent(fusion?.coverage), issue ? "warn" : "");
     const sectors = f?.trial && Number.isInteger(f.front_sectors) &&
@@ -568,7 +572,7 @@
     if (!state.autonomous) return;
     const online = vehicleFresh(), f = online ? state.sample : null, loc = f?.relocation;
     const t = state.task, queued = state.intervening, auto = state.mode === "auto";
-    const phase = {WAITING:"准备中",MATCHING:"匹配中",READY:"已匹配",OBSERVED:"已匹配 · 仅预览",FAILED:"失败"}[loc?.state];
+    const phase = {WAITING:"准备中",MATCHING:"匹配中",READY:"已匹配",MATCHED:"已完成",OBSERVED:"已匹配 · 仅预览",FAILED:"失败"}[loc?.state];
     const show = phase && state.mode === "manual" && !state.armed &&
       (loc.purpose === "current" || t.preparing || loc.state === "OBSERVED");
     const locating = ["WAITING","MATCHING"].includes(loc?.state);
@@ -625,13 +629,13 @@
     text("phaseLabel",driving ? "任务执行阶段" : t.preparing ? "定位准备 · 手动" : "赛道阶段估计");
     const ready = vehicleReady(), passed = Array.isArray(state.preflight) && state.preflight.length === 0;
     const label = {UNKNOWN:"状态未知",STARTING:"发车核验",IDLE:"待命",LOCALIZING:ready ? (passed ? "待确认发车" : "未放行") : "起点定位",BLOCKED:"未放行",STOPPING:"停车核验",ABORTED:"已取消",
-      AWAITING:"已停稳 · 待确认",OBSTACLE_HOLD:"近障停车",SCAN_HOLD:"停车等待扫描",UNCONFIRMED:"核查停车",FAILED:"失败",FINISHED:"已完成"}[t.state] || "执行中";
+      AWAITING:"已停稳 · 待确认",OBSTACLE_HOLD:"近障停车",PLAN_HOLD:"规划暂停",SCAN_HOLD:"停车等待扫描",UNCONFIRMED:"核查停车",FAILED:"失败",FINISHED:"已完成"}[t.state] || "执行中";
     const previewMatch = vehicleFresh() && !state.armed && !driving && state.sample?.relocation?.state === "OBSERVED";
-    flag("taskFlag",previewMatch ? "预览定位成功" : label,["UNKNOWN","SCAN_HOLD","OBSTACLE_HOLD","UNCONFIRMED","BLOCKED","FAILED"].includes(t.state) ||
+    flag("taskFlag",previewMatch ? "预览定位成功" : label,["UNKNOWN","SCAN_HOLD","OBSTACLE_HOLD","PLAN_HOLD","UNCONFIRMED","BLOCKED","FAILED"].includes(t.state) ||
       (t.preparing && ready && !passed) ? "warn" : t.active ? "good" : "");
     const retry = retryLocalization();
     const loc = state.sample?.relocation;
-    details("taskDetail",t.state === "OBSTACLE_HOLD" ? t.detail : awaitingTrial() ? trialCheckpoint(t) + "前已停稳 · " +
+    details("taskDetail",["OBSTACLE_HOLD","PLAN_HOLD"].includes(t.state) ? t.detail : awaitingTrial() ? trialCheckpoint(t) + "前已停稳 · " +
       (t.confirmation_issue || t.trial_hold || t.next_name) :
       previewMatch ? loc.detail : state.autonomous && t.preparing ?
       (state.intervening ? "等待车端起点定位" : retry ? loc?.detail || t.detail : !ready ? "等待车端起点匹配，保持车辆静止" :

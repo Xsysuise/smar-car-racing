@@ -9,7 +9,8 @@ from .course import START, Pose, course
 LIMIT = 300
 TRIAL_LIMIT = 600  # The low-speed route needs about 385 s before operator pauses.
 TRIAL_CHECKPOINTS = {"entry": "cross", "align": "park"}
-TRIAL_HOLD_STATES = {"NAVIGATING", "VERIFY", "RETRY", "AWAITING", "OBSTACLE_HOLD"}
+RESUME_STATES = {"OBSTACLE_HOLD", "PLAN_HOLD"}
+TRIAL_HOLD_STATES = {"NAVIGATING", "VERIFY", "RETRY", "AWAITING"} | RESUME_STATES
 TERMINAL = {"FINISHED", "FAILED", "ABORTED", "UNCONFIRMED"}
 SCAN_HOLD_SECONDS = 3.0
 SCAN_RETRY_LEGS = {"load", "unload", "outer", "island", "inner", "gate", "home"}
@@ -51,6 +52,7 @@ class Reading:
     scan_seq: Optional[int] = None
     scan_lapse: bool = False  # Fusion lost a timely pair before the raw scan expired.
     direction_clear: bool = False
+    path_ready: bool = False
 
     def issue(self, *, holding=False):
         if not all(
@@ -104,6 +106,7 @@ class Mission:
         self.trial_reached = False
         self.hold_id = 0
         self.hold_issue = ""
+        self.recheck_until = 0.
         self.since = None
         self.reverse = 0.0
 
@@ -184,6 +187,7 @@ class Mission:
             self.attempt += 1
             self.origin = r.travel
         self.active = True
+        self.recheck_until = 0.
         try:
             self.nav.send(self.leg)
         except Exception as exc:
@@ -214,9 +218,17 @@ class Mission:
             self.reason = "取消异常，需人工确认停车"
             self.transition("UNCONFIRMED", self.reason)
 
-    def obstacle_hold(self, r, confirm, gap):
+    def plan_hold(self):
+        self.held_state = "NAVIGATING"
+        self.hold_id += 1
+        self.hold_issue = "等待停稳和净空"
+        self.stop_deadline = self.last + 3.
+        self.recheck_until = 0.
+        self.transition("PLAN_HOLD", "全局规划无路，保留当前路段")
+
+    def retained_stop(self, r, confirm, gap):
         """Latch an actual obstruction until a new, incident-specific confirmation."""
-        if self.state != "OBSTACLE_HOLD":
+        if self.state not in RESUME_STATES:
             self.held_state = self.state
             self.hold_id += 1
             self.hold_issue = "后方近障" if self.leg.speed < 0 else "前方近障"
@@ -239,7 +251,7 @@ class Mission:
             if result == "SUCCEEDED":
                 self.trial_reached = True
         if self.last >= self.stop_deadline and not r.stopped():
-            return self.transition("UNCONFIRMED", "近障后未停稳，请人工核查")
+            return self.transition("UNCONFIRMED", "暂停后未停稳，请人工核查")
         was_ready = not self.hold_issue
         if r.blocked or gap or not r.direction_clear or not r.stopped() or type(r.scan_seq) is not int or r.scan_seq < 1:
             self.since = None
@@ -327,10 +339,12 @@ class Mission:
         dt, self.last = now - self.last, now
         waiting = self.trial and self.state == "AWAITING"
         trial_hold = self.trial and trial_hold is True and self.state in TRIAL_HOLD_STATES
-        obstacle_wait = self.trial and self.state == "OBSTACLE_HOLD"
-        if waiting or obstacle_wait:
+        retained = self.trial and self.state in RESUME_STATES
+        if waiting or retained:
             self.paused += dt
             self.deadline += dt
+            if self.recheck_until:
+                self.recheck_until += dt
         if dt > 0.30:
             self.since = None
         if self.state == "STOPPING":
@@ -373,7 +387,7 @@ class Mission:
             cross = abs((p.x - target.x) * sin(target.yaw) - (p.y - target.y) * cos(target.yaw))
             if cross > leg.axis_limit or p.error(target) > leg.heading:
                 return self.fail("偏离坡道或库位轴线")
-        obstacle = obstacle_wait or (self.trial and r.blocked and self.state in ("NAVIGATING", "RETRY", "VERIFY"))
+        obstacle = retained or (self.trial and r.blocked and self.state in ("NAVIGATING", "RETRY", "VERIFY"))
         if leg.speed < 0:
             if (not r.rear_clear and not trial_hold and not waiting and not obstacle) or r.velocity > 0.015:
                 return self.fail("倒车方向或后向净空异常")
@@ -383,7 +397,7 @@ class Mission:
         elif r.velocity < -0.015:
             return self.fail("前进段出现反向运动")
         if obstacle:
-            return self.obstacle_hold(r, continue_trial is True, trial_hold)
+            return self.retained_stop(r, continue_trial is True, trial_hold)
         if r.blocked:
             return self.fail("通道被占用")
         if waiting:
@@ -402,6 +416,10 @@ class Mission:
             return
         if self.state == "RETRY":
             if self.stationary(r, 0.6):
+                if self.recheck_until and not r.path_ready:
+                    if now >= self.recheck_until:
+                        self.plan_hold()
+                    return
                 self.dispatch(r)
             return
         if self.state == "NAVIGATING":
@@ -421,6 +439,12 @@ class Mission:
                 return self.fail("未知导航状态")
             self.active = False
             if result != "SUCCEEDED":
+                if (result == "ABORTED" and self.trial and not leg.axis_limit
+                        and getattr(self.nav, "no_global_plan", False) is True):
+                    if self.attempt > leg.retries:
+                        return self.plan_hold()
+                    self.recheck_until = now + 8.
+                    return self.retry("全局规划无路")
                 return self.retry("规划未完成")
             if trial_hold:
                 self.trial_reached = True

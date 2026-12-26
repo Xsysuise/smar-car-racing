@@ -1,6 +1,6 @@
 """ROS Noetic action boundary. The offline UI never instantiates this client."""
 
-from math import cos, sin
+from math import cos, hypot, sin
 
 from . import course
 
@@ -96,8 +96,10 @@ class MoveBase:
         self.permitted = lambda: True
         self.trial = False
         self.sent = False
+        self.failure = ""
 
     def send(self, leg):
+        self.failure = ""
         if self.trial:
             if not -0.05 <= leg.speed <= 0.08 or not leg.speed:
                 raise RuntimeError("分段试车速度超限")
@@ -131,8 +133,35 @@ class MoveBase:
             self.via.refresh()
         else:
             self.sent = state == "LOST"  # Keep cancellation available on lost goals.
+            if state == "ABORTED":
+                text = getattr(self.client, "get_goal_status_text", lambda: "")()
+                self.failure = text[:180] if isinstance(text, str) else ""
             self.via.clear()
         return state
+
+    @property
+    def no_global_plan(self):
+        return self.failure.startswith(("Failed to find a valid plan.",
+                                        "Aborting because a valid plan could not be found."))
+
+    def probe(self, leg):
+        """GetPlan uses the live TF for an empty start. No action or map clearing."""
+        import rospy
+        from geometry_msgs.msg import PoseStamped
+        from move_base_msgs.msg import MoveBaseGoal
+        from nav_msgs.srv import GetPlan
+
+        if (not self.trial or self.sent or not self.no_global_plan
+                or rospy.get_param("/move_base/make_plan_clear_costmap", True) is not False
+                or rospy.get_param("/move_base/make_plan_add_unreachable_goal", True) is not False):
+            return False
+        target = build_goal(leg, MoveBaseGoal, rospy.Time.now()).target_pose
+        query = rospy.ServiceProxy("/move_base/make_plan", GetPlan)
+        path = query(PoseStamped(), target, 0.).plan.poses
+        if len(path) < 2 or path[-1].header.frame_id != "map":
+            return False
+        end = path[-1].pose.position
+        return hypot(end.x - leg.target.x, end.y - leg.target.y) < .05
 
     def cancel(self):
         try:

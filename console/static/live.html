@@ -40,7 +40,23 @@
       <div class="grid">
         <section class="panel main" id="main">
           <div class="head">
-            <h1>RViz <span id="frameName">实时地图</span></h1>
+            <h1>RViz</h1>
+            <select id="mapChoice" aria-label="加载地图" disabled>
+              <option value="live">车端实时图</option>
+              <option value="snapshot" disabled hidden>车端图快照</option>
+              <option value="race">期末地图</option>
+              <option value="blank">空白地图</option>
+              <option value="custom" id="customName" disabled hidden>自选地图</option>
+              <option value="import">导入地图…</option>
+            </select>
+            <input type="file" id="mapFiles" accept=".yaml,.yml,.pgm,.png" multiple hidden />
+            <button id="relocate" title="从当前估计重新匹配地图。车端图将固定为当前快照" disabled>
+              <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 1 3 7M3 5v7h7"/><circle cx="12" cy="12" r="2"/></svg>重定位
+            </button>
+            <button id="pick" aria-pressed="false" title="拖出小车位置与朝向" disabled>
+              <svg viewBox="0 0 24 24"><path d="M3 21 9 4l3 8 9 3z" /></svg>指定位姿
+            </button>
+            <button id="resetStart" hidden title="把本机定位初值重置到期末起点">重置起点</button>
             <span id="renderer" hidden></span>
             <div class="right">
               <button id="view" title="恢复俯视并定位到小车" disabled>
@@ -53,18 +69,21 @@
           </div>
           <div class="scene" id="scene">
             <canvas id="scope" role="img" aria-label="原生 RViz 视口，共享桌面地图、车模与激光扫描"></canvas>
+            <div id="seedArrow" hidden></div>
+            <div id="pickHint" hidden>按住车位，向车头方向拖动 · Esc 取消</div>
             <div class="hud">
               <span class="dot" id="scanStatus">等待扫描</span><span id="beam">—</span
               ><span id="frameAge" title="RViz 最近接收的扫描帧龄"></span>
             </div>
             <div class="zoom">
               <button id="plus" aria-label="放大地图" disabled>＋</button>
+              <button id="fitMap" title="显示全图" aria-label="显示全图" hidden>⊡</button>
               <button id="minus" aria-label="缩小地图" disabled>−</button>
             </div>
             <div id="empty" role="status">正在启动 NVIDIA RViz…</div>
             <div class="legend">
               <span id="pose">等待 TF</span>
-              <b>拖动平移 · 滚轮缩放</b>
+              <b id="match" title="激光端点与地图障碍的吻合比例">拖动平移 · 滚轮缩放</b>
             </div>
           </div>
           <div class="metrics">
@@ -91,7 +110,7 @@
               <canvas id="map" role="img" aria-label="期末赛道示意图及估计车位"></canvas>
             </div>
             <div class="coords">
-              <span id="coords">尚无有效地图位姿</span><button id="align" disabled>起点对齐</button>
+              <span id="coords">尚无有效地图位姿</span><button id="align" disabled>加载期末图</button>
             </div>
           </section>
           <section class="panel drive">
@@ -113,7 +132,7 @@
               <button data-key="s" aria-label="后退"><b>↓</b>S</button>
               <button data-key="sd" aria-label="右后"><b>↘</b>SD</button>
             </div>
-            <p id="hint">按住行驶，松开停车 · 0.10 m/s</p>
+            <p id="route"></p><p id="hint">按住行驶，松开停车 · 0.10 m/s</p>
             <div class="buttons">
               <button id="arm" class="primary" disabled>接管实车</button
               ><button id="stop" disabled>

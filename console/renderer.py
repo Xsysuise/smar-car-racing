@@ -1,6 +1,7 @@
 """Native RViz, connected to a private ROS graph by a strictly inbound ROS mirror."""
 
 from collections import deque, namedtuple
+import json
 import os
 from pathlib import Path
 import queue
@@ -13,7 +14,9 @@ import time
 from .desktop import graphics_args
 from telemetry.storage import PROFILES
 
-Picture = namedtuple("Picture", "seq jpg received profile frame beams scanned")
+Picture = namedtuple(
+    "Picture", "seq jpg received profile frame beams scanned meta", defaults=(None,)
+)
 FOLDER = Path(__file__).resolve().parent / "rviz"
 ROOT = FOLDER.parents[1]
 
@@ -83,9 +86,34 @@ class Renderer:
         self.sequence = 0
         self.gpu = ""
         self.source = None
+        self.selected = dict(id=0, mode="live")
+        self.sent = None
+
+    def load_map(self, config):
+        self.selected = dict(config, id=self.selected["id"] + 1)
+
+    def current(self, profile):
+        pic = self.picture
+        if (
+            pic
+            and pic.profile == profile
+            and (pic.meta or {}).get("id", 0) == self.selected["id"]
+        ):
+            return pic
+
+    def relocate(self, profile, pose):
+        if not self.current(profile) or self.source != profile:
+            raise ValueError("请等待当前地图加载完成")
+        raw = json.dumps(
+            dict(id=self.selected["id"], pose=pose), allow_nan=False
+        ).encode()
+        try:
+            self.actions.put_nowait((profile, b"P", raw))
+        except queue.Full:
+            raise ValueError("视图更新中")
 
     def fresh(self, profile, now):
-        pic = self.picture
+        pic = self.current(profile)
         return bool(
             pic
             and pic.profile == profile
@@ -100,7 +128,9 @@ class Renderer:
             (
                 p.jpg
                 for p in self.recent.copy()
-                if str(p.seq) == seq and p.profile == profile
+                if str(p.seq) == seq
+                and p.profile == profile
+                and (p.meta or {}).get("id", 0) == self.selected["id"]
             ),
             None,
         )
@@ -109,7 +139,7 @@ class Renderer:
         mode = payload.get("mode")
         a, b = payload.get("a", 0), payload.get("b", 0)
         if (
-            mode not in ("home", "zoom", "pan")
+            mode not in ("home", "zoom", "pan", "fit")
             or any(type(x) not in (int, float) or not -2 <= x <= 2 for x in (a, b))
             or (mode == "zoom" and a < 0.5)
         ):
@@ -117,17 +147,19 @@ class Renderer:
         if not self.picture or self.source != profile:
             raise ValueError("RViz 视图尚未就绪")
         try:
-            self.actions.put_nowait((profile, f"{mode} {a} {b}".encode()))
+            self.actions.put_nowait((profile, b"V", f"{mode} {a} {b}".encode()))
         except queue.Full:
             raise ValueError("视图更新中")
 
     def read_images(self, proc, profile, stop):
         try:
             while not stop.is_set():
-                header = proc.stdout.readline(300)
+                header = proc.stdout.readline(4096)
                 if not header:
                     return
                 n, mode, count, age, gpu = header.decode().strip().split(" ", 4)
+                gpu, _, details = gpu.partition("|")
+                meta = json.loads(details) if details else {}
                 n = int(n)
                 if not 0 < n < 8000000 or not gpu.startswith("NVIDIA "):
                     return
@@ -146,6 +178,7 @@ class Renderer:
                     "map" if mode == "1" else "odom",
                     int(count),
                     scanned,
+                    meta,
                 )
                 self.recent.append(picture)
                 self.picture = picture
@@ -155,13 +188,22 @@ class Renderer:
         finally:
             stop.set()
 
+    def send_local(self, dest, profile):
+        config = self.selected
+        if self.sent != config["id"]:
+            raw = json.dumps(config, allow_nan=False, separators=(",", ":")).encode()
+            dest.write(struct.pack(">cI", b"L", len(raw)) + raw)
+            dest.flush()
+            self.sent = config["id"]
+        while not self.actions.empty():
+            source, kind, raw = self.actions.get_nowait()
+            if source == profile:
+                dest.write(struct.pack(">cI", kind, len(raw)) + raw)
+                dest.flush()
+
     def pump(self, src, dest, profile, active):
         while active():
-            while not self.actions.empty():
-                source, raw = self.actions.get_nowait()
-                if source == profile:
-                    dest.write(struct.pack(">cI", b"V", len(raw)) + raw)
-                    dest.flush()
+            self.send_local(dest, profile)
             if not select.select([src], [], [], 0.08)[0]:
                 continue
             head = src.read(5)
@@ -183,6 +225,7 @@ class Renderer:
         stop = threading.Event()
         proc = client = None
         self.source = profile
+        self.sent = None
         self.message = "正在启动 NVIDIA RViz"
 
         def active():
@@ -204,6 +247,7 @@ class Renderer:
             thread.start()
             while active():
                 if not live.active():
+                    self.send_local(proc.stdin, profile)
                     stop.wait(0.25)
                     continue
                 command = (

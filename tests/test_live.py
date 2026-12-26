@@ -119,7 +119,7 @@ class ControlTests(TestCase):
         )
 
     def arm(self):
-        return self.send("arm", confirm="shared")["token"]
+        return self.send("arm", confirm="shared", handover=True)["token"]
 
     def test_passive(self):
         self.assertFalse(self.send("watch")["armed"])
@@ -266,7 +266,9 @@ class ControlTests(TestCase):
     def test_camera_is_local_and_validated(self):
         renderer = self.app.renderer
         self.send("camera", mode="zoom", a=1.25)
-        self.assertEqual(renderer.actions.get_nowait(), ("shared", b"zoom 1.25 0"))
+        self.assertEqual(
+            renderer.actions.get_nowait(), ("shared", b"V", b"zoom 1.25 0")
+        )
         self.assertFalse(self.app.state()["armed"])
         for mode, a in [
             ("goal", 1),
@@ -281,6 +283,51 @@ class ControlTests(TestCase):
         with self.assertRaises(ValueError):
             self.send("camera", mode="home")
         self.assertTrue(renderer.actions.empty())
+
+    def test_map_epoch_and_initial_pose_cannot_invent_progress(self):
+        r = self.app.renderer
+        result = self.send("map", mode="blank")
+        self.assertIsNone(result["image"])
+        self.assertIsNone(result["location"])
+        self.assertEqual(result["map"]["mode"], "blank")
+        with self.assertRaises(ValueError):
+            self.send("relocate", pose=[0, 0, 0])
+        r.load_map(dict(mode="race"))
+        data = dict(
+            id=r.selected["id"],
+            attempt=1,
+            mode="race",
+            state="weak",
+            pose=[START.x, START.y, 0.0],
+        )
+        for state in ("weak", "seeding", "matched", "matched"):
+            self.now += 0.35
+            r.picture = self.picture()._replace(meta=dict(data, state=state))
+            self.app.accept(sample(grid="different", mapped=[9, 9, 0]), self.now)
+            if state != "matched":
+                self.assertIsNone(self.app.location["index"])
+                self.assertIsNone(self.app.location["pose"])
+        self.assertEqual(self.app.location["index"], 0)
+        self.assertEqual(self.app.location["source"], "AMCL")
+        self.send("relocate", pose=[0.3, 0.4, 0.5])
+        self.assertEqual(r.actions.get_nowait()[1], b"P")
+        self.send("profile", profile="team")
+        self.assertEqual(r.selected["mode"], "live")
+
+    def test_handover_is_explicit_and_idle_gap_never_drives(self):
+        with self.assertRaises(ValueError):
+            self.send("arm", confirm="shared")
+        token = self.arm()
+        self.assertTrue(self.app.control(self.now)["handover"])
+        for action in ("map", "relocate"):
+            with self.assertRaises(ValueError):
+                self.send(action, mode="blank")
+        self.app.accept(sample(route="shared", scan_age=1), self.now)
+        self.assertTrue(self.app.state()["armed"])
+        self.assertEqual(self.app.control(self.now), dict(manual=False, key=""))
+        with self.assertRaises(ValueError):
+            self.send("drive", token=token, n=1, key="w", frame=self.app.count)
+        self.assertFalse(self.app.state()["armed"])
 
     def test_vehicle_watchdog(self):
         sent = []

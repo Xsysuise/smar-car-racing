@@ -987,7 +987,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "not found"}, 404)
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0 or length > 65536:
+            if length <= 0 or length > (5700000 if parsed.path == "/api/live" else 65536):
                 raise ValueError("bad body")
             body = self.rfile.read(length).decode("utf-8", "replace")
             payload = json.loads(body or "{}")

@@ -931,3 +931,32 @@ dialog p {
     padding-left: 6px;
   }
 }
+.main .head { flex-wrap: wrap; height:auto; padding:10px 14px; gap:8px; }
+#mapChoice {
+  color:#19364d; background:#fff; appearance:auto;
+  font-size:13px; padding:0 6px; height:30px; max-width:155px; border-color:#bcc7cf; border-radius:4px;
+}
+#relocate, #pick, #resetStart { padding:0 9px; height:30px; font-size:12px; }
+#pick[aria-pressed="true"] { color:white; background:#167658; border-color:#156748; }
+#pick svg { color:#0c9a69; width:15px; }
+#pick[aria-pressed="true"] svg { color:white; }
+#scope.picking {cursor:crosshair}
+#seedArrow { position:absolute; height:5px; border-radius:3px; background:#05844a; transform-origin:left center; box-shadow:0 0 0 1px #fff;pointer-events:none; }
+#seedArrow:after {content:""; position:absolute;right:-8px;top:-6px;border:8px solid transparent;border-left:14px solid #05844a; }
+#pickHint { position:absolute; left:50%; bottom:62px;transform:translateX(-50%);color:white;background:#116749; padding:7px 13px;border-radius:5px;font-size:13px;pointer-events:none;white-space:nowrap; }
+#route {color:var(--blue);font-size:12px;text-align:center;margin-top:11px}
+#route:empty { display:none }
+#hint {margin:6px 0 10px}
+#match {display:inline-block; white-space:nowrap}
+@media (max-width:1120px) {
+  #view svg,#pick svg {display:none}
+  .main .head {gap:6px; padding:9px}
+}
+@media (max-width:700px) {
+  .main .head {gap:7px}
+  #mapChoice {max-width:124px}
+  .main .head .right {margin-left:auto}
+  .legend {flex-wrap:wrap; max-width:calc(100% - 18px);gap:7px}
+  .legend #pose {font-size:11px}
+  #match {font-size:11px;padding-left:6px}
+}

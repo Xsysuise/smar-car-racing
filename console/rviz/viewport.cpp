@@ -7,6 +7,10 @@
 #include <QLabel>
 #include <QStatusBar>
 #include <QTimer>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
+#include <OgreCamera.h>
 #include <OgreRenderWindow.h>
 #include <GL/gl.h>
 #include <OgreRenderTargetListener.h>
@@ -83,7 +87,42 @@ int main(int argc, char** argv) {
   auto* views = manager->getViewManager();
   auto* group = manager->getRootDisplayGroup();
   auto buffer = manager->getTF2BufferPtr();
-  bool centerOnce = true, map = true;
+  bool centerOnce = true, map = true, local = false;
+  QJsonObject localization;
+  auto fitMap = [&](const QJsonObject& data) {
+    auto extent = data["extent"].toArray();
+    auto* v = views->getCurrent();
+    if (extent.size() != 4 || !v || v->getClassId() != "rviz/TopDownOrtho") return;
+    const double scale = .9 * std::min(panel->width() / extent[2].toDouble(),
+                                       std::min(double(panel->height()), panel->width() * .45) /
+                                           extent[3].toDouble());
+    v->subProp("Scale")->setValue(std::clamp(scale, 1., 550.));
+    v->subProp("Angle")->setValue(0.);
+    v->subProp("X")->setValue(extent[0].toDouble());
+    v->subProp("Y")->setValue(extent[1].toDouble());
+    centerOnce = false;
+  };
+  auto mapState = node.subscribe<std_msgs::String>(
+      "/race/localization", 2, [&](const std_msgs::String::ConstPtr& msg) {
+        auto update = QJsonDocument::fromJson(QByteArray::fromStdString(msg->data)).object();
+        if (update["attempt"] != localization["attempt"] ||
+            update["id"] != localization["id"]) {
+          local = update["mode"].toString() != "live";
+          manager->setFixedFrame(local ? "local_map" : (map ? "map" : "odom"));
+          for (int i = 0; i < group->numDisplays(); ++i) {
+            auto* d = group->getDisplayAt(i);
+            if (d->getClassId() == "rviz/LaserScan") d->reset();
+          }
+          centerOnce = true;
+          auto* v = views->getCurrent();
+          if (local && v && v->getClassId() == "rviz/TopDownOrtho") {
+            v->subProp("Angle")->setValue(0.0);
+            v->subProp("Scale")->setValue(update["mode"].toString() == "race" ? 58.0 : 82.0);
+          }
+        }
+        if (update["id"] != localization["id"] && local) fitMap(update);
+        localization = update;
+      });
   std::string gpu;
   ros::WallTime next;
   double stamp = 0, heard = 0;
@@ -116,6 +155,10 @@ int main(int argc, char** argv) {
         std::string action;
         double a = 0, b = 0;
         in >> action >> a >> b;
+        if (action == "fit") {
+          fitMap(localization);
+          return;
+        }
         if (action == "home") {
           views->setCurrentViewControllerType("rviz/TopDownOrtho");
           centerOnce = true;
@@ -149,24 +192,31 @@ int main(int argc, char** argv) {
     ros::spinOnce();
     const bool has_map = buffer->canTransform("map", "base_footprint", ros::Time(0));
     const bool has_odom = buffer->canTransform("odom", "base_footprint", ros::Time(0));
-    if (has_map != map && (has_map || has_odom)) {
+    if (!local && has_map != map && (has_map || has_odom)) {
       map = has_map;
       manager->setFixedFrame(map ? "map" : "odom");
       centerOnce = true;
     }
     auto* v = views->getCurrent();
-    if (centerOnce && v && v->getClassId() == "rviz/TopDownOrtho" && (has_map || has_odom)) {
-      try {
-        const auto pose =
-            buffer->lookupTransform(map ? "map" : "odom", "base_footprint", ros::Time(0));
-        v->subProp("X")->setValue(pose.transform.translation.x);
-        v->subProp("Y")->setValue(pose.transform.translation.y);
+    if (centerOnce && v && v->getClassId() == "rviz/TopDownOrtho" &&
+        (local ? localization["pose"].isArray() : has_map || has_odom)) {
+      if (local) {
+        auto p = localization["pose"].toArray();
+        v->subProp("X")->setValue(p[0].toDouble());
+        v->subProp("Y")->setValue(p[1].toDouble());
         centerOnce = false;
-      } catch (const tf2::TransformException&) {
-      }
+      } else
+        try {
+          const auto pose =
+              buffer->lookupTransform(map ? "map" : "odom", "base_footprint", ros::Time(0));
+          v->subProp("X")->setValue(pose.transform.translation.x);
+          v->subProp("Y")->setValue(pose.transform.translation.y);
+          centerOnce = false;
+        } catch (const tf2::TransformException&) {
+        }
     }
     const double lag = age();
-    label->setText(QString("  %1  |  %2  |  %3  |  Pose / Goal: local preview only")
+    label->setText(QString("  %1  |  %2  |  %3  |  Local localization / Goal preview")
                        .arg(QString::fromStdString(gpu).section('/', 0, 0))
                        .arg(manager->getFixedFrame())
                        .arg(!heard ? "Waiting for scan"
@@ -187,7 +237,25 @@ int main(int argc, char** argv) {
     QBuffer stream(&jpg);
     stream.open(QIODevice::WriteOnly);
     image.save(&stream, "JPEG", 91);
-    fprintf(output, "%d %d %d %.4f %s\n", jpg.size(), int(map), beams, age(), gpu.c_str());
+    QJsonObject info = localization;
+    auto* v = views->getCurrent();
+    if (v && v->getClassId() == "rviz/TopDownOrtho") {
+      // Ground-plane basis of this exact JPEG, including desktop rotation.
+      auto* camera = target->getViewport(0)->getCamera();
+      QJsonArray basis;
+      for (auto uv : {std::pair<float, float>{0, 0}, {1, 0}, {0, 1}}) {
+        auto ray = camera->getCameraToViewportRay(uv.first, uv.second);
+        auto hit = ray.intersects(Ogre::Plane(Ogre::Vector3::UNIT_Z, 0));
+        if (!hit.first) break;
+        auto p = ray.getPoint(hit.second);
+        basis.append(p.x);
+        basis.append(p.y);
+      }
+      if (basis.size() == 6) info["basis"] = basis;
+    }
+    auto meta = QJsonDocument(info).toJson(QJsonDocument::Compact);
+    fprintf(output, "%d %d %d %.4f %s|%s\n", jpg.size(), int(map || local), beams, age(),
+            gpu.c_str(), meta.constData());
     fwrite(jpg.constData(), 1, jpg.size(), output);
     fflush(output);
   };

@@ -1,10 +1,12 @@
 """Mirror ROS wire messages onto the local, network-isolated ROS master."""
 
+import json
 import struct
 import sys
 import xml.etree.ElementTree as ET
 
 import rospy
+from localization import Localization
 from nav_msgs.msg import OccupancyGrid
 from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import LaserScan
@@ -46,6 +48,7 @@ def mirror():
         for k, (t, cls, latch) in topics.items()
     }
     model = rospy.Publisher("/race/model", String, queue_size=1, latch=True)
+    maps = Localization(out[b"M"])
     static = {}
     while not rospy.is_shutdown():
         header = sys.stdin.buffer.read(5)
@@ -57,6 +60,15 @@ def mirror():
         buf = sys.stdin.buffer.read(n)
         if len(buf) != n:
             return
+        if k == b"M":
+            maps.on_map(buf)
+            continue
+        if k == b"L":
+            maps.load(json.loads(buf))
+            continue
+        if k == b"P":
+            maps.relocate(json.loads(buf))
+            continue
         if k == b"R":
             desc = buf.decode()
             if validate_robot(desc):

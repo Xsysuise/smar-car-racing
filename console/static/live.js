@@ -9,7 +9,7 @@
     token,
     serial = 0,
     latest = 0,
-    imageProfile,
+    imageProfile, imageMap, picking = false, seedDrag, lastNote = "",
     decodedAt = 0,
     bitmap,
     imageId,
@@ -20,7 +20,7 @@
     keys = new Set(),
     timer,
     flash,
-    claim = 0,
+    claim = 0, pendingClaim = 0,
     armFrame = 0;
   const controls = all("[data-key]"),
     bays = all("[data-bay]");
@@ -40,7 +40,7 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(request),
       keepalive,
-      signal: keepalive ? undefined : AbortSignal.timeout(action === "watch" ? 500 : 1500),
+      signal: keepalive ? undefined : AbortSignal.timeout(action === "watch" ? 500 : action === "map" ? 9000 : 1500),
     });
     const ans = await resp.json();
     if (!resp.ok) throw Error(ans.error || "操作失败");
@@ -150,14 +150,17 @@
       c.fillStyle = color || "#b1cadd";
       c.fillText(label, ...xy([u, v]));
     }
-    if (loc?.pose) {
-      const [x, y, yaw] = loc.pose,
+    const estimate = loc?.pose || (state?.map?.mode === "race" && state.map.pose);
+    if (estimate) {
+      if (!loc?.pose) c.globalAlpha = 0.63;
+      const [x, y, yaw] = estimate,
         [a, b] = xy([(x + 10) / 0.05 - 0.5, 383.5 - (y + 10) / 0.05]);
       if (a > 0 && b > 0 && a < w && b < h) arrow(c, a, b, Math.min(scale * 5.7, 15), Math.PI - yaw);
       else {
         c.fillStyle = amber;
         c.fillText("车辆在图外", w / 2, h - 13);
       }
+      c.globalAlpha = 1;
     }
   }
   // Only RViz interprets the map, TF, robot and laser data. The browser
@@ -174,7 +177,7 @@
     c.drawImage(bitmap, (w - sw) / 2, (h - sh) / 2, sw, sh);
   }
   function viewportStatus() {
-    if (bitmap && (!state.image || imageProfile !== state.profile)) {
+    if (bitmap && (!state.image || imageProfile !== state.profile || imageMap?.id !== state.map.id)) {
       bitmap.close();
       imageId = bitmap = null;
       draw();
@@ -192,7 +195,7 @@
     text("frameAge", Number.isFinite(age) ? fmt(age, 2) + " s" : "");
     text("beam", state.beams ? state.beams + " 点" : "—");
     $("frameAge").classList.toggle("warn", age > 0.75);
-    const status = !state.image ? state.renderer || "RViz 画面中断"
+    const status = !state.image ? state.renderer || (state.map.state === "loading" ? "正在加载地图…" : "RViz 画面中断")
       : !bitmap ? "正在读取 RViz 视口…"
       : !seen ? "画面已冻结，正在重连"
       : !state.sample && state.renderer ? state.renderer : "";
@@ -202,15 +205,32 @@
     $("renderer").hidden = !gpu;
     $("renderer").title = gpu;
     text("renderer", gpu.match(/RTX [0-9]+/)?.[0] || gpu);
-    const frame = state.fixedFrame;
-    text("frameName", frame === "map" ? "实时地图" : frame === "odom" ? "里程计视图" : "地图");
-    const pose = frame === "map" ? state.sample?.mapped : state.sample?.odom;
-    text("pose", pose ? frame + "   X " + fmt(pose[0]) + "   Y " + fmt(pose[1]) + " m"
+    const m = state.map, live = m.mode === "live", frame = live ? state.fixedFrame : "local_map";
+    const pose = live ? (frame === "map" ? state.sample?.mapped : state.sample?.odom) : m.pose;
+    text("pose", pose && m.state !== "pick" ? "X " + fmt(pose[0]) + "  Y " + fmt(pose[1]) + " m  " + fmt(pose[2] * 180 / Math.PI, 0) + "°"
       : frame ? frame + " · 等待位姿" : "等待 TF");
+    const labels = {loading:"加载中",live:frame === "map" ? "车端定位" : "里程计",
+      matched:"AMCL 已匹配", weak:"匹配不足", pick:"请指定位姿", odom:"相对里程计", seeding:"初始估计 · 匹配中"};
+    text("match", (labels[m.state] || "等待定位") + (m.quality != null ? " · " + m.quality + "%" : ""));
+    $("match").className = m.state === "matched" ? "good" : ["weak","pick","seeding"].includes(m.state) ? "warn" : "";
+    const notes = {no_map:"尚无车端地图",no_pose:"请先在地图上指定位姿",occupied:"起点落在障碍物或未知区域，请重新指定"};
+    if (m.note && m.note !== lastNote) notify(notes[m.note] || m.note);
+    lastNote = m.note || "";
+    $("mapChoice").value = m.mode;
+    $("mapChoice").disabled = state.armed;
+    text("customName", m.name || "自选地图");
+    $("mapChoice").title = m.name || "加载地图";
+    $("fitMap").hidden = !m.extent;
+    $("resetStart").hidden = m.mode !== "race";
+    $("resetStart").disabled = state.armed || !seen;
+    $("pick").disabled = state.armed || !seen || !m.basis;
+    $("relocate").disabled = state.armed || !seen || m.state === "pick" || (live && !state.sample?.grid);
+    text("relocate", m.mode === "blank" ? "里程归零" : "重定位");
+    if (picking && $("pick").disabled) setPicking(false);
     for (const id of ["view", "plus", "minus"]) $(id).disabled = !seen;
   }
   async function picture() {
-    const id = state?.image, profile = state?.profile;
+    const id = state?.image, profile = state?.profile, map = state?.map;
     if (!id || id === imageId || loading) return;
     loading = true;
     try {
@@ -218,7 +238,7 @@
       if (r.status !== 200) return;
       const next = await createImageBitmap(await r.blob());
       // Never discard a complete frame just because its successor has arrived.
-      if (state?.profile !== profile || !state.image) {
+      if (state?.profile !== profile || !state.image || map.id !== state.map.id || map.attempt !== state.map.attempt) {
         next.close();
         return;
       }
@@ -226,6 +246,7 @@
       bitmap = next;
       imageId = id;
       imageProfile = profile;
+      imageMap = map;
       decodedAt = performance.now();
       draw();
     } catch {
@@ -241,7 +262,8 @@
   function render() {
     const f = state.sample,
       loc = state.location,
-      different = f?.grid === "different",
+      race = state.map.mode === "race",
+      different = state.map.mode !== "live" || f?.grid === "different",
       leg = plan?.routes[state.bay]?.[loc?.index];
     $("profile").value = state.profile;
     $("profile").disabled = state.armed;
@@ -252,7 +274,7 @@
     text("age", f?.scan_age < 60 ? Math.round(f.scan_age * 1000) : "—");
     $("age").classList.toggle("warn", !f?.scan);
     text("distance", fmt(loc?.distance));
-    text("task", leg?.name || (loc?.pose ? loc.info : different ? "未对齐赛道" : "等待赛道定位"));
+    text("task", leg?.name || (loc?.pose ? loc.info : race ? "等待匹配" : different ? "未对齐赛道" : "等待赛道定位"));
     all("#stages li").forEach((li) => {
       li.classList.toggle("current", li.dataset.stage === leg?.stage);
       if (li.dataset.stage === leg?.stage) li.setAttribute("aria-current", "step");
@@ -264,7 +286,7 @@
     });
     const dr = loc?.source === "DR",
       xy = loc?.pose;
-    text("position", dr ? "里程计推算" : xy ? loc.source + " 定位" : "未对齐");
+    text("position", dr ? "里程计推算" : xy ? loc.source + " 定位" : race ? "初始估计" : "未对齐");
     $("position").className = "right " + (xy && !dr ? "good" : "warn");
     text(
       "coords",
@@ -276,10 +298,11 @@
             " m  ·  " +
             fmt((Math.atan2(Math.sin(xy[2]), Math.cos(xy[2])) * 180) / Math.PI, 0) +
             "°"
-        : different ? "当前 SLAM 地图与赛道图不同" : loc?.info || "等待赛道定位",
+        : race ? "位姿待核验，暂不判断阶段" : different ? "加载期末图后从起点定位" : loc?.info || "等待赛道定位",
     );
-    text("align", dr ? "清除对齐" : "起点对齐");
-    $("align").disabled = state.armed || (!dr && !loc?.canAlign);
+    text("align", dr ? "清除对齐" : loc?.canAlign && !different ? "起点对齐" : "加载期末图");
+    $("align").hidden = race || (!!xy && !dr);
+    $("align").disabled = state.armed;
     text(
       "info",
       state.message ||
@@ -289,6 +312,7 @@
             : xy
               ? "期末地图已匹配"
               : "未对齐期末地图，暂停阶段估计",
+          state.map.mode === "snapshot" ? "本机使用车端图快照" : state.map.mode === "blank" ? "空白图没有可匹配的障碍" : null,
           f?.odom ? "里程计 (" + fmt(f.odom[0]) + ", " + fmt(f.odom[1]) + ") m" : "无里程计",
           xy ? loc.info : null,
           state.renderer,
@@ -300,16 +324,19 @@
     const mine = !!token && state.armed;
     viewportStatus();
     const current = bitmap && performance.now() - decodedAt < 600;
-    $("arm").disabled = !current || !!state.blocked || state.armed;
-    $("stop").disabled = !state.armed && !token;
+    const waitingForScan = state.profile === "shared" && f?.route === "shared" && f?.odom &&
+      f?.scan_age < 2 && ["等待 RViz 实时扫描","等待新鲜扫描、安装变换和里程计"].includes(state.blocked);
+    $("arm").disabled = !current || (!!state.blocked && !waitingForScan) || state.armed || !!pendingClaim;
+    $("stop").disabled = !pendingClaim && !state.armed && !token;
     mark(
       "authority",
-      mine ? (f?.connected ? "已接管" : "等待底盘") : state.armed ? "其他页面已接管" : "只读观察",
+      mine ? (state.blocked ? "已暂停" : f?.connected ? "已接管" : "等待底盘") : state.armed ? "其他页面已接管" : "只读观察",
       state.armed ? "warn" : "",
     );
-    text("arm", mine ? "已接管" : "接管实车");
+    text("arm", pendingClaim ? "等待新帧" : mine ? "已接管" : "接管实车");
+    text("route", f?.route === "shared" ? "共享遥控 · 需确认交接" : f?.route === "team" ? "本组遥控 · 独立 ROS" : "");
     text("hint", state.blocked || "按住行驶，松开停车 · 0.10 m/s");
-    controls.forEach((b) => (b.disabled = !mine || !f?.connected));
+    controls.forEach((b) => (b.disabled = !mine || !f?.connected || !!state.blocked || !current));
     drawTrack();
     picture();
   }
@@ -325,6 +352,7 @@
   bays.forEach((b) => (b.onclick = () => choose("bay", { bay: b.dataset.bay })));
   $("align").onclick = async () => {
     if (state.location?.source === "DR") return choose("clear");
+    if (!state.location?.canAlign || state.map.mode !== "live") return loadMap("race");
     const revision = state.revision;
     if (
       await ask(
@@ -339,6 +367,7 @@
     const active = !!token;
     token = null;
     claim++;
+    pendingClaim = 0;
     held = "";
     pointer = null;
     keys.clear();
@@ -350,13 +379,14 @@
     if (send && active) post("stop", {}, true).catch(() => notify("未确认停止，请检查车辆"));
   }
   $("arm").onclick = async () => {
+    setPicking(false);
     const profile = state.profile,
       revision = state.revision;
     if (
       !(await ask(
         "接管实车遥控",
         "当前来源为" +
-          (profile === "shared" ? "共享 ROS 11311" : "本组 ROS 11321") +
+          (profile === "shared" ? "共享 ROS 11311，将复用车端现有遥控接口" : "本组 ROS 11321") +
           "。请确认已完成交接、其他控制器已停止、周围安全且可立即现场停车。按住方向键会移动实车，松开停车，空格解除接管。",
         "已交接，接管",
       ))
@@ -364,7 +394,16 @@
       return;
     const id = ++claim;
     try {
-      const ans = await post("arm", { confirm: profile, revision });
+      pendingClaim = id;
+      const deadline = performance.now() + 1800;
+      while (state.blocked && performance.now() < deadline &&
+             ["等待 RViz 实时扫描","等待新鲜扫描、安装变换和里程计"].includes(state.blocked)) {
+        if (id !== claim || document.hidden || !document.hasFocus()) return;
+        await new Promise(resolve => setTimeout(resolve, 60));
+      }
+      if (id !== claim || document.hidden || !document.hasFocus()) return;
+      if (state.blocked || !bitmap || performance.now()-decodedAt>600) throw Error(state.blocked || "等待实时画面，请重试");
+      const ans = await post("arm", { confirm: profile, handover: profile === "shared", revision });
       if (id !== claim || document.hidden || !document.hasFocus()) {
         await post("stop");
         return;
@@ -373,10 +412,12 @@
       armFrame = state.frame + 1;
     } catch (e) {
       notify(e.message);
+    } finally {
+      if (pendingClaim === id) pendingClaim = 0;
     }
   };
   $("stop").onclick = () => {
-    if (token) drop();
+    if (token || pendingClaim) drop();
     else post("stop").catch(() => notify("未确认停止，请检查车辆"));
   };
   function pulse() {
@@ -433,12 +474,13 @@
     move(direction ? direction + turn : "");
   }
   function keyboard(e) {
-    if (e.code === "Space" && (state?.armed || token)) {
+    if (e.code === "Space" && (state?.armed || token || pendingClaim)) {
       e.preventDefault();
       if (!e.repeat && e.type === "keydown") $("stop").click();
       return;
     }
     if (e.key === "Escape") {
+      if (picking) setPicking(false);
       document.querySelector(".expanded")?.classList.remove("expanded");
       if (token) drop();
       return;
@@ -471,11 +513,58 @@
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) drop();
   });
+  function setPicking(on) {
+    picking = on;
+    seedDrag = null;
+    $("seedArrow").hidden = true;
+    $("pickHint").hidden = !on;
+    scope.classList.toggle("picking", on);
+    $("pick").setAttribute("aria-pressed", on);
+    if (on) text("pickHint", (state.map.mode === "live" ? "固定当前图 · " : "") + "按住车位向车头拖动 · Esc 取消");
+  }
+  function loadMap(mode, extra = {}) {
+    setPicking(false);
+    return choose("map", {mode, ...extra});
+  }
+  $("mapChoice").onchange = (e) => {
+    if (e.target.value !== "import") return loadMap(e.target.value);
+    e.target.value = state.map.mode;
+    $("mapFiles").value = "";
+    $("mapFiles").click();
+  };
+  $("mapFiles").onchange = async (e) => {
+    const files = [...e.target.files];
+    const meta = files.find(f => /[.]ya?ml$/i.test(f.name));
+    const grid = files.find(f => /[.](pgm|png)$/i.test(f.name));
+    if (!meta || !grid || files.length !== 2) return notify("请同时选择一份 YAML 和对应的 PGM 或 PNG");
+    if (meta.size > 8192 || grid.size > 4194304) return notify("YAML 最多 8 KiB，图片最多 4 MiB");
+    try {
+      const yaml = await meta.text(), bytes = new Uint8Array(await grid.arrayBuffer());
+      let raw = "";
+      for (let i = 0; i < bytes.length; i += 8192) raw += String.fromCharCode(...bytes.subarray(i, i+8192));
+      await loadMap("custom", { name:meta.name, yaml, image:btoa(raw) });
+    } catch { notify("文件读取失败"); }
+  };
+  $("resetStart").onclick = () => loadMap("race");
+  $("pick").onclick = () => setPicking(!picking);
+  $("relocate").onclick = () => {
+    setPicking(false);
+    if (state.map.mode === "blank") return loadMap("blank");
+    choose("relocate");
+  };
+  function ground(x, y, basis) {
+    const rect = scope.getBoundingClientRect();
+    const [w, h] = size(rect.width, rect.height);
+    const u = 0.5 + (x - rect.left - rect.width / 2) / w;
+    const v = 0.5 + (y - rect.top - rect.height / 2) / h;
+    return [0, 1].map(i => basis[i] + (basis[i+2]-basis[i])*u + (basis[i+4]-basis[i])*v);
+  }
   function camera(mode, a = 0, b = 0) {
     if (!bitmap || !state.image) return;
     post("camera", { mode, a, b }).catch((e) => notify(e.message));
   }
   $("view").onclick = () => camera("home");
+  $("fitMap").onclick = () => camera("fit");
   $("plus").onclick = () => camera("zoom", 1.25);
   $("minus").onclick = () => camera("zoom", 0.8);
   let drag, wheelTimer, wheel = 0;
@@ -492,9 +581,27 @@
   scope.onpointerdown = (e) => {
     if (!bitmap || !e.isPrimary || e.button !== 0) return;
     scope.setPointerCapture(e.pointerId);
+    if (picking && imageMap?.basis) {
+      seedDrag = { x:e.clientX, y:e.clientY, id:e.pointerId, map:imageMap };
+      return;
+    }
     drag = { x: e.clientX, y: e.clientY, id: e.pointerId, time: 0 };
   };
   scope.onpointermove = scope.onpointerup = (e) => {
+    if (bitmap && seedDrag?.id === e.pointerId) {
+      const { x, y, map } = seedDrag, dx = e.clientX-x, dy = e.clientY-y;
+      const rect = scope.getBoundingClientRect(), len = Math.hypot(dx,dy);
+      $("seedArrow").hidden = false;
+      Object.assign($("seedArrow").style, { left:x-rect.left+"px", top:y-rect.top+"px", width:len+"px", transform:"rotate("+Math.atan2(dy,dx)+"rad)" });
+      if (e.type !== "pointerup") return;
+      $("seedArrow").hidden = true;
+      if (len < 12) return notify("请拖动箭头指定车头朝向");
+      if (map.id !== state.map.id || map.attempt !== state.map.attempt) return setPicking(false);
+      const [a,b]=ground(x,y,map.basis), [c,d]=ground(e.clientX,e.clientY,map.basis);
+      setPicking(false);
+      choose("relocate", { pose:[a,b,Math.atan2(d-b,c-a)] });
+      return;
+    }
     if (!bitmap || e.pointerId !== drag?.id) return;
     if (e.type === "pointermove" && performance.now() - drag.time < 85) return;
     const [w, h] = size(scope.clientWidth, scope.clientHeight);
@@ -502,7 +609,7 @@
     if (dx || dy) camera("pan", dx, dy);
     drag = { x: e.clientX, y: e.clientY, id: e.pointerId, time: performance.now() };
   };
-  scope.onlostpointercapture = () => { drag = null; };
+  scope.onlostpointercapture = () => { drag = seedDrag = null; $("seedArrow").hidden = true; };
   for (const [id, el] of [
     ["expand", $("main")],
     ["mapExpand", document.querySelector(".map")],

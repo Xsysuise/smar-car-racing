@@ -12,6 +12,7 @@ from collections import deque
 from pathlib import Path
 
 from .agent import master_pid
+from .handover import Handover
 from .signals import orientation
 from .storage import PROFILES
 
@@ -83,6 +84,8 @@ class Reader:
         self.ros, self.tf = ros, tf
         self.last_scan = self.odom = self.amcl = self.grid = None
         self.stamps = deque(maxlen=200)
+        self.shared = None
+        self.conflict_reason = "正在确认控制权"
         self.conflict_until = time.monotonic() + 1
         self.seq = 0
 
@@ -143,11 +146,21 @@ class Reader:
         ), t.header.stamp.to_sec()
 
     def command(self, msg):
-        if msg._connection_header.get("callerid") != self.ros.get_name():
-            self.conflict_until = time.monotonic() + 1.0
+        source = msg._connection_header.get("callerid")
+        if source == self.ros.get_name():
+            return
+        if (
+            source == "/web_teleop"
+            and self.shared
+            and self.shared.observe(msg.linear.x, msg.angular.z)
+        ):
+            return
+        self.conflict_reason = "其他控制源活动中 · " + str(source)
+        self.conflict_until = max(self.conflict_until, time.monotonic() + 1.0)
 
     def nav(self, msg):
         if any(x.status in (0, 1, 6, 7) for x in msg.status_list):
+            self.conflict_reason = "导航目标正在执行"
             self.conflict_until = time.monotonic() + 2.0
 
     def snapshot(self):
@@ -185,6 +198,7 @@ class Reader:
             mapped=mapped,
             method=method if mapped else None,
             conflict=now < self.conflict_until,
+            conflict_reason=self.conflict_reason if now < self.conflict_until else "",
         )
 
 
@@ -227,6 +241,8 @@ def main(profile, allow_manual=False):
         "scorpio_race_view", anonymous=True, disable_rosout=True, log_level=rospy.ERROR
     )
     reader = Reader(rospy, tf2_ros.Buffer(rospy.Duration(4)))
+    shared = Handover() if profile == "shared" and allow_manual else None
+    reader.shared = shared
     reader.tf_error = tf2_ros.TransformException
     listener = tf2_ros.TransformListener(reader.tf)
     subs = [
@@ -247,7 +263,7 @@ def main(profile, allow_manual=False):
         msg.linear.x, msg.angular.z = linear, angular
         publisher.publish(msg)
 
-    drive = Manual(send)
+    drive = Manual(shared.send if shared else send)
 
     def monitor():
         while not rospy.is_shutdown():
@@ -272,19 +288,39 @@ def main(profile, allow_manual=False):
                     bridge = code == 1 and "/cmd_vel_to_ackermann_cmd_node" in dict(
                         state[1]
                     ).get("/cmd_vel", [])
-                check = time.monotonic() + 2.0
+                    if shared:
+                        sources = dict(state[0]).get("/cmd_vel", [])
+                        bridge = bool(
+                            bridge
+                            and "/web_teleop" in sources
+                            and rospy.get_param("/web_teleop/port", None) == 8080
+                            and rospy.get_param("/web_teleop/bind_host", "")
+                            == "127.0.0.1"
+                            and 0
+                            < rospy.get_param("/web_teleop/command_timeout", 0)
+                            <= 0.5
+                        )
+                check = time.monotonic() + 1.0
+            valid = not shared or (bridge and shared.check())
             frame = reader.snapshot()
+            frame["route"] = "shared" if shared else "team" if allow_manual else "off"
+            if shared and not valid:
+                frame.update(
+                    conflict=True, conflict_reason=shared.reason or "共享遥控配置不符"
+                )
+
             frame["bridge"] = bridge
             requested = (
                 allow_manual
                 and bridge
                 and cmd.get("manual") is True
+                and (not shared or cmd.get("handover") is True)
                 and ready(frame)
                 and time.monotonic() - last < 0.28
             )
-            if requested and publisher is None:
+            if not shared and requested and publisher is None:
                 publisher = rospy.Publisher("/cmd_vel", Twist, queue_size=1)
-            connected = bool(requested and publisher.get_num_connections())
+            connected = bool(requested and (shared or publisher.get_num_connections()))
             drive.update(cmd.get("key", ""), connected)
             if publisher is not None and not requested:
                 # Flush the release before disconnecting.

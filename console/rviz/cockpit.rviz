@@ -82,7 +82,7 @@ Visualization Manager:
       Shape: Arrow
       Color: 216; 20; 155
     - Class: rviz/PoseWithCovariance
-      Name: Local pose preview
+      Name: Local pose seed
       Enabled: true
       Value: true
       Topic: /initialpose

@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 
+from console import maps
 from console.renderer import Renderer
 from competition.observer import Observer, reference
 from telemetry.storage import PROFILES
@@ -50,6 +51,7 @@ class Live:
         self.observer = Observer(self.digest)
         self.renderer = Renderer(desktop)
         self.view = None
+        self.map_attempt = None
         self.revision = self.count = 0
         self.watched = self.received = -1e9
         self.error = "正在连接车端" if self.ip else "未配置观测地址"
@@ -77,12 +79,16 @@ class Live:
             return "未配置实车接管地址"
         if not f or now - self.received > 0.28:
             return "等待实时数据"
+        if not f["bridge"]:
+            return (
+                "共享遥控接口或底盘未就绪"
+                if self.profile == "shared"
+                else "未发现底盘转向节点"
+            )
+        if f["conflict"]:
+            return f.get("conflict_reason") or "其他控制源活动中"
         if not self.renderer.fresh(self.profile, now):
             return "等待 RViz 实时扫描"
-        if not f["bridge"]:
-            return "未发现底盘转向节点"
-        if f["conflict"]:
-            return "其他控制源活动中"
         if (
             not ready(f)
             or f["scan_age"] + now - self.received > 0.75
@@ -92,15 +98,36 @@ class Live:
         return ""
 
     def control(self, now):
+        reason = self.reason(now)
+        # A short G6 gap while at rest can pause an idle handover, but never
+        # permits a key or a velocity command to survive the gap.
+        paused = bool(
+            self.token
+            and not self.direction
+            and self.frame
+            and self.frame.get("route") == "shared"
+            and not self.frame.get("driving")
+            and reason in ("等待 RViz 实时扫描", "等待新鲜扫描、安装变换和里程计")
+            and self.frame["odom"]
+            and self.frame["odom_age"] + now - self.received <= 0.4
+            and self.frame["scan_age"] + now - self.received <= 2.0
+            and abs(self.frame["v"]) <= 0.015
+            and abs(self.frame["w"]) <= 0.05
+        )
         if (
             now >= self.until
-            or self.reason(now)
+            or (reason and not paused)
             or (self.direction and now - self.pressed > 0.24)
         ):
             self.release()
-        return dict(manual=bool(self.token), key=self.direction)
+        control = dict(manual=bool(self.token) and not paused, key=self.direction)
+        if control["manual"] and self.profile == "shared":
+            control["handover"] = True
+        return control
 
     def command(self, p):
+        # Parsing an image must not hold the manual-control lock.
+        config = maps.selection(p) if p.get("action") == "map" else None
         with self.lock:
             action = p.get("action")
             now = self.clock()
@@ -126,7 +153,8 @@ class Live:
                 if not isinstance(key, str) or key not in ("", *KEYS):
                     raise ValueError("方向无效")
                 if key and (
-                    not self.frame["connected"]
+                    self.reason(now)
+                    or not self.frame["connected"]
                     or type(p.get("frame")) != int
                     or not 0 <= self.count - p["frame"] <= 3
                 ):
@@ -137,7 +165,16 @@ class Live:
                 return {"ok": True}
             if self.token:
                 raise ValueError("请先解除实车接管")
-            if action == "profile" and p.get("profile") in PROFILES:
+            if action in ("map", "relocate"):
+                if action == "map":
+                    self.renderer.load_map(config)
+                else:
+                    self.renderer.relocate(self.profile, maps.pose_request(p))
+                self.observer = Observer(self.digest, self.observer.bay)
+                self.location = None
+                self.revision += 1
+            elif action == "profile" and p.get("profile") in PROFILES:
+                self.renderer.load_map(dict(mode="live"))
                 self.profile = p["profile"]
                 self.reset()
                 self.error = "切换中"
@@ -155,6 +192,8 @@ class Live:
             elif action == "clear":
                 self.reset()
             elif action == "arm" and p.get("confirm") == self.profile:
+                if self.profile == "shared" and p.get("handover") is not True:
+                    raise ValueError("需明确确认共享遥控交接")
                 reason = self.reason(now)
                 if (
                     reason
@@ -186,7 +225,14 @@ class Live:
             pos = self.location if f else None
             # Continuity for the status feed never extends the manual lease.
             view = self.view
-            pic = self.renderer.picture
+            pic = self.renderer.current(self.profile)
+            selected = self.renderer.selected
+            active_map = dict(
+                id=selected["id"],
+                mode=selected["mode"],
+                name=selected.get("name", ""),
+                state="loading",
+            )
             image = None
             display = None
             if view:
@@ -210,6 +256,7 @@ class Live:
             # switches the page to a different renderer or clears the map.
             if pic and pic.profile == self.profile and now - pic.received < 2:
                 image = pic.seq
+                active_map.update({"state": "live", **(pic.meta or {})})
             return dict(
                 profile=self.profile,
                 bay=self.observer.bay,
@@ -222,6 +269,7 @@ class Live:
                 if f
                 else None,
                 location=pos,
+                map=active_map,
                 image=image,
                 renderer=self.renderer.message,
                 desktop=self.renderer.visible,
@@ -239,7 +287,36 @@ class Live:
         self.count += 1
         self.received = now
         self.frame = f
-        self.location = self.observer.update(f, now)
+        pic = self.renderer.current(self.profile)
+        meta = (pic.meta or {}) if pic and now - pic.received < 0.6 else {}
+        attempt = (meta.get("id"), meta.get("attempt"))
+        if meta and attempt != self.map_attempt:
+            # Native RViz can receive a new seed independently of the web UI.
+            if self.map_attempt is not None:
+                self.release()
+            self.map_attempt = attempt
+            self.observer = Observer(self.digest, self.observer.bay)
+        mode = meta.get("mode", self.renderer.selected["mode"])
+        observed = f
+        if mode != "live":
+            # A seed alone must never advance the course state machine.
+            confirmed = (
+                mode == "race"
+                and meta.get("state") == "matched"
+                and f["odom"]
+                and self.renderer.fresh(self.profile, now)
+            )
+            observed = dict(
+                f,
+                grid=self.digest if confirmed else "local",
+                mapped=meta.get("pose") if confirmed else None,
+                method="AMCL",
+            )
+        self.location = self.observer.update(observed, now)
+        if mode != "live" and not self.location["pose"]:
+            self.location["info"] = (
+                "起点估计，等待激光匹配" if mode == "race" else "当前为非赛道地图"
+            )
         if self.token and self.direction and not f["connected"]:
             self.release()
         self.control(now)
@@ -309,6 +386,12 @@ class Live:
                 if not select.select([proc.stdout], [], [], 8 if first else 1.0)[0]:
                     raise OSError
                 f = json.loads(proc.stdout.readline(131072))
+                if self.manual and f.get("route") != profile:
+                    f.update(
+                        bridge=False,
+                        conflict=True,
+                        conflict_reason="请同步车端遥控接口",
+                    )
                 now = self.clock()
                 if not first and now - sent > 0.28:
                     # A slow reply invalidates motion, not the entire SSH session.

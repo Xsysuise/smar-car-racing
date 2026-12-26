@@ -22,6 +22,16 @@ from telemetry.storage import PROFILES
 from telemetry.view import KEYS, manual_ready
 
 
+# A display socket can only enrich these fields. Neither speed feedback,
+# control ownership nor a task's preflight is ever taken from that socket.
+DISPLAY_FIELDS = (
+    "scan", "scan_age", "scan_issue", "hz", "grid", "mapped", "method",
+    "pose_age", "amcl_age", "amcl_issue", "amcl_covariance", "fusion",
+    "localization_issue", "costmap", "costmap_age", "calibrated",
+)
+MANUAL_LINK = .35
+
+
 def close_child(proc):
     if not proc:
         return
@@ -79,6 +89,7 @@ class Live:
 
     def release(self):
         self.independent_manual = self.paused = False
+        self.display_sample = None
         self.pause_reason = ""
         self.neutral_ack = False
         self.manual_frames = deque(maxlen=16)
@@ -100,10 +111,20 @@ class Live:
     def valid_manual_frame(self, frame, now):
         # Sampling rate changes with RPC latency. Use this session's actual
         # receipt times, independent of browser, RViz and scan clocks.
+        limit = MANUAL_LINK if self.fast_manual() else .25
         return type(frame) is int and any(
-            frame == number and 0 <= now - received <= .25
+            frame == number and 0 <= now - received <= limit
             for number, received in reversed(self.manual_frames)
         )
+
+    def fast_manual(self):
+        return bool(self.token and self.independent_manual and self.connected and self.onboard
+                    and self.profile == "team" and self.frame and self.frame.get("manualFast") is True)
+
+    def feedback_limit(self):
+        # The car checks actual key arrival and odometry on each write.
+        # A single delayed readback need not revoke a still-fresh input.
+        return MANUAL_LINK if self.fast_manual() else .28
 
     def pause_manual(self, now, reason):
         """Discard motion, retaining only this page's ability to send a new key."""
@@ -149,7 +170,7 @@ class Live:
         f = self.frame
         if not self.manual:
             return "未配置实车接管地址"
-        if not f or now - self.received > 0.28:
+        if not f or now - self.received > self.feedback_limit():
             return "等待车端实时回执"
         if self.onboard and not self.vehicle_online(now):
             return f.get("conflict_reason") or "等待本组 ROS 11321"
@@ -182,7 +203,7 @@ class Live:
         return bool(
             self.onboard and self.frame and self.frame.get("autonomous") is True
             and self.frame.get("service") == "ready" and self.frame.get("route") == "team"
-            and 0 <= now - self.received <= 0.28
+            and 0 <= now - self.received <= self.feedback_limit()
         )
 
     def queue(self, now, **command):
@@ -702,6 +723,20 @@ class Live:
             )
 
     def accept(self, f, now, *, current_session=True, neutral=False):
+        if f.get("displayOnly"):
+            raise ValueError("观测消息不能用作控制回执")
+        if current_session and f.get("manualFast") and self.display_sample:
+            sent, sample = self.display_sample
+            lag = now - sent
+            if 0 <= lag <= .75:
+                f = dict(f, **{key: sample[key] for key in DISPLAY_FIELDS if key in sample})
+                for field in ("scan_age", "pose_age", "amcl_age", "costmap_age"):
+                    if type(f.get(field)) in (float, int):
+                        f[field] += lag
+                if f.get("pose_age", 99) > .5:
+                    f.update(mapped=None, method=None)
+                if f.get("scan_age", 99) > .75:
+                    f.update(scan=None, hz=0)
         self.error = ""
         self.count += 1
         if self.onboard and self.task.preparing:
@@ -714,7 +749,7 @@ class Live:
             ):
                 # Do not let a confirmation dialog survive a lost start fix.
                 self.revision += 1
-        if now - self.received > 0.28:
+        if now - self.received > self.feedback_limit():
             if self.token:
                 self.pause_manual(now, "车端回执间隔过长")
             self.still_since = None
@@ -858,9 +893,7 @@ class Live:
             )
         )
 
-    def stream(self, profile):
-        with self.lock:
-            epoch, address = self.link_epoch, self.ip
+    def client(self, profile, address):
         remote = (
             "cd ~/xsysuise_racing/repo && source /opt/ros/noetic/setup.bash && "
             "exec python3 -Bu -m "
@@ -870,7 +903,7 @@ class Live:
                 else "telemetry.view " + profile + (" --manual" if self.manual else "")
             )
         )
-        proc = subprocess.Popen(
+        return subprocess.Popen(
             [
                 "ssh",
                 "-T",
@@ -895,6 +928,43 @@ class Live:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
+
+    def display_loop(self):
+        """Optional low-priority observer. Never writes into the command stream."""
+        while not self.shutdown.wait(.1):
+            with self.lock:
+                if not self.fast_manual() or not self.frame.get("displayStream"):
+                    continue
+                epoch, session, address = self.link_epoch, self.token, self.ip
+            proc = None
+            try:
+                proc = self.client("team", address)
+                first = True
+                while self.active() and session == self.token and epoch == self.link_epoch:
+                    sent = self.clock()
+                    proc.stdin.write(b'{"manual":false,"key":"","observe":true}\n')
+                    proc.stdin.flush()
+                    if not select.select([proc.stdout], [], [], 4 if first else 1)[0]:
+                        break
+                    f = json.loads(proc.stdout.readline(131072))
+                    first = False
+                    if (not isinstance(f, dict) or f.get("displayOnly") is not True
+                            or f.get("route") != "team" or f.get("service") != "ready"):
+                        break
+                    with self.lock:
+                        if session != self.token or epoch != self.link_epoch or not self.fast_manual():
+                            break
+                        self.display_sample = (sent, f)
+                    self.shutdown.wait(max(0., 1/6 - (self.clock() - sent)))
+            except (OSError, ValueError, TypeError):
+                self.shutdown.wait(.5)
+            finally:
+                close_child(proc)
+
+    def stream(self, profile):
+        with self.lock:
+            epoch, address = self.link_epoch, self.ip
+        proc = self.client(profile, address)
         first = True
         try:
             while self.active() and self.profile == profile:
@@ -908,6 +978,7 @@ class Live:
                         else self.outgoing(sent)
                     )
                     session = self.token
+                    max_rtt = self.feedback_limit()
                 proc.stdin.write((json.dumps(cmd) + "\n").encode())
                 proc.stdin.flush()
                 if not select.select([proc.stdout], [], [], 8 if first else 1.0)[0]:
@@ -922,7 +993,7 @@ class Live:
                         conflict_reason="请同步车端遥控接口",
                     )
                 now = self.clock()
-                if not first and now - sent > 0.28:
+                if not first and now - sent > max_rtt:
                     # A slow reply invalidates motion, not the entire SSH session.
                     with self.lock:
                         if self.link_epoch != epoch:
@@ -958,6 +1029,8 @@ class Live:
             name="race-rviz",
         )
         worker.start()
+        observer = threading.Thread(target=self.display_loop, daemon=True, name="race-observe")
+        observer.start()
         try:
             while not self.shutdown.wait(0.25):
                 if not self.active():
@@ -973,3 +1046,4 @@ class Live:
         finally:
             self.shutdown.set()
             worker.join(timeout=5)
+            observer.join(timeout=2)

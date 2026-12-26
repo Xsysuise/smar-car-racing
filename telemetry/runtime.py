@@ -133,6 +133,12 @@ class VehicleLoop:
             raise result
         return result
 
+    def display(self):
+        """Read live display data without queueing a control packet or touching a lease."""
+        if not self.autonomous or self.closed.is_set():
+            raise RuntimeError("车端观测已停止")
+        return self.controls.reader.snapshot(manual=True)
+
     def resident_step(self, cmd, received, epoch):
         """The only admission path for an independent single-run grant."""
         c, run = self.controls, self.run

@@ -337,9 +337,11 @@ test("lost control acknowledgements stop, disarm and never replay on reconnect",
   const check = backend.manual_status;
   backend.manual_status = backend.drive = () => new Promise(() => {});
   key("KeyW");
-  await tick(220);
-  assert.equal(drive().at(-1),"");
-  await tick(140);
+  await tick(349);
+  assert.equal(calls("disarm").length, 0);
+  const last = drive();
+  await tick(1);
+  assert.deepEqual(drive(), last);
   assert.equal(calls("disarm").at(-1).token,"manual");
   const before = drive();
   backend.manual_status = check;
@@ -379,26 +381,50 @@ test("paused with temporary blocking retries neutral and requires physical relea
   assert.equal(calls("disarm").length,0);
 });
 
-test("healthy manual status alone cannot sustain a press without drive acknowledgements", async () => {
-  const {state,backend,key,confirm,tick,drive,calls} = await desk();
+test("healthy independent control link tolerates a 281–349ms response gap during a physical hold", async () => {
+  const {state,backend,key,confirm,tick,drive,calls,delay} = await desk();
   await confirm("arm");
   state.sample.connected = true;
   await tick();
-  const driveReply = backend.drive;
-  backend.drive = p => p.key ? new Promise(() => {}) : driveReply(p);
+  const driveReply = backend.drive, check = backend.manual_status;
+  const frame = state.frame;
+  backend.manual_status = p => ({...check(p), frame});
+  backend.drive = p => p.key ? delay([281, 315, 349][p.n % 3], {...driveReply(p), frame}) : driveReply(p);
   key("KeyW");
-  await tick(220);
-  assert.equal(drive().at(-1),"");
+  await tick(349);
+  assert.deepEqual(drive(), Array(6).fill("w"));
+  backend.manual_status = check;
+  await tick(400);
+  assert.ok(drive().every(k => k === "w"));
+  key("KeyW", false);
   const stopped = drive();
+  assert.equal(stopped.at(-1),"");
   backend.drive = driveReply;
   key("KeyW",true,true);
-  await tick(300);
+  await tick(400);
   assert.deepEqual(drive(),stopped);
-  key("KeyW",false);
   key("KeyS");
   key("KeyS",false);
   assert.deepEqual(drive().slice(-2),["s",""]);
   assert.equal(calls("disarm").length,0);
+});
+
+test("late drive and manual status replies cannot restart a timed-out session", async () => {
+  const {state,backend,key,confirm,tick,drive,calls,delay} = await desk();
+  await confirm("arm");
+  state.sample.connected = true;
+  await tick();
+  const check = backend.manual_status;
+  backend.manual_status = p => delay(380, check(p));
+  backend.drive = () => delay(360, {ok:true, frame:state.frame});
+  key("KeyW");
+  await tick(350);
+  assert.equal(calls("disarm").length, 1);
+  const stopped = drive();
+  await tick(800);
+  key("KeyW",true,true);
+  await tick(300);
+  assert.deepEqual(drive(),stopped);
 });
 
 test("an overtaken control reply cannot overwrite a later confirmed press", async () => {

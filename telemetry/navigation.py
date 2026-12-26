@@ -13,7 +13,7 @@ from competition.mission import TERMINAL, TRIAL_HOLD_STATES, Mission, Reading, r
 from competition.move_base import MoveBase
 
 from .matching import partial_g6
-from .quality import axis_issue, corridor_clear
+from .quality import MATCH_MIN, axis_issue, corridor_clear
 from .trial import SCAN_WAIT
 
 # SHA-256 of ROS trinary grid bytes after checking frame, origin, size and resolution.
@@ -443,7 +443,7 @@ class Run:
             "v", "w", "tracking", "match_score", "map_verified", "correction_age",
             "uncorrected_distance", "uncorrected_turn", "scan_age", "odom_age",
             "front_sectors", "rear_sectors", "front_obstacle", "rear_obstacle",
-            "front_mask", "rear_mask", "scan_issue", "ray_count",
+            "front_mask", "rear_mask", "scan_issue", "ray_count", "map_recovery_matches",
             "costmap_age", "amcl_issue", "localization_issue", "conflict_reason")}
         try:
             print("race-transition", json.dumps(dict(values, **s), ensure_ascii=False),
@@ -573,7 +573,12 @@ class Run:
                         # Keep the current goal during a short-lived rise in
                         # uncertainty. The gate still enforces axis_check.
                         gap = axis_check(frame, m.leg)
-                if (gap and m.state != "AWAITING" and self.trial_hold_until is not None
+                # A supervised, stationary map recheck has its own positive
+                # recovery condition. Keep the original goal and stage deadline.
+                checking_map = (frame.get("map_recovery_matches") is not None
+                                and frame.get("map_verified") is False
+                                and stopped(frame) and not frame.get("scan_issue"))
+                if (gap and not checking_map and m.state != "AWAITING" and self.trial_hold_until is not None
                         and now >= self.trial_hold_until):
                     m.fail("分段试车等待超时（2 秒）· " + hold_detail(gap, m.leg.speed < 0))
                 elif gap and self.trial_hold_until is None:
@@ -647,6 +652,11 @@ class Run:
                 if gap and m.state in TRIAL_HOLD_STATES:
                     self.status["trial_hold"] = gap
                     self.status["detail"] = "保持停车，等待恢复 · " + hold_detail(gap, m.leg.speed < 0)
+                    if frame.get("map_recovery_matches") is not None:
+                        score = frame.get("match_score")
+                        observed = f"{score:.1%}" if score is not None else "待更新"
+                        self.status["detail"] = (f"原目标保留 · 地图吻合 {observed}，要求 ≥{MATCH_MIN:.0%}"
+                                                 f" · 停稳复核 {frame['map_recovery_matches']}/3")
                     if m.state == "AWAITING":
                         self.status["detail"] += "，恢复后请重新确认"
                 if m.state == "AWAITING":

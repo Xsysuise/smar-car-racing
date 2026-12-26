@@ -1,5 +1,6 @@
 """In-memory car arbiter, without SSH, ROS or a vehicle."""
 
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -11,7 +12,8 @@ from unittest.mock import Mock, patch
 from telemetry.navigation import Run
 from telemetry.onboard import IDLE, STOP, Station, operation
 from telemetry.runtime import VehicleLoop
-from telemetry.view import Controller, Reader, Topology
+from telemetry.view import (CONVERTER, DRIVER, PLANNER, PLANNER_INPUT, TEB, Controller,
+                            Reader, Topology, topology)
 from test_vehicle_runtime import observations
 
 
@@ -169,6 +171,56 @@ class ManualGraph(TestCase):
         self.assertFalse(self.car.drive.active)
         self.assertIn("节点图", self.car.last_manual_stop["reason"])
         self.assertFalse(self.send(HELD)["connected"])
+
+    def test_fast_reply_never_calls_tf_localization_or_preflight(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        location = Mock()
+        location.status.side_effect = AssertionError("localization queried")
+        location.launch_issue.side_effect = AssertionError("preflight queried")
+        station = Station(self.loop, location, Path(temp.name))
+        self.reader.snapshot = Mock(side_effect=AssertionError("display sampled"))
+        self.reader.transform.reset_mock()
+        self.reader.run.step = Mock(side_effect=AssertionError("navigation requested"))
+        reply = station.frame(self.send(HELD))
+        self.assertTrue(reply["manualFast"] and reply["displayStream"] and reply["driving"])
+        self.assertAlmostEqual(self.car.manual_speeds[-1]["requested"], .10)
+        self.assertIsNotNone(self.car.manual_speeds[-1]["measured"])
+        self.assertEqual(reply["odom"], [0., 0., 0.])
+        self.assertIsNone(reply["scan"])
+        self.assertFalse(reply["exclusive"])
+        self.assertLess(len(json.dumps(reply, separators=(",", ":")).encode()), 1000)
+        self.assertFalse(station.frame(self.send(NEUTRAL))["driving"])
+        self.reader.transform.assert_not_called()
+        self.assertEqual(self.pub.publish.call_args.args[0].linear.x, 0.)
+
+    def test_isolated_idle_planner_heartbeat_not_needed_but_active_goal_still_stops(self):
+        ros = Mock()
+        ros.get_name.return_value = "/controller"
+        ros.get_param.side_effect = AssertionError("manual must not read planner parameters")
+        pub = {"/cmd_vel": ["/controller"], "/ackermann_cmd": [CONVERTER],
+               "/move_base/status": [PLANNER], PLANNER_INPUT: [PLANNER]}
+        sub = {"/cmd_vel": [CONVERTER], "/ackermann_cmd": [DRIVER],
+               "/move_base/goal": [PLANNER], PLANNER_INPUT: ["/controller"]}
+        ros.get_master().getSystemState.return_value = (
+            1, "", (pub, sub, {TEB + "/set_parameters": [PLANNER]}))
+        self.reader.planner_idle = True
+        self.reader.last_status = self.now - 10
+        self.car.graph = topology(ros, False, True, manual_only=True)
+        self.assertTrue(self.car.graph.isolated)
+        self.assertFalse(self.car.graph.exclusive)
+        self.assertTrue(self.send(HELD)["driving"])
+        self.reader.active_goal = "foreign"
+        self.reader.planner_idle = False
+        self.car.drive.watchdog()
+        self.assertFalse(self.car.drive.active)
+        self.reader.planner_idle, self.reader.active_goal = True, None
+        sub[PLANNER_INPUT].append("/unexpected")
+        self.car.graph = topology(ros, False, True, manual_only=True)
+        self.assertFalse(self.car.graph.isolated)
+        self.assertFalse(self.send(NEUTRAL)["connected"])
+        pub["/cmd_vel"].append(PLANNER)
+        self.assertTrue(topology(ros, False, True, manual_only=True).problem)
 
     def test_stale_filter_output_stops_before_the_next_poll(self):
         self.now += .2

@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 from competition import course
 from telemetry.navigation import Run
-from telemetry.onboard import IDLE, STOP, Server, Handler, Station, operation
+from telemetry.onboard import IDLE, OBSERVE, STOP, Server, Handler, Station, operation
 from telemetry.relocalize import Relocation
 from telemetry.runtime import VehicleLoop
 from telemetry.view import Controller
@@ -63,6 +63,28 @@ class Onboard(TestCase):
         self.assertTrue(send(a, dict(manual=True, key="w"))["driving"])
         self.assertTrue(send(b, IDLE)["conflict"])
         self.assertTrue(self.c.drive.active)
+        # A slow display request holds neither the station lock nor the
+        # control mailbox. Its socket cannot subsequently submit commands.
+        entered, resume = threading.Event(), threading.Event()
+        self.addCleanup(resume.set)
+        def display(*, manual):
+            entered.set()
+            resume.wait(.8)
+            return observations()
+        self.reader.snapshot = display
+        viewer = connect()
+        viewer.sendall(json.dumps(OBSERVE).encode() + b"\n")
+        self.assertTrue(entered.wait(.3))
+        self.assertTrue(send(a, dict(manual=True, key="w"))["driving"])
+        deadline = self.station.until
+        resume.set()
+        observed = json.loads(viewer.recv(65536))
+        self.assertTrue(observed["displayOnly"] and observed["scan"])
+        self.assertFalse(observed["bridge"])
+        self.assertEqual(self.station.until, deadline)
+        viewer.sendall(json.dumps(STOP).encode() + b"\n")
+        self.assertEqual(viewer.recv(1024), b"")
+        self.assertTrue(self.c.drive.active)
         a.close()
         until = time.monotonic() + 0.5
         while self.c.drive.active and time.monotonic() < until:
@@ -82,6 +104,7 @@ class Onboard(TestCase):
 
     def test_reject_malformed_stale_or_unlocalized_launch(self):
         for cmd in [dict(IDLE, mission={"id": "x"}), dict(STOP, mission={}),
+                    dict(OBSERVE, interrupt=True), dict(OBSERVE, observe=1),
                     dict(manual=True, key="w", linear=10), dict(IDLE, relocate=1),
                     dict(IDLE, goal=[1, 2]), dict(IDLE, change_bay="C", run_id="x")]:
             with self.assertRaises(ValueError):

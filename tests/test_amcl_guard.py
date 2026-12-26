@@ -6,9 +6,10 @@ from unittest import TestCase
 from unittest.mock import Mock
 
 from telemetry.lidar import g6_issue
-from telemetry.navigation import GRID
+from telemetry.navigation import GRID, trial_gap
 from telemetry.quality import map_issue
 from telemetry.relocalize import Relocation
+from telemetry.trial import PARTIAL_REASON, epoch
 
 
 class AmclGuard(TestCase):
@@ -90,6 +91,81 @@ class AmclGuard(TestCase):
         self.assertTrue(restored["map_verified"])
         self.assertFalse(restored["localization_issue"])
         self.assertNotIn("trial_hold", restored)
+
+    def tracking_trial(self):
+        self.run.mission = Obj(leg=Obj(speed=.08))
+        fusion = dict(ready=True, continuity=True, stationary=True, scan_issue=PARTIAL_REASON,
+                      counts=dict(imu=480, encoder=425, wheel=424))
+        self.reader.turns = Obj(confirmed=epoch(fusion))
+        return dict(trial=True, fusion=fusion, method="TF", anchor_stamp=10.,
+                    front_clear=True, amcl_age=42., correction_age=42.354,
+                    uncorrected_distance=2.685, uncorrected_turn=1.851,
+                    amcl_issue="AMCL 未及时更新", localization_issue="AMCL 未及时更新")
+
+    def test_trial_stops_at_42_7_then_requires_three_distinct_stationary_scores(self):
+        data = self.tracking_trial()
+        self.time = 42.4
+        self.assertTrue(self.tick(**data)["map_verified"])
+        for i, score in enumerate((.504, .516, .463)):
+            self.matcher.score.return_value = score
+            bad = self.tick(v=.08, **data)
+            self.assertEqual(bad["map_verified"], i < 2)
+            self.assertEqual(bool(trial_gap(bad)), i == 2)
+        self.assertEqual(bad["map_recovery_matches"], 0)
+        self.assertIn("连续不吻合", bad["trial_hold"])
+        self.matcher.score.return_value = .658
+        self.assertEqual(self.tick(v=.04, **data)["map_recovery_matches"], 0)
+        for stamp, count in ((52.9, 1), (52.9, 1), (53.1, 2), (53.1, 2)):
+            held = self.tick(stamp, **data)
+            self.assertFalse(held["map_verified"])
+            self.assertTrue(trial_gap(held))
+            self.assertEqual(held["map_recovery_matches"], count)
+        self.matcher.score.return_value = .577
+        recovered = self.tick(53.3, **data)
+        self.assertTrue(recovered["map_verified"])
+        self.assertFalse(trial_gap(recovered))
+        self.assertEqual(recovered["tracking"], "ekf")
+        for key in ("correction_age", "anchor_stamp", "uncorrected_distance", "uncorrected_turn"):
+            self.assertEqual(recovered[key], data[key])
+        self.amcl.seed.assert_not_called()
+
+    def test_mismatch_wait_refreshes_amcl_only_at_rest_and_never_hides_ekf_loss(self):
+        data = self.tracking_trial()
+        self.matcher.score.return_value = .46
+        for _ in range(6):
+            self.tick(v=.08, **data)
+        self.amcl.update.assert_not_called()
+        for _ in range(10):
+            held = self.tick(**data)
+            self.assertFalse(held["map_verified"])
+            self.assertTrue(trial_gap(held))
+        self.assertTrue(1 <= self.amcl.update.call_count <= 3)
+        self.amcl.seed.assert_not_called()
+        for change in (dict(anchor_stamp=0.), dict(front_obstacle=True), dict(method="AMCL"),
+                       dict(fusion=None), dict(fusion=dict(data["fusion"], ready=False))):
+            failed = self.tick(**dict(data, **change))
+            self.assertFalse(failed["map_verified"])
+            self.assertFalse(trial_gap(failed))
+            self.assertTrue(failed["localization_issue"])
+        data["fusion"]["counts"]["primary_gap"] = 1
+        self.matcher.score.return_value = .88
+        interrupted = self.tick(**data)
+        self.assertFalse(interrupted["map_verified"])
+        self.assertFalse(trial_gap(interrupted))
+        self.assertIn("中断", interrupted["localization_issue"])
+
+    def test_interrupted_recovery_needs_three_new_matches(self):
+        data = self.tracking_trial()
+        self.matcher.score.return_value = .46
+        for _ in range(3):
+            self.tick(**data)
+        self.matcher.score.return_value = .65
+        for _ in range(2):
+            self.assertTrue(trial_gap(self.tick(**data)))
+        self.assertFalse(self.tick(scan_issue="等待连续扫描", **data)["map_verified"])
+        for count in (1, 2):
+            self.assertEqual(self.tick(**data)["map_recovery_matches"], count)
+        self.assertTrue(self.tick(**data)["map_verified"])
 
     def test_short_tf_skew_then_deadline(self):
         self.tf.lookup_transform.side_effect = LookupError

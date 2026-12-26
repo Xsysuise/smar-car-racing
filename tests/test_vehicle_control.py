@@ -87,6 +87,8 @@ class VehicleControl(TestCase):
             conflict=self.now < self.reader.conflict_until,
             conflict_reason=self.reader.conflict_reason,
         )
+        # The resident manual path now reads the odometry callback directly.
+        self.reader.manual_feedback = self.reader.snapshot
         self.planner = Mock()
         self.planner.nav.result.return_value = "CANCELLED"
         self.reader.run.factory = Mock(return_value=self.planner)

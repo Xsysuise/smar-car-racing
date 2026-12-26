@@ -405,7 +405,7 @@ class Reader:
                 if method != "TF":
                     frame["localization_issue"] = "缺少融合地图变换"
         guard = getattr(self, "localization_guard", None)
-        if guard and self.run.busy:
+        if guard and self.run.busy and not manual:
             guard(frame)
         if manual:
             frame.update(self.manual_feedback())
@@ -466,9 +466,10 @@ class Topology:
     via_conflict: bool = False
     problem: str = ""
     trial: bool = False
+    isolated: bool = False
 
 
-def topology(ros, shared, local_publisher=False):
+def topology(ros, shared, local_publisher=False, manual_only=False):
     """Check both halves of the command path, independent of the display topics."""
     code, _, state = ros.get_master().getSystemState()
     if code != 1:
@@ -484,13 +485,13 @@ def topology(ros, shared, local_publisher=False):
     )
     planner = statuses == {PLANNER} and PLANNER in subs.get("/move_base/goal", ())
     teb = (
-        planner
+        not manual_only and planner
         and TEB + "/set_parameters" in services
         and ros.get_param("/move_base/base_local_planner", "")
         == "teb_local_planner/TebLocalPlannerROS"
     )
     global_planner = (
-        planner
+        not manual_only and planner
         and GLOBAL + "/set_parameters" in services
         and ros.get_param("/move_base/base_global_planner", "")
         == "global_planner/GlobalPlanner"
@@ -532,8 +533,11 @@ def topology(ros, shared, local_publisher=False):
         teb=teb,
         global_planner=global_planner,
         preview=preview,
-        exclusive=chain and planner and gated and not problem,
-        trial=gated and trial_graph(ros, pubs, subs),
+        exclusive=not manual_only and chain and planner and gated and not problem,
+        trial=not manual_only and gated and trial_graph(ros, pubs, subs),
+        isolated=not shared and not problem and (gated or (
+            preview and set(pubs.get(preview_topic, ())) == {PLANNER}
+            and not subs.get(preview_topic) and not pubs.get(PLANNER_INPUT))),
         web=web,
         via_conflict=bool(set(pubs.get(TEB + "/via_points", ())) - {ros.get_name()}),
         problem=problem,
@@ -551,6 +555,8 @@ class Controller:
         self.drive = Manual(self.shared.send if self.shared else self.send)
         self.drive.fault = self.manual_fault
         self.manual_stops = deque(maxlen=16)
+        self.manual_speeds = deque(maxlen=8)
+        self.next_speed_log = 0.
         self.last_manual_stop = None
         self.manual_frame = {}
         self.graph = Topology()
@@ -671,6 +677,14 @@ class Controller:
         msg = self.twist()
         msg.linear.x, msg.angular.z = linear, angular
         self.publisher.publish(msg)
+        # Record what was actually published next to the latest measured
+        # speed. Do not perform any log I/O while holding the drive lock.
+        now = time.monotonic()
+        if self.autonomous and (not linear or now >= self.next_speed_log):
+            self.manual_speeds.append(dict(time=round(time.time(), 3), requested=linear,
+                                           measured=self.manual_frame.get("v"),
+                                           odom_age=self.manual_frame.get("odom_age")))
+            self.next_speed_log = now + .5 if linear else 0.
 
     def manual_fault(self, reason, frame=None):
         """Record after braking. The control worker flushes outside the guard."""
@@ -681,7 +695,7 @@ class Controller:
                 frame = dict(frame, **self.reader.manual_feedback())
                 if self.refresh and now >= self.refresh:
                     reason = "手动控制节点图核验超时"
-                elif self.graph.planner and now - self.reader.last_status > 1.:
+                elif self.planner_missing(now):
                     reason = "等待 move_base 目标状态"
         if now < getattr(self.reader, "conflict_until", 0):
             reason = getattr(self.reader, "conflict_reason", "控制源冲突")
@@ -699,17 +713,33 @@ class Controller:
         self.last_manual_stop = event
         self.manual_stops.append(event)
 
+    def planner_missing(self, now):
+        """Ignore only an idle, provably isolated planner's missing heartbeat."""
+        r = self.reader
+        if not self.graph.planner or now - r.last_status <= 1.:
+            return False
+        isolated = (self.autonomous and self.graph.isolated and not r.run.busy
+                    and not r.run.unconfirmed and self.gate and self.gate.publisher is None
+                    and r.active_goal is None and (r.planner_idle or r.last_status == -math.inf))
+        return not isolated
+
     def manual_fresh(self, now):
         # Final local check at the actual write and on each watchdog tick.
         # Neither uses a cached lidar frame or a synchronous master call.
         if not isinstance(self.reader, Reader):
             return manual_ready(self.manual_frame)
         return (now < self.refresh and self.graph.bridge and not self.graph.problem
-                and (not self.graph.planner or now - self.reader.last_status <= 1.)
+                and not self.planner_missing(now)
                 and odometry_ready(self.reader.manual_feedback()))
 
     def flush_stops(self):
         # Only the worker writes to the journal. The watchdog never waits on I/O.
+        while self.manual_speeds:
+            try:
+                print("manual-speed", json.dumps(self.manual_speeds.popleft(), allow_nan=False),
+                      file=sys.stderr, flush=True)
+            except (OSError, TypeError, ValueError):
+                pass
         while self.gate and self.gate.stops:
             stamp, reason = self.gate.stops.popleft()
             try:
@@ -756,7 +786,7 @@ class Controller:
 
             def lookup():
                 try:
-                    graph = topology(self.reader.ros, False, True)
+                    graph = topology(self.reader.ros, False, True, True)
                 except Exception:
                     graph = Topology(problem="手动控制节点图核验失败")
                 result.set_result(graph)
@@ -767,28 +797,31 @@ class Controller:
         r = self.reader
         manual = (self.autonomous and self.armed and self.publisher is not None
                   and not r.run.busy and not refresh)
+        fast = self.autonomous and not r.run.busy and (manual or feedback_only)
         if manual:
             self.manual_graph()
         elif self.enabled and (refresh or time.monotonic() >= self.refresh):
             local = self.publisher is not None or bool(self.gate and self.gate.publisher)
             start = time.monotonic()
-            self.graph = topology(r.ros, bool(self.shared), local)
+            self.graph = (topology(r.ros, False, local, True) if fast
+                          else topology(r.ros, bool(self.shared), local))
             self.refresh = start + 0.5
         g = self.graph
-        if getattr(r, "require_fusion", False) is True:
+        if not fast and getattr(r, "require_fusion", False) is True:
             r.trial = self.autonomous and g.trial is True
         problem = g.problem
         web = self.shared and g.web
         if web and not problem and not self.shared.check():
             problem = self.shared.reason
-        if manual and isinstance(r, Reader):
-            frame = r.manual_feedback() if feedback_only else r.snapshot(manual=True)
+        if fast and isinstance(r, Reader):
+            frame = r.manual_feedback()
+            frame.update(manualFast=True, trial=r.trial)
         else:
             frame = r.snapshot()
         now = time.monotonic()
-        if manual and now >= self.refresh:
+        if fast and now >= self.refresh:
             problem = "手动控制节点图核验超时"
-        if g.planner and now - r.last_status > 1.0:
+        if self.planner_missing(now):
             problem = "等待 move_base 目标状态"
         if problem:
             frame.update(conflict=True, conflict_reason=problem)
@@ -804,11 +837,13 @@ class Controller:
             global_planner=g.global_planner,
             preview=g.preview,
             exclusive=g.exclusive
+            and not fast
+            and (not g.planner or now - r.last_status <= 1.)
             and quiet
             and not self.drive.active
             and not frame["conflict"],
         )
-        if not feedback_only:
+        if not fast:
             self.assessment = (now, frame)
         return frame
 
@@ -958,9 +993,10 @@ class Controller:
         elif cmd.get("key") not in KEYS:
             self.drive.update()
             self.interrupted = False
-        frame = self.sample(
-            (manual and not self.armed) or (request and request.get("launch"))
-        )
+        refresh = (manual and not self.armed) or (request and request.get("launch"))
+        fast = self.autonomous and manual and not r.run.unconfirmed
+        frame = (self.sample(refresh, feedback_only=True) if fast and isinstance(r, Reader)
+                 else self.sample(refresh))
         now = time.monotonic()
         received = now if received is None else received
         initial = self.autonomous and (
@@ -987,7 +1023,9 @@ class Controller:
         )
         # Production heartbeats update the mailbox only. Mode changes, invalid
         # inputs and first launch remain immediate, independent of timer phase.
-        if (
+        if fast:
+            frame["mission"] = r.run.status.copy()
+        elif (
             r.run.background and r.run.busy and allowed and request
             and request.get("id") == r.run.key and not request.get("launch")
         ):

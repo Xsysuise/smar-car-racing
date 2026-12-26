@@ -6,7 +6,7 @@ import time
 
 from competition import course
 from .matching import partial_g6
-from .trial import trial_graph, epoch, tracking
+from .trial import trial_graph, epoch, fusion_ok, tracking
 from .navigation import GRID, at_start, stopped
 from .quality import MATCH_MIN, MatchWindow
 from .view import pose, ready
@@ -98,6 +98,7 @@ class Relocation:
         self.deadline = 0
         self.worker = self.refresh_worker = None
         self.window = None
+        self.recovery_matches = None
         self.still_since = None
         self.next_update = 0.0
         self.refresh_error = ""
@@ -142,10 +143,13 @@ class Relocation:
             return
         if self.window is None or self.window.key != run.key:
             self.window = MatchWindow(run.key)
+            self.recovery_matches = None
             self.still_since = None
             self.next_update = 0.0
             self.refresh_error = ""
         trial = frame.get("trial") is True
+        if trial:
+            frame["map_verified"] = False
         if frame.get("localization_issue") and (
                 not trial or frame["localization_issue"] != frame.get("amcl_issue")):
             return
@@ -156,6 +160,8 @@ class Relocation:
                 and 0 <= frame.get("pose_age", 99) <= 0.5):
             # Stale scans and invalid odometry never advance matching.
             self.still_since = None
+            if self.recovery_matches is not None:
+                self.recovery_matches = 0
             return
         scan, record = frame["scan"], r.last_scan
         stamp = score = None
@@ -167,26 +173,56 @@ class Relocation:
                     score = self._score(at_scan, frame)
                 else:
                     stamp = None
+        previous_good = self.window.last_good
         issue = self.window.observe(now, stamp, score)
         frame["match_score"] = self.window.score if stamp == self.window.stamp else None
-        # Missing historical TF is a lack of evidence, not a bad score.
-        # The trial can wait on a fresh current TF; measured mismatches and
-        # a missing map anchor still invalidate the goal immediately.
-        if issue and (not trial or self.window.misses or frame.get("method") != "TF"
+        if issue and (not trial or frame.get("method") != "TF"
                       or not frame.get("anchor_stamp", 0) > 0):
             frame["localization_issue"] = issue
             return
+        recovering = still = False
         if trial:
+            if issue and self.window.misses:
+                self.recovery_matches = 0
+            if self.recovery_matches is not None:
+                # A pre-launch loss can be latched in continuity. The epoch
+                # binds this recovery to the same uninterrupted run.
+                fusion = frame.get("fusion")
+                turns = getattr(r, "turns", None)
+                if (not fusion_ok(fusion) or epoch(fusion) != getattr(turns, "confirmed", None)
+                        or frame.get("method") != "TF" or not frame.get("anchor_stamp", 0) > 0
+                        or not 0 <= frame.get("odom_age", 99) <= .25):
+                    frame["localization_issue"] = issue or "地图复核期间融合定位中断"
+                    return
+                # Polling the same scan, including a cached good score, never
+                # counts towards the three fresh stationary observations.
+                still = stopped(frame) and fusion.get("stationary") is True
+                if not still or stamp is None or previous_good is None or now - previous_good > .30:
+                    self.recovery_matches = 0
+                if score is not None:
+                    valid = still and MATCH_MIN <= score <= 1.
+                    self.recovery_matches = self.recovery_matches + 1 if valid else 0
+                if self.recovery_matches >= 3:
+                    self.recovery_matches = None
+                else:
+                    recovering = True
             # Never feed rejected AMCL estimates into move_base. A new
             # geometric match of the EKF pose is independent evidence even
             # when AMCL has not published an acceptable correction recently.
             last = self.window.last_good
-            frame["map_verified"] = not issue and last is not None and 0 <= now - last <= .30
+            # MatchWindow already debounces isolated misses. Never extend
+            # the time of the last good match with a rejected measurement.
+            frame["map_verified"] = (not issue and not recovering
+                                     and last is not None and 0 <= now - last <= .30)
             if self.refresh_error:
                 frame["amcl_refresh_warning"] = self.refresh_error
             m = run.mission
             tracking(frame, bool(m and m.leg.speed < 0))
-            if issue and not frame.get("trial_hold"):
+            if recovering and frame.get("trial_hold"):
+                reason = "激光与期末地图连续不吻合"
+                frame.update(localization_issue=reason, trial_hold=reason, tracking_detail=reason,
+                             map_recovery_matches=self.recovery_matches)
+            elif issue and not frame.get("trial_hold"):
                 frame["localization_issue"] = issue
                 return
         if not stopped(frame) or frame["odom_age"] > 0.25:
@@ -197,7 +233,8 @@ class Relocation:
         if (
             now - self.still_since >= 0.30
             and (frame["amcl_age"] >= 0.85 or (trial and frame.get("correction_age", 99) > .85))
-            and now >= self.next_update and score is not None and score >= MATCH_MIN
+            and now >= self.next_update and score is not None
+            and (score >= MATCH_MIN or (recovering and still and frame.get("trial_hold")))
             and (not self.refresh_worker or not self.refresh_worker.is_alive())
         ):
             self.next_update = now + (.25 if trial and frame.get("trial_hold") else .75)

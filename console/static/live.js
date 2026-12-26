@@ -24,12 +24,11 @@
     flash,
     claim = 0, pendingClaim = 0, stopped = 0, stopping = false, transitioning = false,
     connected = false, armFrame = 0,
-    manualTimer, linkTimer, driveTimer, controlFrame, controlAt,
+    manualTimer, linkTimer, neutralTimer, controlFrame, linkUntil = 0,
     requestOrder = 0, statusOrder = 0, neutralOrder = 0, acknowledged = 0,
     paused = false, pauseReason = "", neutralAt = 0, releasePointer = null;
   const releaseKeys = new Set();
-  const LINK_LIMIT = 350, COMMAND_LIMIT = 210, FIRST_KEY_LIMIT = 400;
-  // Allow a fresh pulse after one lost receipt inside the same 210 ms deadline.
+  const LINK_LIMIT = 350, NEUTRAL_RETRY = 210, FIRST_KEY_LIMIT = 400;
   const PULSE_MS = 60;
   const controls = all("[data-key]"),
     bays = all("[data-bay]");
@@ -51,7 +50,7 @@
       keepalive,
       priority: ["drive", "manual_status", "disarm", "stop"].includes(action) ? "high" : "auto",
       signal: keepalive ? undefined : AbortSignal.timeout(
-        action === "drive" || action === "manual_status" ? COMMAND_LIMIT :
+        action === "drive" || action === "manual_status" ? LINK_LIMIT :
         action === "watch" ? 500 : action === "map" ? 9000 : 1500),
     });
     const ans = await resp.json();
@@ -778,7 +777,6 @@
   };
   const focused = () => !document.hidden && document.hasFocus();
   const releaseRequired = () => releaseKeys.size > 0 || releasePointer !== null;
-  const manualFresh = () => performance.now() - controlAt < COMMAND_LIMIT;
   function previewAvailable() {
     return state.autonomous && state.mode === "unknown" && !state.armed && !pendingClaim &&
       !transitioning && !stopping && !state.intervening && state.survey.state !== "mapping";
@@ -790,7 +788,7 @@
   function canInput() {
     return (token || pendingClaim) && !transitioning && !$("dialog").open && !$("preflightDialog").open &&
       !$("deviceDialog").open && focused() && !paused && !releaseRequired() &&
-      (!connected || manualFresh());
+      (!token || performance.now() < linkUntil);
   }
   function renderManual() {
     const auto = state.mode === "auto", waiting = stopping || state.mode === "stopping",
@@ -819,8 +817,7 @@
   }
   function clearInput() {
     clearInterval(timer);
-    clearTimeout(driveTimer);
-    driveTimer = undefined;
+    clearTimeout(neutralTimer);
     clearTimeout(pendingTimer);
     keyDeadline = 0;
     held = "";
@@ -839,6 +836,7 @@
     connected = false;
     clearInterval(manualTimer);
     clearTimeout(linkTimer);
+    linkUntil = 0;
     paused = false;
     pauseReason = "";
     releasePointer = null;
@@ -888,8 +886,7 @@
       token = ans.token;
       armFrame = (ans.frame ?? state.frame) + 1;
       controlFrame = armFrame - 1;
-      controlAt = performance.now();
-      resetLink(controlAt);
+      resetLink();
       manualTimer = setInterval(checkManual, 100);
       checkManual();
     } catch (e) {
@@ -910,37 +907,37 @@
     post("stop", {}, true).catch(() => notify("未确认停止，请检查车辆"));
   };
 
-  function resetLink(start) {
+  function linkExpired() {
+    if (!token) return true;
+    if (performance.now() < linkUntil) return false;
+    drop();
+    renderManual();
+    notify("手动控制通道中断，请检查停车状态");
+    return true;
+  }
+  function resetLink() {
     clearTimeout(linkTimer);
-    linkTimer = setTimeout(() => {
-      drop();
-      renderManual();
-      notify("手动控制通道中断，请检查停车状态");
-    }, LINK_LIMIT - (performance.now() - start));
+    linkUntil = performance.now() + LINK_LIMIT;
+    linkTimer = setTimeout(linkExpired, LINK_LIMIT);
   }
-  function acceptFrame(frame, start) {
-    if (Number.isSafeInteger(frame) && frame > controlFrame) {
-      controlFrame = frame;
-      controlAt = Math.max(controlAt, start);
-    }
-  }
-  // Control acknowledgements have their own clock. Watching the map cannot
-  // grant, renew or invalidate a key press.
+  // The server checks vehicle freshness and explicitly pauses stale keys.
+  // Only a control response can renew this page's link, never a map watch.
   async function checkManual() {
+    if (linkExpired()) return;
     if (!focused()) return drop();
     const session = token, id = claim, order = ++requestOrder, start = performance.now();
     try {
       const answer = await post("manual_status", {token:session});
       if (!session || session !== token || id !== claim || order <= statusOrder ||
-          order <= neutralOrder || performance.now() - start >= COMMAND_LIMIT) return;
+          order <= neutralOrder || linkExpired() || performance.now() - start >= LINK_LIMIT) return;
       if (!Number.isSafeInteger(answer.frame) || answer.frame < controlFrame) return;
       statusOrder = order;
       if (!answer.owned || !answer.armed || answer.mode !== "manual") {
         drop(false);
         return renderManual();
       }
-      resetLink(start);
-      acceptFrame(answer.frame, start);
+      resetLink();
+      controlFrame = answer.frame;
       pauseReason = answer.paused && typeof answer.pauseReason === "string" ? answer.pauseReason.trim() : "";
       if (answer.paused) {
         connected = !!answer.connected;
@@ -951,7 +948,6 @@
         return renderManual();
       }
       if (paused) return pauseInput();
-      if (connected && !manualFresh()) return pauseInput();
       if (!connected && answer.frame >= armFrame && answer.connected) {
         connected = true;
         if (keyDeadline) {
@@ -965,7 +961,7 @@
         renderManual();
       }
     } catch {
-      // The independent link and command deadlines remain in force.
+      // A failed poll never extends the control link.
     }
   }
   function pauseInput() {
@@ -978,7 +974,7 @@
       neutralAt = -Infinity;
     }
     // Do not overtake an in-flight stop acknowledgement on a slow link.
-    if (performance.now() - neutralAt >= COMMAND_LIMIT) sendKey("");
+    if (performance.now() - neutralAt >= NEUTRAL_RETRY) sendKey("");
     renderManual();
   }
   function expireInput() {
@@ -986,23 +982,24 @@
     notify("连接等待超时，请松开后重新按键");
   }
   async function sendKey(key) {
+    if (linkExpired()) return;
     const n = ++serial, session = token, id = claim, order = ++requestOrder, start = performance.now();
+    clearTimeout(neutralTimer);
     if (!key) {
       neutralAt = start;
-      clearTimeout(driveTimer);
-      driveTimer = undefined;
+      if (!paused) neutralTimer = setTimeout(pauseInput, NEUTRAL_RETRY);
     }
-    if (!driveTimer && !paused) driveTimer = setTimeout(pauseInput, COMMAND_LIMIT);
     try {
       const answer = await post("drive", {token:session, n, key, frame:controlFrame,
         linear:+$("linear").value, angular:+$("angular").value}, !key);
       if (session !== token || id !== claim || n <= acknowledged || order <= neutralOrder ||
-          performance.now() - start >= COMMAND_LIMIT) return;
+          linkExpired() || performance.now() - start >= LINK_LIMIT) return;
       acknowledged = n;
-      acceptFrame(answer.frame, start);
-      if (order > statusOrder && answer.ok && !answer.paused && answer.frame >= controlFrame) {
+      if (order > statusOrder && answer.ok && !answer.paused &&
+          Number.isSafeInteger(answer.frame) && answer.frame >= controlFrame) {
         statusOrder = order;
-        resetLink(start);
+        controlFrame = answer.frame;
+        resetLink();
       }
       if (answer.paused || !answer.ok) {
         if (!key && n === serial) neutralAt = -Infinity;
@@ -1011,25 +1008,21 @@
       }
       if (!key && n === serial) {
         neutralOrder = order;
-        clearTimeout(driveTimer);
-        driveTimer = undefined;
+        clearTimeout(neutralTimer);
         paused = false;
         pauseReason = "";
         renderManual();
-      } else if (key && held && !paused) {
-        clearTimeout(driveTimer);
-        driveTimer = setTimeout(pauseInput, COMMAND_LIMIT - (performance.now() - start));
       }
     } catch (error) {
-      // A transport error on one nonzero pulse is not a refusal. Never
-      // replay it or renew either deadline. The next physical hold pulse
-      // must earn a fresh receipt before the existing timer expires.
+      // Never retry a nonzero key here. A physical hold generates its own pulses.
       if (session === token && id === claim && n === serial && !paused &&
           (!key || error.rejected)) pauseInput();
     }
   }
   function pulse() {
+    if (linkExpired()) return;
     if (!focused() || !token || !connected) return drop();
+    if (held && pointer === null && !keys.size) return pauseInput();
     if (!canInput()) return pauseInput();
     sendKey(held);
   }

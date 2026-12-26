@@ -186,3 +186,46 @@ class AutonomousConsole(TestCase):
         self.assertEqual(popen.call_count, 1)
         self.assertIn("python3 -Bu -m telemetry.onboard client", popen.call_args.args[0][-1])
         self.assertEqual(json.loads(child.stdin.write.call_args.args[0]), IDLE)
+
+    def test_manual_control_never_takes_authority_or_motion_from_display(self):
+        token = self.call("arm", confirm="team")["token"]
+        self.call("manual_status", token=token)
+        self.feed(connected=True, manualFast=True, displayStream=True, scan=None, scan_age=99)
+        sample = self.sample(displayOnly=True, conflict=True, mission={"state":"NAVIGATING"},
+                             v=2., w=3., odom=None, connected=False, bridge=False, odom_age=8.)
+        with self.assertRaises(ValueError):
+            self.app.accept(sample, self.now)
+        self.app.display_sample = (self.now, sample)
+        self.now += .1
+        self.feed(connected=True, manualFast=True, scan=None, scan_age=99)
+        self.assertAlmostEqual(self.app.frame["scan_age"], .14)
+        self.assertEqual(self.app.frame["scan"], sample["scan"])
+        self.assertTrue(self.app.frame["connected"] and self.app.frame["bridge"])
+        self.assertFalse(self.app.frame["mission"] or self.app.frame["conflict"])
+        self.assertEqual(self.app.frame["v"], 0.)
+        for i in range(18):
+            self.now += .06
+            self.feed(connected=True, manualFast=True, scan=None, scan_age=99)
+            self.assertTrue(self.call("drive", token=token, n=i, key="w", frame=self.app.count)["ok"])
+            self.assertEqual(self.write()["key"], "w")
+        self.assertIsNone(self.app.frame["scan"])
+        self.call("disarm", token=token)
+        self.assertIsNone(self.app.display_sample)
+
+    def test_recent_physical_pulses_survive_single_slow_manual_ack_not_link_loss(self):
+        token = self.call("arm", confirm="team")["token"]
+        self.call("manual_status", token=token)
+        self.feed(connected=True, manualFast=True, odom_age=.03)
+        for i in range(6):
+            if i:
+                self.now += .06
+            self.assertTrue(self.call("drive", token=token, n=i, key="w", frame=self.app.count)["ok"])
+        self.now += .049
+        self.assertFalse(self.call("manual_status", token=token)["paused"])
+        self.feed(connected=True, manualFast=True, odom_age=.03)
+        self.assertEqual(self.write()["key"], "w")
+        self.now += .351
+        self.assertTrue(self.call("manual_status", token=token)["paused"])
+        self.assertEqual(self.write()["key"], "")
+        self.feed(connected=True, manualFast=True, manualPaused=True)
+        self.assertFalse(self.call("drive", token=token, n=7, key="w", frame=self.app.count)["ok"])

@@ -29,6 +29,7 @@ SOCKET = RUNTIME / "control.sock"
 MASTER = "http://127.0.0.1:11321"
 IDLE = {"manual": False, "key": ""}
 STOP = dict(IDLE, interrupt=True)
+OBSERVE = dict(IDLE, observe=True)
 BRANCH = next(i for i, (a, b) in enumerate(zip(course.course("A"), course.course("B"))) if a != b)
 
 
@@ -47,6 +48,8 @@ def operation(cmd):
         fields = cmd.keys() - IDLE.keys()
         if not fields:
             return "idle"
+        if fields == {"observe"} and cmd["observe"] is True:
+            return "observe"
         if fields == {"interrupt"} and cmd["interrupt"] is True:
             return "interrupt"
         if fields == {"relocate"} and (cmd["relocate"] is True or cmd["relocate"] == "current"):
@@ -147,10 +150,44 @@ class Station:
                 self.manual_owner = None
                 self.loop.interrupt("手动连接已断开")
 
+    def display(self):
+        # Independent socket, no station lock or command queue. Do not read
+        # location.status() here: it can cancel an expired localization attempt.
+        raw = self.loop.display()
+        f = {k: raw[k] for k in (
+            "scan", "scan_age", "scan_issue", "hz", "grid", "mapped", "method", "pose_age",
+            "odom", "odom_age", "v", "w", "amcl_age", "amcl_covariance", "amcl_issue",
+            "localization_issue", "fusion", "costmap_age", "costmap", "calibrated",
+        ) if k in raw}
+        return dict(f, displayOnly=True, displayStream=True, autonomous=True, service="ready",
+                    route="team", connected=False, bridge=False, exclusive=False)
+
+    def manual_frame(self, raw):
+        # This reply never carries a laser array, map, sensor history or a
+        # launch permission. Older consoles can consume the empty display.
+        f = {k: raw[k] for k in (
+            "odom", "odom_age", "v", "w", "connected", "driving", "bridge",
+            "conflict", "conflict_reason", "manualPaused", "intervention", "trial", "preview",
+            "unconfirmed", "can_ack_stop",
+        ) if k in raw}
+        mission = raw.get("mission") or {}
+        f.update(manualFast=True, displayStream=True, service="ready", autonomous=True,
+                 route="team", maintenanceGuard=True, exclusive=False,
+                 mission={k: mission[k] for k in ("id", "state", "bay", "detail") if k in mission},
+                 relocation={"state": "IDLE"}, preflight=["手动模式，禁止自动发车"],
+                 scan=None, scan_age=99, hz=0, mapped=None, method=None, grid=None, pose_age=99)
+        event = self.loop.controls.last_manual_stop
+        if isinstance(event, dict):
+            f["manualStop"] = event
+        self.last = f
+        return f
+
     def frame(self, raw, note=""):
+        if raw.get("manualFast") and not self.loop.run.busy and not self.loop.run.unconfirmed:
+            return self.manual_frame(raw)
         f = raw.copy()
         state = f.get("mission") or {}
-        f.update(autonomous=True, service="ready", maintenanceGuard=True,
+        f.update(autonomous=True, service="ready", maintenanceGuard=True, displayStream=True,
                  relocation=self.location.status(),
                  can_change_bay=(self.loop.run.busy and not self.loop.run.revoked
                      and state.get("state") in ("STARTING", "NAVIGATING", "VERIFY", "RETRY", "SCAN_HOLD")
@@ -181,6 +218,8 @@ class Station:
 
     def exchange(self, session, cmd, received, previous):
         op = operation(cmd)
+        if op == "observe":
+            return self.display()
         if op == "interrupt":
             # The writer could be inside a planner call. Revoke before waiting on its lock.
             self.loop.interrupt()
@@ -225,7 +264,8 @@ class Station:
             if op == "manual":
                 if cmd["key"] and self.manual_owner is not session:
                     return self.frame(self.loop.exchange(IDLE), "拒绝行驶，请先松键接管")
-                self.location.cancel()
+                if self.manual_owner is not session:
+                    self.location.cancel()
                 f = self.loop.exchange(cmd, received)
                 if not run.busy and not run.unconfirmed and not f.get("conflict") and self.loop.controls.armed:
                     self.manual_owner = session
@@ -272,6 +312,7 @@ class Handler(socketserver.StreamRequestHandler):
         session = object()
         station = self.server.station
         previous = -float("inf")
+        display = None
         try:
             while True:
                 line = self.rfile.readline(2049)
@@ -281,6 +322,13 @@ class Handler(socketserver.StreamRequestHandler):
                 if self.server.station is not station:
                     return  # Reconnect after a master change and require a new idle handshake.
                 cmd = json.loads(line)
+                # The first packet fixes the socket role for its lifetime.
+                # A renderer cannot send STOP, a handover, or a task change.
+                observing = isinstance(cmd, dict) and "observe" in cmd
+                if display is None:
+                    display = observing
+                if display != observing or (display and operation(cmd) != "observe"):
+                    return
                 frame = (station.exchange(session, cmd, received, previous)
                          if station else waiting())
                 self.wfile.write(json.dumps(frame, allow_nan=False, separators=(",", ":")).encode() + b"\n")
@@ -288,7 +336,7 @@ class Handler(socketserver.StreamRequestHandler):
         except (ValueError, OSError, RuntimeError, RecursionError):
             return
         finally:
-            if station:
+            if station and not display:
                 station.disconnect(session)
 
 

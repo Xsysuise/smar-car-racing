@@ -134,6 +134,23 @@ class TrialRecovery(TestCase):
         self.nav.result.assert_called_once()
         self.assertEqual(self.nav.send.call_count, 2)
 
+    def test_stationary_map_recheck_keeps_goal_and_original_deadline(self):
+        self.launch()
+        original = self.run.mission.deadline
+        reason = "激光与期末地图连续不吻合"
+        for i in range(35):
+            count = max(0, i - 32)
+            status = self.tick(trial_hold=reason, localization_issue=reason, map_verified=False,
+                               match_score=.658 if count else .463, map_recovery_matches=count)
+            self.assertEqual(status["state"], "NAVIGATING")
+            self.assertIn(f"{count}/3", status["detail"])
+            self.assertFalse(self.run.permitted())
+        self.assertNotIn("trial_hold", self.tick(map_verified=True, match_score=.577))
+        self.assertTrue(self.run.permitted())
+        self.assertEqual(self.run.mission.deadline, original)
+        self.nav.send.assert_called_once()
+        self.nav.cancel.assert_not_called()
+
     def test_hold_expires_after_two_seconds_even_when_reason_changes(self):
         self.launch()
         for i in range(20):

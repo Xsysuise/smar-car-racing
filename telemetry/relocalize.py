@@ -100,6 +100,7 @@ class Relocation:
         self.run_key = None
         self.ready_seq = -1
         self.still_since = None
+        self.still_odom = None
         self.next_update = 0.0
         self.refresh_error = ""
         self.stop_key = None
@@ -160,16 +161,23 @@ class Relocation:
             frame["amcl_refresh_warning"] = self.refresh_error
         mission = getattr(run, "mission", None)
         state = getattr(mission, "state", None)
-        parked = (trial and state in ("VERIFY", "AWAITING", "RETRY", "PLAN_HOLD")
-                  and not mission.active and (frame.get("fusion") or {}).get("stationary") is True
-                  and r.planner_idle and 0 <= now - r.last_status <= .5)
         if (frame.get("grid") != GRID or not ready(frame) or not frame.get("mapped")
                 or not 0 <= frame.get("pose_age", 99) <= 0.5 or not stopped(frame)
                 or frame["odom_age"] > .25 or frame.get("localization_issue")):
             self.still_since = self.pulse = None
             return
-        if self.still_since is None:
+        odom = course.Pose(*frame["odom"])
+        if (self.still_since is None or self.still_odom is None
+                or odom.distance(self.still_odom) > .003 or odom.error(self.still_odom) > .01):
             self.still_since = now
+            self.still_odom = odom
+        # The bias estimator requires a 0.7 s window and can flicker on
+        # vibration. A stable EKF pose is sufficient to request a sensor
+        # update. Neither the initial-pose nor any motion gate uses this.
+        settled = ((frame.get("fusion") or {}).get("stationary") is True
+                   or (now - self.still_since >= .30 and abs(frame["v"]) < .005 and abs(frame["w"]) < .01))
+        parked = (trial and state in ("VERIFY", "AWAITING", "RETRY", "PLAN_HOLD")
+                  and not mission.active and settled and r.planner_idle and 0 <= now - r.last_status <= .5)
         burst = False
         if parked:
             # Use the existing dwell. No extra waypoint or minimum dwell,

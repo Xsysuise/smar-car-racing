@@ -112,6 +112,22 @@ class AmclGuard(TestCase):
         self.amcl.seed.assert_not_called()
         self.assertEqual(self.amcl.update.call_count, 10)
 
+    def test_stable_pose_can_refresh_during_bias_window_without_seeding_or_moving(self):
+        data = self.tracking_trial()
+        data["fusion"]["stationary"] = False
+        data.update(amcl_age=.1, correction_age=.1, amcl_issue="", localization_issue="")
+        self.run.mission = Obj(index=0, attempt=1, active=False, state="VERIFY", leg=Obj(speed=.08))
+        self.reader.planner_idle = True
+        for i in range(8):
+            self.reader.last_status = self.time
+            self.tick(odom=[.005*i, 0., 0.], **data)
+        self.amcl.update.assert_not_called()
+        for _ in range(10):
+            self.reader.last_status = self.time
+            self.tick(**data)
+        self.assertGreaterEqual(self.amcl.update.call_count, 3)
+        self.amcl.seed.assert_not_called()
+
     def test_static_requests_during_ten_second_dwell_are_bounded(self):
         for _ in range(100):
             self.tick()

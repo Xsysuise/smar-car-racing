@@ -1,0 +1,13 @@
+<launch>
+  <!-- No hardware, velocity commands or TF. Only race_fusion can publish centre TF. -->
+  <arg name="config" default="$(dirname)"/>
+  <node if="$(eval optenv('ROS_MASTER_URI', '') in ('http://127.0.0.1:11321', 'http://127.0.0.1:11321/', 'http://127.0.0.1:11342', 'http://127.0.0.1:11342/') and optenv('ROS_HOSTNAME', '') == '127.0.0.1')"
+        pkg="robot_localization" type="ekf_localization_node" name="team_ekf"
+        required="true" clear_params="true" output="screen">
+    <rosparam command="load" file="$(arg config)/wheel_imu.yaml"/>
+    <rosparam command="load" file="$(arg config)/laser.yaml"/>
+    <param name="smooth_lagged_data" value="true"/>
+    <param name="history_length" value="0.6"/>
+    <remap from="odometry/filtered" to="/fusion/rear/odometry"/>
+  </node>
+</launch>

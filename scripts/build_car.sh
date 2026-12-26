@@ -39,6 +39,9 @@ if [[ ! -e "$ws/$cfg" ]]; then
     echo "12e71c8ec55ccf0f192c471f417ef9d5a4f51e26b0d992ccea34121670fc0972  $HOME/scorpio/$cfg" | sha256sum -c -
     cp -n "$HOME/scorpio/$cfg" "$ws/$cfg"
 fi
+if [[ "$mode" == --encoder ]] && ! cmp -s "$ws/$cfg" "$HOME/scorpio/$cfg"; then
+    echo "Team calibration differs from the vehicle workspace or calibration unavailable. Check /motor/angle_offset before starting the chassis." >&2
+fi
 pkg=scorpio_web_teleop
 if [[ ! -e "$ws/src/$pkg" ]]; then
     ln -s "$repo/car_packages/$pkg" "$ws/src/$pkg"
@@ -59,14 +62,15 @@ for pkg in scorpio_web_teleop scorpio_navigation scorpio_base scorpio_bringup yd
     printf "%s -> %s\n" "$pkg" "$dir"
 done
 # Parse the complete include chains offline, without starting any ROS node.
-for file in driver_g6 web_teleop mapping_nodes nav_nodes race_navigation; do
+for file in driver_g6 driver_fusion web_teleop mapping_nodes nav_nodes race_navigation; do
     roslaunch --nodes scorpio_web_teleop "$file.launch" > "$base/run/logs/$file.nodes"
     echo "$file.launch parsed"
 done
 
-# Build a separate binary for later bench tests. No launch file selects it.
+# Build the separate binary only. This script never starts either chassis.
 if [[ "$mode" == --encoder ]]; then
     out="$base/run/build-encoder"
     cmake -S "$repo/chassis/encoder" -B "$out" -DSCORPIO_WS="$ws" -DCMAKE_BUILD_TYPE=Release
     cmake --build "$out" -j1
+    [[ -x "$out/scorpio_base_encoder_node" ]]
 fi

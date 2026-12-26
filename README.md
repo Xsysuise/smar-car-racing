@@ -10,7 +10,9 @@
 
 在本机执行 `bash scripts/offline_performance.sh cuda` 生成两库整圈、倒车误差、批量仿真和感知回放报告。配置及结果边界见[底盘实验](chassis/README.md)、[前向感知与双墙定位](perception/README.md)、[有序途经点](competition/via.md)和[车端速度仲裁](telemetry/README.md#赛道操作台的车端控制)。本组规划速度经专用话题交给仲裁器，默认预览不接底盘。共享 ROS 只保留交接后的手动控制。
 
-## 离线 EKF 实验
+## 车端 EKF 与定位验证
+
+本组赛道启动使用 JZD 轮程增量与 IMU 陀螺仪。通过扫描质量检查的 RF2O 可辅助，降级扫描只用于观察。已完成短时静止台架采集，行驶、坡面与倒库仍待实测。[查看实测数据、仿真误差与复测命令](fusion/README.md)
 
 执行 `bash scripts/offline_fusion.sh`，在断网容器内比较轮速、里程增量、IMU 与可选激光里程计。生成可直接打开的轨迹对照报告，无需连接车辆或启动操作台。[场景、数据来源与接车前的验证项](fusion/README.md)
 
@@ -82,7 +84,7 @@ bash scripts/scorpio_console.sh --no-open
 
 ```bash
 cd ~/xsysuise_racing/repo
-bash scripts/build_car.sh
+bash scripts/build_car.sh --encoder
 source scripts/team_env.bash
 rospack find scorpio_web_teleop
 rospack find scorpio_navigation
@@ -103,7 +105,7 @@ rospack find scorpio_navigation
 
 ## 赛前检查
 
-1. 在 8091 的「期末任务」点击「预检」查看实时阻断项。G6 的组帧异常会阻止自动发车，悬停扫描状态可查看原因。手动授权继续独立检查里程计、链路和控制权。当前车端 EKF 使用激光里程计，雷达停更时滤波结果可能是外推值。
+1. 在 8091 的「期末任务」点击「预检」查看实时阻断项。G6 的组帧异常会阻止自动发车，悬停扫描状态可查看原因。手动授权继续独立检查里程计、链路和控制权。本组赛道启动时，轮速或 IMU 断流超过 0.25 秒将停止对外发布里程计。共享 ROS 的原厂滤波器仍可能外推。
 2. [G6 排查与独立试验](docs/lidar.md)记录了当前驱动与硬件的带宽矛盾。先完成设备交接并复核波特率。共享 ROS 运行时不能启动第二个驱动。独立底盘启动会令电机上电，须现场操作。
 3. 完成交接并验证雷达后，车端使用本组环境提供底盘、TF、扫描与滤波里程计。保留 `hall_encoder=false`。勿在本组同时启动 GMapping、旧导航或 8180 遥控。在本组仓库执行 `bash scripts/race_stack.sh` 仅检查 11321，再用 `bash scripts/race_stack.sh --preview` 加载私有期末地图、AMCL 和 move_base。脚本不启动硬件，速度只输出到无人接收的 `/xsysuise_racing/preview/cmd_vel`。
 4. [离线验证和实车限制](competition/README.md#隔离导航验证)列出实测路径与剩余风险。预览不会解除赛道标定锁。现场仍须测量轮胎外宽、转角、坡板和停车区，验证后向净空与行驶闭环。

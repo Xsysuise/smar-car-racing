@@ -1,0 +1,31 @@
+<launch>
+  <!-- Only track_session.sh starts this tree after hardware handover. The
+       OEM driver_bringup would duplicate the base driver and odom TF. -->
+  <group if="$(eval optenv('ROS_MASTER_URI', '') in ('http://127.0.0.1:11321', 'http://127.0.0.1:11321/') and optenv('ROS_HOSTNAME', '') == '127.0.0.1')">
+    <include file="$(find scorpio_description)/launch/scorpio_description_silver.launch"/>
+    <include file="$(find camera_driver_transfer)/launch/d435.launch">
+      <arg name="dp_rgist" value="true"/>
+    </include>
+    <param name="/camera/realsense2_camera/publish_tf" type="bool" value="false"/>
+    <include file="$(find scorpio_web_teleop)/launch/g6_lidar.launch">
+      <arg name="profile" value="baseline"/>
+    </include>
+
+    <rosparam command="load" file="$(find scorpio_base)/cfg/device_config.yaml"/>
+    <node pkg="scorpio_web_teleop" type="run_encoder.sh" name="scorpio_base_driver"
+          args="/dev/ttyS0" output="screen" required="true">
+      <param name="hall_encoder" type="bool" value="false"/>
+      <param name="static_test" type="bool" value="false"/>
+      <param name="limited_speed" type="double" value="3.0"/>
+    </node>
+    <node pkg="scorpio_base" type="cmd_vel_to_ackermann_cmd_node"
+          name="cmd_vel_to_ackermann_cmd_node" output="screen" required="true"/>
+
+    <!-- RF2O and the rear-axle EKF do not publish TF. race_fusion owns the
+         centre odometry, odom -> base_footprint transform and fusion status. -->
+    <include file="$(find scorpio_bringup)/launch/includes/car_rf2o.launch.xml"/>
+    <include file="$(env HOME)/xsysuise_racing/repo/fusion/ros/ekf.launch"/>
+    <node pkg="scorpio_web_teleop" type="run_fusion.sh" name="race_fusion"
+          output="screen" required="true"/>
+  </group>
+</launch>

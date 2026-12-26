@@ -3,6 +3,18 @@
 #include <cstdint>
 
 namespace scorpio_race {
+// The JZD status branch of getComCanData checks these exact fields.
+// Detect a complete fault signature even in a coalesced serial read.
+inline bool motor_fault(const unsigned char *data, int length) {
+    if (!data || length < 11) return false;
+    for (int i = 0; i <= length - 11; ++i) {
+        const auto *p = data + i;
+        if (p[0] == 8 && p[1] == 5 && p[2] == 0x83 && p[3] == 0x43 &&
+            (p[7] || p[8]) && p[9] == 0x4c && p[10] == 0x4d) return true;
+    }
+    return false;
+}
+
 struct Sample {
     double distance, interval;
     bool valid;

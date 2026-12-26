@@ -25,7 +25,11 @@ flock -n 8 || exit 1
 python3 -B - "$mode" <<'PY'
 import os, socket, sys
 from pathlib import Path
+import roslaunch
+import roslib.packages
+import rospkg
 from competition.course import CALIBRATED
+from fusion.live import OWNERS
 from telemetry.onboard import MASTER, ROOT, RaceMatcher
 from car_packages.scorpio_web_teleop.scripts.guard_g6 import check
 
@@ -34,7 +38,37 @@ if sys.argv[1] == "--onboard" and not CALIBRATED:
 if (ROOT / "run/onboard/active-run").exists():
     raise SystemExit("上轮停车未确认，禁止重新上电")
 RaceMatcher(ROOT / "run/maps/competition")
-for port in (11311, 11321, 8180):
+encoder = ROOT / "run/build-encoder/scorpio_base_encoder_node"
+if encoder.is_symlink() or not encoder.is_file() or not os.access(encoder, os.X_OK):
+    raise SystemExit("缺少本组编码器底盘程序，请先完成构建")
+if any(p.stat().st_mtime_ns > encoder.stat().st_mtime_ns
+       for p in Path("chassis/encoder").iterdir() if p.suffix in (".py", ".hpp")):
+    raise SystemExit("底盘源码已变更，请重新构建编码器程序")
+if Path("/opt/nxrobo/ScorpioMotorType.txt").read_text().strip() != "JZD":
+    raise SystemExit("底盘电机型号与本组编码器程序不符")
+package = Path(rospkg.RosPack().get_path("scorpio_web_teleop")).resolve()
+if package != Path.cwd() / "car_packages/scorpio_web_teleop":
+    raise SystemExit("硬件启动包来自其他工作空间")
+# Resolve includes, xacro, executable paths and actual merged parameters before
+# the chassis is powered. No ROS master or driver is started by this parser.
+config = roslaunch.config.load_config_default([str(package / "launch/driver_fusion.launch")], None)
+names = [n.namespace + n.name for n in config.nodes]
+for node in set(OWNERS.values()) | {"/ydlidar_lidar_publisher", "/rf2o_laser_odometry",
+                                   "/cmd_vel_to_ackermann_cmd_node"}:
+    if names.count(node) != 1:
+        raise SystemExit("硬件启动文件缺少唯一节点 " + node)
+for node in config.nodes:
+    if not roslib.packages.find_node(node.package, node.type):
+        raise SystemExit("未找到节点程序 " + node.package + "/" + node.type)
+for key, value in {"/scorpio_base_driver/hall_encoder": False,
+                   "/scorpio_base_driver/static_test": False, "/motor/angle_offset": 10,
+                   "/camera/realsense2_camera/publish_tf": False,
+                   "/rf2o_laser_odometry/publish_tf": False, "/team_ekf/publish_tf": False,
+                   "/ydlidar_lidar_publisher/partial_scan": False}.items():
+    actual = config.params[key].value
+    if type(actual) is not type(value) or actual != value:
+        raise SystemExit("硬件参数不符 " + key)
+for port in (11311, 11321, 11342, 8180):
     with socket.socket() as s:
         s.settimeout(0.3)
         if s.connect_ex(("127.0.0.1", port)) == 0:
@@ -48,7 +82,7 @@ for dev in Path("/dev").glob("video[0-9]*"):
 PY
 # The driver launch owns its local master. Stopping either half stops the
 # session. No automatic restart or automatic retry of a failed preflight.
-roslaunch -p 11321 scorpio_web_teleop driver_g6.launch &
+roslaunch -p 11321 scorpio_web_teleop driver_fusion.launch &
 drivers=$!
 nav=
 cleanup() {
@@ -62,12 +96,20 @@ trap 'exit 1' INT TERM
 timeout 28s python3 -B - <<'PYREADY'
 import time
 import rosgraph
+from fusion.live import OWNERS
 
 master = rosgraph.Master("/team_launch_check")
+expected = {**OWNERS, "/scan": "/ydlidar_lidar_publisher",
+            "/odom_rf2o": "/rf2o_laser_odometry",
+            "/ackermann_cmd": "/cmd_vel_to_ackermann_cmd_node"}
 while True:
     try:
-        pubs = dict(master.getSystemState()[0])
-        if all(len(pubs.get(t, [])) == 1 for t in ("/scan", "/odometry/filtered")):
+        pubs, subs, _ = map(dict, master.getSystemState())
+        if pubs.get("/cmd_vel") or any(set(pubs.get(t, ())) - {n} for t, n in expected.items()):
+            raise SystemExit("硬件启动时发现额外控制源或传感器发布者")
+        if (all(pubs.get(t) == [n] for t, n in expected.items())
+                and "/scorpio_base_driver" in subs.get("/ackermann_cmd", ())
+                and "/cmd_vel_to_ackermann_cmd_node" in subs.get("/cmd_vel", ())):
             break
     except OSError:
         pass

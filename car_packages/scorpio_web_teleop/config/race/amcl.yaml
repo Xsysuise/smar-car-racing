@@ -1,4 +1,4 @@
-# Only AMCL owns map -> odom. The existing EKF owns odom -> base_footprint.
+# Only AMCL owns map -> odom. race_fusion owns odom -> base_footprint.
 global_frame_id: map
 odom_frame_id: odom
 base_frame_id: base_footprint

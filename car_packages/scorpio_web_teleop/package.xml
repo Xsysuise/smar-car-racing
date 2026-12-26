@@ -15,6 +15,23 @@
   <exec_depend>rosgraph</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>
   <exec_depend>rospkg</exec_depend>
+  <!-- Hardware and fusion for the private team launch. -->
+  <exec_depend>scorpio_description</exec_depend>
+  <exec_depend>ydlidar_g2</exec_depend> <!-- laser geometry in the silver URDF -->
+  <exec_depend>camera_driver_transfer</exec_depend>
+  <exec_depend>realsense2_camera</exec_depend>
+  <exec_depend>rgbd_launch</exec_depend>
+  <exec_depend>roslaunch</exec_depend>
+  <exec_depend>roslib</exec_depend>
+  <exec_depend>scorpio_base</exec_depend>
+  <exec_depend>scorpio_bringup</exec_depend>
+  <exec_depend>ydlidar_ros_driver</exec_depend>
+  <exec_depend>rf2o_laser_odometry</exec_depend>
+  <exec_depend>robot_localization</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+  <exec_depend>tf2_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
   <!-- Runtime plugins for the team-only race_navigation.launch. -->
   <exec_depend>map_server</exec_depend>
   <exec_depend>amcl</exec_depend>

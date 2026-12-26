@@ -18,7 +18,11 @@ catkin_install_python(PROGRAMS
 )
 
 install(FILES scripts/guard_g6.py DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/scripts)
+install(PROGRAMS scripts/run_encoder.sh scripts/run_fusion.sh
+  DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
+)
 install(FILES launch/race_navigation.launch launch/g6_lidar.launch launch/driver_g6.launch
+  launch/driver_fusion.launch
   DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/launch
 )
 install(DIRECTORY config/race

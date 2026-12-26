@@ -1,7 +1,9 @@
 #include "delta.hpp"
+#include "ownership.hpp"
 #include <cassert>
 #include <cmath>
 #include <limits>
+#include <sstream>
 #include <vector>
 
 using scorpio_race::Encoder;
@@ -19,6 +21,35 @@ static void check(const Sample &s, int steps, double dt) {
 }
 
 int main() {
+    // Fake /proc/locks and stat entries. No serial descriptors are opened.
+    struct stat stm{}, can{};
+    stm.st_dev = makedev(0, 6);
+    stm.st_ino = 314;
+    can.st_dev = makedev(8, 0x1b);
+    can.st_ino = 100;
+    auto occupied = [&](const std::string &data) {
+        std::istringstream locks(data);
+        return scorpio_race::lock_present(locks, stm, can);
+    };
+    assert(!occupied(""));
+    assert(!occupied("1: POSIX ADVISORY WRITE 42 00:09:314 0 EOF\n"));
+    assert(occupied("2: POSIX ADVISORY WRITE 44 00:06:314 0 EOF\n"));
+    assert(occupied("3: POSIX ADVISORY WRITE 50 08:1b:100 0 EOF\n"));
+    std::istringstream failed;
+    failed.setstate(std::ios::badbit);
+    assert(scorpio_race::lock_present(failed, stm, can));
+    std::vector<unsigned char> status = {8, 5, 0x83, 0x43, 0, 0, 0, 0, 0, 0x4c, 0x4d};
+    assert(!scorpio_race::motor_fault(status.data(), status.size()));
+    status[8] = 4;
+    assert(scorpio_race::motor_fault(status.data(), status.size()));
+    assert(!scorpio_race::motor_fault(status.data(), 10));
+    status[7] = 1;
+    status[8] = 0;
+    status.insert(status.begin(), 11, 0);
+    assert(scorpio_race::motor_fault(status.data(), status.size()));
+    status[12] = 1;  // this is an odometer prefix, not a status
+    assert(!scorpio_race::motor_fault(status.data(), status.size()));
+
     Encoder counter;
     invalid(counter.read(65534, 1));
     check(counter.read(2, 1.1), -4, 0.1);

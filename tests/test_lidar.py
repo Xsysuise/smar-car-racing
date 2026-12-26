@@ -131,14 +131,19 @@ class LaunchProfiles(TestCase):
             proc = Path(tmp)
             device = proc / "ydlidar"
             device.symlink_to("/dev/null")
-            with self.assertRaises(RuntimeError):
-                check("http://127.0.0.1:11311", device, proc)
+            for invalid in (None, "http://127.0.0.1:11311", "http://localhost:11321/",
+                            "http://127.0.0.2:11321", team + "//", team + "/rpc",
+                            team + "?a", team + "#fragment", team + "@host/"):
+                with self.subTest(master=invalid), self.assertRaises(RuntimeError):
+                    check(invalid, device, proc)
             check(team, device, proc)
+            check(team + "/", device, proc)
             fds = proc / "17/fd"
             fds.mkdir(parents=True)
             (fds / "3").symlink_to("/dev/null")
-            with self.assertRaisesRegex(RuntimeError, "PID 17"):
-                check(team, device, proc)
+            for master in (team, team + "/"):
+                with self.assertRaisesRegex(RuntimeError, "PID 17"):
+                    check(master, device, proc)
 
     def test_default_and_explicit_profiles(self):
         import xml.etree.ElementTree as ET

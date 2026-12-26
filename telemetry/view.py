@@ -96,6 +96,8 @@ class Reader:
         self.ros, self.tf = ros, tf
         self.last_scan = self.odom = self.amcl = self.grid = None
         self.stamps = deque(maxlen=200)
+        self.require_fusion = False
+        self.fusion = None
         self.shared = None
         self.last_web = self.last_status = -math.inf
         self.planner_idle = False
@@ -141,7 +143,34 @@ class Reader:
             ),
         )
 
+    def fusion_status(self, msg):
+        try:
+            state = json.loads(msg.data)
+            if (msg._connection_header.get("callerid") == "/race_fusion" and isinstance(state, dict)
+                    and type(state.get("stamp")) in (int, float) and math.isfinite(state["stamp"])
+                    and isinstance(state.get("scan_issue"), str)):
+                self.fusion = (time.monotonic(), state)
+                return
+        except (AttributeError, ValueError, TypeError, OverflowError):
+            pass
+        self.fusion = None
+
+    def check_fusion(self, frame, now, wall):
+        recent = self.fusion
+        if (not recent or not 0 <= now - recent[0] <= 0.5
+                or not 0 <= wall - recent[1]["stamp"] <= 0.5 or recent[1].get("ready") is not True):
+            frame["localization_issue"] = "轮速与 IMU 融合状态不可用"
+            return
+        state = recent[1]
+        frame["fusion"] = state
+        if state.get("continuity") is not True:
+            frame["localization_issue"] = "轮速或 IMU 曾中断，需停稳后重建里程计并重新定位"
+        if state["scan_issue"] and not frame["scan_issue"]:
+            frame["scan_issue"] = state["scan_issue"]
+
     def odometry(self, msg):
+        if self.require_fusion and msg._connection_header.get("callerid") != "/race_fusion":
+            return
         p, twist = msg.pose.pose, msg.twist.twist
         if (
             msg.header.frame_id.strip("/") == "odom"
@@ -258,7 +287,7 @@ class Reader:
             self.turn - amcl[5] if amcl else 0.0,
         )
         hz = sum(t >= now - 3 for t in tuple(self.stamps)) / 3
-        return dict(
+        frame = dict(
             scan=points,
             amcl_age=round(amcl_age, 3),
             amcl_covariance=covariance,
@@ -282,6 +311,12 @@ class Reader:
             conflict=now < self.conflict_until,
             conflict_reason=self.conflict_reason if now < self.conflict_until else "",
         )
+        if self.require_fusion:
+            self.check_fusion(frame, now, wall)
+        guard = getattr(self, "localization_guard", None)
+        if guard and self.run.busy:
+            guard(frame)
+        return frame
 
 
 def odometry_ready(frame):
@@ -761,6 +796,10 @@ def open_ros(profile, allow_manual=False):
             ),
         )
     ]
+    if profile == "team":
+        from std_msgs.msg import String
+        reader.require_fusion = True
+        subs.append(rospy.Subscriber("/fusion/status", String, reader.fusion_status, queue_size=1))
     controls = Controller(reader, allow_manual, rospy.Publisher, Twist)
 
     if profile == "team" and controls.gate:

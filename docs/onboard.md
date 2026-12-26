@@ -17,7 +17,7 @@
 
 ## 车端部署
 
-代码位于车端本组仓库 `~/xsysuise_racing/repo`。工作区须已构建，见[部署说明](../README.md#独立部署)。仅安装监督服务使用下列命令。
+代码位于车端本组仓库 `~/xsysuise_racing/repo`。工作区须已构建，见[部署说明](../README.md#独立部署)。硬件会话需要先执行 `bash scripts/build_car.sh --encoder` 构建本组 JZD 底盘程序。仅安装监督服务使用下列命令。
 
 ```bash
 cd ~/xsysuise_racing/repo
@@ -30,6 +30,8 @@ bash scripts/onboard.sh status
 使用车上本地登录会话，拔掉网线不会结束它。当前未启用用户注销后驻留。不要在任务中注销车上最后一个会话。登录时只启动监督进程，重启后硬件须重新交接，任务须重新确认。
 
 ## 硬件和导航
+
+本组使用 `driver_fusion.launch`，不要叠加原厂底盘、旧 `driver_g6.launch`、第二套 EKF 或 GMapping。原始扫描继续供 RViz 与障碍物图层观察。AMCL 只订阅 `/fusion/scan`。轮速与 IMU 必须同时有效，雷达通过检查后可提供额外观测。断流后需停车核查，重建硬件会话并重新定位后才能重新评估自动任务。详见[测量与限制](../fusion/README.md)。
 
 车端本地操作员完成设备交接、现场停车和急停检查后才可启动硬件。**下面的预览也会给底盘通电**。不要与其他组驱动、8180 遥控或已运行的 ROS 主站同时启动。
 

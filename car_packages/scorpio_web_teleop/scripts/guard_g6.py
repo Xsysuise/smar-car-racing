@@ -8,7 +8,8 @@ from pathlib import Path
 
 
 def check(master, device, proc=Path("/proc")):
-    if master != "http://127.0.0.1:11321":
+    # roslaunch may append the root path when exporting the master's URI.
+    if master not in ("http://127.0.0.1:11321", "http://127.0.0.1:11321/"):
         raise RuntimeError("G6 只允许在本组 ROS 11321 启动")
     info = device.stat()
     if not stat.S_ISCHR(info.st_mode):

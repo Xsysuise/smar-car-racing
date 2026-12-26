@@ -1,4 +1,4 @@
-"""Causal conditioning shared by both offline Noetic EKFs. SI units only."""
+"""Causal conditioning shared by live and offline Noetic EKFs. SI units only."""
 
 import math
 import statistics

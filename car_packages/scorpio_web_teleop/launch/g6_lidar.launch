@@ -2,7 +2,7 @@
   <!-- No extra static TF. The robot description already fixes laser_frame.
        Baseline retains existing values. See docs/lidar.md before testing. -->
   <arg name="profile" default="baseline" doc="baseline, official, sdk_low or partial"/>
-  <group if="$(eval optenv('ROS_MASTER_URI', '') == 'http://127.0.0.1:11321')">
+  <group if="$(eval optenv('ROS_MASTER_URI', '') in ('http://127.0.0.1:11321', 'http://127.0.0.1:11321/'))">
     <node name="ydlidar_lidar_publisher" pkg="ydlidar_ros_driver" type="ydlidar_ros_driver_node"
           unless="$(eval arg('profile') == 'partial')"
           output="screen" respawn="false"

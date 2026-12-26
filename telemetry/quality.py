@@ -26,15 +26,48 @@ def planar_covariance(values):
 
 def map_issue(age, covariance, distance, turn):
     # AMCL need not update while stopped. Republished TF is not a new match.
-    if not 0 <= age <= 5.0 or distance > 0.10 or turn > 0.15:
+    if not (0 <= age <= 5.0 and 0 <= distance <= 0.10 and 0 <= turn <= 0.15):
         return "AMCL 未及时更新"
-    if covariance is None:
+    if (covariance is None or len(covariance) != 6
+            or not all(math.isfinite(value) for value in covariance)):
         return "AMCL 协方差无效"
     xx, xy, _, yy, _, aa = covariance
     major_variance = (xx + yy + math.hypot(xx - yy, 2 * xy)) / 2
     if major_variance > 0.10**2 or aa > 0.15**2:
         return "AMCL 位置或航向不确定度过高"
     return ""
+
+
+MATCH_MIN = 0.55
+
+
+class MatchWindow:
+    """Count distinct, time-aligned observations. Polling cannot produce evidence."""
+
+    def __init__(self, key):
+        self.key = key
+        self.stamp = None
+        self.score = None
+        self.misses = 0
+        self.since = None
+
+    def observe(self, now, stamp, score):
+        if stamp is not None and (self.stamp is None or stamp > self.stamp):
+            self.stamp, self.score = stamp, score
+            if score is not None and MATCH_MIN <= score <= 1.0:
+                self.misses = 0
+                self.since = None
+                return ""
+            self.misses += 1
+        elif self.since is None and stamp == self.stamp and stamp is not None:
+            return ""
+        if self.since is None:
+            self.since = now
+        # One transient TF/scan skew must not cancel a goal. Limit elapsed
+        # time too: missing transforms cannot defer a decision indefinitely.
+        if self.misses >= 3 or now - self.since >= 0.30:
+            return "激光与期末地图连续不吻合" if self.misses else "扫描时刻的地图位姿不可用"
+        return ""
 
 
 def axis_issue(covariance, leg):

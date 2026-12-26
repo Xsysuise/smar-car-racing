@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Team car only. No arguments inspect readiness. --preview starts isolated navigation.
+# Team car only. No arguments inspect readiness. --preview isolates planner output.
 set -eo pipefail
 umask 077
 case "$#:${1:-}" in
@@ -25,18 +25,20 @@ if [[ -n "$mode" ]]; then
     exec 9>"$TEAM_ROOT/run/navigation.lock"
     flock -n 9 || { echo "本组导航预览已占用" >&2; exit 1; }
 fi
-timeout 12s python3 -B - <<'PY'
+timeout 12s python3 -B - "$mode" <<'PY'
+import json
 import os
+import sys
 from hashlib import sha256
 from pathlib import Path
 import time
-from urllib.parse import urlsplit
 
 import rospkg
 from competition.check_map import YAML_HASH, PGM_HASH
+from fusion.live import OWNERS, STATUS
 from telemetry.agent import master_pid
 from telemetry.navigation import stopped
-from telemetry.view import CONVERTER, Reader, ready, stamp_age
+from telemetry.view import CONVERTER, DRIVER, Reader, ready, stamp_age
 
 uri = os.environ["ROS_MASTER_URI"]
 pid = master_pid(uri)
@@ -60,10 +62,29 @@ import rospy
 import tf2_ros
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan
+from std_msgs.msg import String
+
+expected = {**OWNERS, "/scan": "/ydlidar_lidar_publisher",
+            "/odom_rf2o": "/rf2o_laser_odometry", "/ackermann_cmd": CONVERTER}
+automatic = sys.argv[1] == "--onboard"
+last_fusion = -float("inf")
+
+def fusion_status(msg):
+    global last_fusion
+    try:
+        data = json.loads(msg.data)
+        valid = ((getattr(msg, "_connection_header", None) or {}).get("callerid") == OWNERS[STATUS]
+                 and isinstance(data, dict) and data.get("ready") is True
+                 and (not automatic or (data.get("continuity") is True and data.get("scan_issue") == ""))
+                 and type(data.get("stamp")) in (int, float)
+                 and 0 <= rospy.get_time() - data["stamp"] <= 0.4)
+    except (TypeError, ValueError, OverflowError):
+        valid = False
+    last_fusion = time.monotonic() if valid else -float("inf")
 
 def inspect_graph():
     code, _, actual = rospy.get_master().getUri()
-    if code != 1 or urlsplit(actual).port != 11321:
+    if code != 1 or actual not in (uri, uri + "/"):
         raise SystemExit("当前 master 并非本组 11321")
     if master_pid(uri) != pid or rospy.get_param("/use_sim_time", False):
         raise SystemExit("本组 master 已改变或正在使用仿真时钟")
@@ -80,14 +101,15 @@ def inspect_graph():
                   "/move_base/goal", "/move_base_simple/goal", "/xsysuise_racing/unused/simple_goal",
                   "/move_base/TebLocalPlannerROS/via_points", preview, planned):
         clashes.update(pub.get(topic, ()))
-    clashes.update(set(pub.get("/ackermann_cmd", ())) - {CONVERTER})
     clashes.update(sub.get(preview, ()))
     clashes.update(srv.get("/static_map", ()))
     if clashes:
         raise SystemExit("本组地图、导航或控制链存在冲突 " + ", ".join(sorted(clashes)))
-    for topic in ("/scan", "/odometry/filtered"):
-        if len(pub.get(topic, ())) != 1:
-            raise SystemExit(topic + " 需要唯一发布者")
+    for topic, node in expected.items():
+        if pub.get(topic) != [node]:
+            raise SystemExit(topic + " 需要唯一发布者 " + node)
+    if CONVERTER not in sub.get("/cmd_vel", ()) or DRIVER not in sub.get("/ackermann_cmd", ()):
+        raise SystemExit("底盘转向控制链不完整")
 
 rospy.init_node("race_preview_check", anonymous=True, disable_rosout=True)
 inspect_graph()
@@ -97,13 +119,15 @@ reader = Reader(rospy, tf)
 reader.tf_error = tf2_ros.TransformException
 scan = rospy.Subscriber("/scan", LaserScan, reader.scan, queue_size=1)
 odom = rospy.Subscriber("/odometry/filtered", Odometry, reader.odometry, queue_size=1)
+fusion = rospy.Subscriber(STATUS, String, fusion_status, queue_size=1)
 deadline = time.monotonic() + 4
 while time.monotonic() < deadline:
     time.sleep(0.08)
     if tf.can_transform("map", "odom", rospy.Time(0)):
         raise SystemExit("已存在 map 到 odom 的变换")
     frame = reader.snapshot()
-    if not (reader.seq >= 2 and ready(frame) and stopped(frame)):
+    if not (reader.seq >= 2 and ready(frame) and stopped(frame)
+            and time.monotonic() - last_fusion <= 0.4):
         continue
     body, stamp = reader.transform("odom", "base_footprint")
     laser, mount_stamp = reader.transform("base_footprint", "laser_frame")
@@ -112,10 +136,10 @@ while time.monotonic() < deadline:
             and stamp_age(stamp, now) <= 0.4
             and (mount_stamp == 0 or stamp_age(mount_stamp, now) <= 0.4)):
         inspect_graph()
-        print("本组地图、扫描、里程计、停车、TF 和控制源检查通过")
+        print("本组地图、扫描、编码器与 IMU 融合、停车、TF 和控制源检查通过")
         break
 else:
-    raise SystemExit("预检未通过，请检查有效 /scan、/odometry/filtered、停稳状态和 TF")
+    raise SystemExit("预检未通过，请检查 /scan、/fusion/status、/odometry/filtered、停稳状态和 TF")
 PY
 if [[ "$mode" == --preview ]]; then
     exec roslaunch --wait scorpio_web_teleop race_navigation.launch enable_drive:=false

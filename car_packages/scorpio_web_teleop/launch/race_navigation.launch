@@ -14,7 +14,8 @@
 
     <node pkg="amcl" type="amcl" name="amcl" required="true" output="screen">
       <rosparam command="load" file="$(arg config)/amcl.yaml"/>
-      <remap from="scan" to="/scan"/>
+      <!-- Keep rejected scans visible on /scan without updating AMCL. -->
+      <remap from="scan" to="/fusion/scan"/>
     </node>
 
     <node pkg="move_base" type="move_base" name="move_base" required="true" output="screen">

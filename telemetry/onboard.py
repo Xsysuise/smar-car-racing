@@ -256,6 +256,7 @@ def attach(server, closing, matcher):
         raise RuntimeError("拒绝非本组 ROS 或仿真时钟")
     loop = VehicleLoop(controls, autonomous=True)
     location = Relocation(reader, Amcl(reader), matcher)
+    reader.localization_guard = location.guard
     station = Station(loop, location, RUNTIME)
     loop.start()
     server.station = station

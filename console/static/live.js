@@ -483,9 +483,9 @@
     if (!state.autonomous) return;
     const online = vehicleFresh(), f = online ? state.sample : null, loc = f?.relocation;
     const t = state.task, queued = state.intervening, auto = state.mode === "auto";
-    const phase = {WAITING:"准备中",MATCHING:"匹配中",READY:"已匹配",FAILED:"失败"}[loc?.state];
+    const phase = {WAITING:"准备中",MATCHING:"匹配中",READY:"已匹配",OBSERVED:"已匹配 · 仅预览",FAILED:"失败"}[loc?.state];
     const show = phase && state.mode === "manual" && !state.armed &&
-      (loc.purpose === "current" || t.preparing);
+      (loc.purpose === "current" || t.preparing || loc.state === "OBSERVED");
     const locating = ["WAITING","MATCHING"].includes(loc?.state);
     const waiting = state.sample?.service === "waiting";
     const mode = !online ? (waiting ? "车端待命" : "车端状态未知") : state.mode === "stopping" ? "停车核验" :
@@ -496,7 +496,7 @@
     const total = plan?.routes[state.bay]?.length;
     const progress = [state.bay + " 库", Number.isInteger(t.index) && total && "路段 " + (t.index + 1) + "/" + total,
       Number.isFinite(t.elapsed) && Math.floor(t.elapsed) + " s", "断网续行"].filter(Boolean).join(" · ");
-    const location = show && [locating && risk || loc.detail, Number.isFinite(loc.score) && loc.state !== "FAILED" &&
+    const location = show && [locating && !loc.preview && risk || loc.detail, Number.isFinite(loc.score) && loc.state !== "FAILED" &&
       "吻合率 " + percent(loc.score) + " · " + loc.matches + "/3 帧",
       Number.isFinite(loc.remaining) && loc.state !== "FAILED" && "剩余 " + Math.ceil(loc.remaining) + " s"]
       .filter(Boolean).join(" · ");
@@ -537,11 +537,12 @@
     const ready = vehicleReady(), passed = Array.isArray(state.preflight) && state.preflight.length === 0;
     const label = {UNKNOWN:"状态未知",STARTING:"发车核验",IDLE:"待命",LOCALIZING:ready ? (passed ? "待确认发车" : "未放行") : "起点定位",BLOCKED:"未放行",STOPPING:"停车核验",ABORTED:"已取消",
       SCAN_HOLD:"停车等待扫描",UNCONFIRMED:"核查停车",FAILED:"失败",FINISHED:"已完成"}[t.state] || "执行中";
-    flag("taskFlag",label,["UNKNOWN","SCAN_HOLD","UNCONFIRMED","BLOCKED","FAILED"].includes(t.state) ||
+    const previewMatch = vehicleFresh() && !state.armed && !driving && state.sample?.relocation?.state === "OBSERVED";
+    flag("taskFlag",previewMatch ? "预览定位成功" : label,["UNKNOWN","SCAN_HOLD","UNCONFIRMED","BLOCKED","FAILED"].includes(t.state) ||
       (t.preparing && ready && !passed) ? "warn" : t.active ? "good" : "");
     const retry = retryLocalization();
     const loc = state.sample?.relocation;
-    details("taskDetail",state.autonomous && t.preparing ?
+    details("taskDetail",previewMatch ? loc.detail : state.autonomous && t.preparing ?
       (state.intervening ? "等待车端起点定位" : retry ? loc?.detail || t.detail : !ready ? "等待车端起点匹配，保持车辆静止" :
       !passed ? state.preflight?.join(" · ") || "等待车端预检" : "车端预检通过，请核对起点和车头方向") :
       t.state==="LOCALIZING" ? (retry ? "定位已结束，请重新定位并核对起点" :
@@ -555,6 +556,7 @@
       if (!vehicleFresh()) text("begin","等待车端");
       else if (!state.canControl) text("begin","仅观察");
       else if (t.preparing && !retry && !ready) text("begin","车端定位中");
+      else if (previewMatch) text("begin","重新定位起点");
       else if (t.preparing && !retry && !passed) text("begin","等待预检通过");
       $("begin").disabled ||= !canIntervene() || (t.preparing && !retry && (!ready || !passed));
     }

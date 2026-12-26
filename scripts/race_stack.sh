@@ -116,6 +116,8 @@ def inspect_graph():
         print("本组地图、导航或控制链存在冲突 " + ", ".join(sorted(clashes)))
         raise SystemExit(65)
     for topic, node in expected.items():
+        if preview_only and topic == "/odom_rf2o" and not pub.get(topic):
+            continue
         if pub.get(topic) != [node]:
             print(topic + " 需要唯一发布者 " + node)
             raise SystemExit(65 if pub.get(topic) or topic not in ("/scan", "/odom_rf2o") else 1)

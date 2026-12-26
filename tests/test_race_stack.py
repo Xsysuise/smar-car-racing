@@ -32,6 +32,11 @@ class RaceStack(unittest.TestCase):
             {"map_server", "amcl", "move_base"},
         )
         self.assertFalse(launch.findall(".//include"))
+        amcl = group.find("node[@name='amcl']")
+        rules = {r.get("to"): r for r in amcl.findall("remap[@from='scan']")}
+        self.assertEqual(set(rules), {"/scan", "/fusion/scan"})
+        self.assertEqual(rules["/scan"].get("unless"), "$(arg enable_drive)")
+        self.assertEqual(rules["/fusion/scan"].get("if"), "$(arg enable_drive)")
         planner = group.find("node[@name='move_base']")
         route = planner.find("remap[@from='/cmd_vel']")
         self.assertEqual(route.get("unless"), "$(arg enable_drive)")

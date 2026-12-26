@@ -14,8 +14,10 @@
 
     <node pkg="amcl" type="amcl" name="amcl" required="true" output="screen">
       <rosparam command="load" file="$(arg config)/amcl.yaml"/>
-      <!-- Keep rejected scans visible on /scan without updating AMCL. -->
-      <remap from="scan" to="/fusion/scan"/>
+      <!-- The isolated preview has no path from the planner to the chassis.
+           The drive-capable graph always uses the qualified scan stream. -->
+      <remap from="scan" to="/scan" unless="$(arg enable_drive)"/>
+      <remap from="scan" to="/fusion/scan" if="$(arg enable_drive)"/>
     </node>
 
     <node pkg="move_base" type="move_base" name="move_base" required="true" output="screen">

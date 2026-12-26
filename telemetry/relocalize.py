@@ -5,6 +5,7 @@ import threading
 import time
 
 from competition import course
+from .matching import partial_g6
 from .navigation import GRID, at_start, stopped
 from .quality import MATCH_MIN, MatchWindow
 from .view import pose, ready
@@ -22,28 +23,42 @@ class Amcl:
         self.message = PoseWithCovarianceStamped
         self.update = self.ros.ServiceProxy("/request_nomotion_update", Empty)
 
-    def check(self):
+    def check(self, *, preview=False):
+        """Detect mode only on an explicit probe. Every later check pins it."""
         code, _, graph = self.ros.get_master().getSystemState()
         pubs, subs, services = map(dict, graph)
+        isolated = "/xsysuise_racing/preview/cmd_vel"
+        direct = "/xsysuise_racing/planner/cmd_vel"
+        team = getattr(self.reader, "require_fusion", False) is True
+        observing = team and bool(pubs.get(isolated))
         if (code != 1 or set(pubs.get("/initialpose", ())) - {self.ros.get_name()}
                 or set(subs.get("/initialpose", ())) != {"/amcl"}
                 or set(pubs.get("/amcl_pose", ())) != {"/amcl"}
                 or set(services.get("/request_nomotion_update", ())) != {"/amcl"}
                 or set(pubs.get("/map", ())) != {"/map_server"}
-                or (getattr(self.reader, "require_fusion", False) is True and (
+                or (preview is not None and observing != preview)
+                or (team and (
                     pubs.get("/fusion/scan") != ["/race_fusion"]
-                    or "/amcl" not in subs.get("/fusion/scan", ())))
+                    or pubs.get("/scan") != ["/ydlidar_lidar_publisher"]
+                    or pubs.get("/odometry/filtered") != ["/race_fusion"]
+                    or pubs.get("/fusion/status") != ["/race_fusion"]
+                    or "/amcl" not in subs.get("/map", ())
+                    or ("/amcl" in subs.get("/scan", ())) != observing
+                    or ("/amcl" in subs.get("/fusion/scan", ())) == observing))
+                or (observing and (pubs.get(isolated) != ["/move_base"] or subs.get(isolated)
+                                   or pubs.get(direct) or pubs.get("/cmd_vel")))
                 or any(len(pubs.get(t, ())) != 1 for t in ("/odometry/filtered", "/scan"))):
             raise ValueError("车端定位节点或传感器来源不唯一")
+        return observing
 
-    def seed(self, pose, commit):
-        self.check()
+    def seed(self, pose, commit, *, preview=False):
+        self.check(preview=preview)
         pub = self.ros.Publisher("/initialpose", self.message, queue_size=1, latch=False)
         try:
             until = time.monotonic() + 0.6
             while pub.get_num_connections() != 1 and time.monotonic() < until:
                 time.sleep(0.02)
-            self.check()
+            self.check(preview=preview)
             if pub.get_num_connections() != 1:
                 raise ValueError("AMCL 未连接到初始位姿")
             msg = self.message()
@@ -163,7 +178,7 @@ class Relocation:
     def cancel(self, reason="已取消车端定位"):
         with self.lock:
             self.generation += 1
-            if self.result["state"] in ("WAITING", "MATCHING", "READY"):
+            if self.result["state"] in ("WAITING", "MATCHING", "READY", "OBSERVED"):
                 self.result = dict(self.result, state="FAILED", detail=reason)
 
     def consume(self):
@@ -199,17 +214,37 @@ class Relocation:
     def _valid(self, generation):
         return generation == self.generation and self.clock() < self.deadline
 
-    def _still(self, frame):
+    def _still(self, frame, *, preview=False, new_origin=False):
         r = self.reader
-        return (not r.run.busy and not r.run.unconfirmed and r.planner_idle
-                and 0 <= self.clock() - r.last_status <= 0.5
+        idle = r.planner_idle and 0 <= self.clock() - r.last_status <= 0.5
+        if preview:
+            # move_base may be waiting for its first map transform. Its output
+            # has already been verified isolated; never ignore a stale goal.
+            idle = idle or (r.last_status == -math.inf and not r.active_goal)
+            fusion = frame.get("fusion") or {}
+            if (frame.get("preview", True) is not True or fusion.get("ready") is not True
+                    or fusion.get("stationary") is not True
+                    or (fusion.get("continuity") is not True and
+                        not (new_origin and fusion.get("continuity") is False))):
+                return False
+            scan = frame.get("scan")
+            if frame.get("scan_issue"):
+                if (not partial_g6(scan) or frame["scan_issue"] != scan["issue"]
+                        or fusion.get("scan_issue") != "G6 单圈降级观测，禁止参与融合"
+                        or not r.last_scan or r.last_scan[0].frame_id.strip("/") != "laser_frame"):
+                    return False
+                # Keep the raw issue on the actual frame, matcher and all gates.
+                frame = dict(frame, scan_issue="")
+        return (not r.run.busy and not r.run.unconfirmed and idle
                 and frame.get("grid") == GRID and ready(frame)
                 and frame["odom_age"] <= 0.25 and stopped(frame))
 
     def launch_issue(self, frame):
+        result = self.status()
+        if result.get("preview") or frame.get("preview"):
+            return "仅供观测定位，禁止发车"
         if self.matcher is None:
             return "车端地图原件校验失败"
-        result = self.status()
         if result["state"] != "READY" or result["purpose"] != "start":
             return "请先完成车端起点定位"
         if (not self._still(frame) or not at_start(frame.get("mapped"))
@@ -230,11 +265,24 @@ class Relocation:
     def _match(self, generation, purpose):
         since = None
         r = self.reader
+        preview = (getattr(r, "require_fusion", False) is True
+                   and self.amcl.check(preview=None) is True)
+        # An operator-confirmed start seed in isolation uses no past odometry.
+        # Still require current stationary EKF, fresh scans, TF and AMCL covariance.
+        new_origin = preview and purpose == "start"
+        def still(frame):
+            return self._still(frame, preview=preview, new_origin=new_origin)
+
+        if preview:
+            with self.lock:
+                if not self._valid(generation):
+                    return
+                self.result.update(preview=True)
         while self._valid(generation):
             frame = r.snapshot()
             if r.run.unconfirmed:
                 raise ValueError("停车未确认，禁止重定位")
-            if not self._still(frame):
+            if not still(frame):
                 since = None
             elif since is None:
                 since = self.clock()
@@ -252,19 +300,22 @@ class Relocation:
 
         def commit(publish):
             with self.lock:
-                if not self._valid(generation) or not self._still(r.snapshot()):
+                if not self._valid(generation) or not still(r.snapshot()):
                     raise ValueError("定位条件已变化")
                 self.result.update(state="MATCHING", detail="正在核对激光、地图和 AMCL")
                 return publish()
 
-        stamp = self.amcl.seed(seed, commit)
+        if preview and partial_g6(frame.get("scan")):
+            if r.ros.get_param("/ydlidar_lidar_publisher/partial_scan", False) is not True:
+                raise ValueError("未核实 G6 单圈扫描来源")
+        stamp = (self.amcl.seed(seed, commit, preview=True) if preview else self.amcl.seed(seed, commit))
         hits = 0
         last_seq, last_scan_stamp = -1, stamp
         while self._valid(generation):
             self.amcl.update()
             time.sleep(0.16)
             frame = r.snapshot()
-            if not self._still(frame):
+            if not still(frame):
                 raise ValueError("车辆状态或扫描已变化，定位中止")
             a, scan = r.amcl, r.last_scan
             if not a or not scan or not a[2] or a[0].stamp.to_sec() <= stamp:
@@ -276,19 +327,28 @@ class Relocation:
                 continue
             stamp, last_seq, last_scan_stamp = a[0].stamp.to_sec(), seq, scan_stamp
             estimate, prior = course.Pose(*a[2]), course.Pose(*seed)
-            score = self.matcher.score(a[2], frame["scan"])
-            ok = (not frame["localization_issue"] and MATCH_MIN <= score <= 1.0
+            score = (self.matcher.score(a[2], frame["scan"], preview=True) if preview
+                     else self.matcher.score(a[2], frame["scan"]))
+            issue = frame["localization_issue"]
+            if new_origin and frame["fusion"]["continuity"] is False:
+                issue = frame.get("amcl_issue", issue)
+            ok = (not issue and MATCH_MIN <= score <= 1.0
                   and 0 <= frame["pose_age"] <= 0.5 and 0 <= frame["amcl_age"] <= 2.0
                   and estimate.distance(prior) <= 0.55 and estimate.error(prior) <= 0.55
                   and (purpose != "start" or at_start(a[2])))
             hits = hits + 1 if ok else 0
             if hits >= 3:
-                self.amcl.check()
+                self.amcl.check(preview=preview)
+                if preview and not still(r.snapshot()):
+                    raise ValueError("观测定位条件已变化")
             with self.lock:
                 if not self._valid(generation):
                     return
                 self.result.update(score=round(score, 3), matches=hits)
                 if hits >= 3:
+                    if preview:
+                        self.result.update(state="OBSERVED", preview=True, detail="静止预览匹配完成，禁止发车")
+                        return
                     self.deadline = self.clock() + 15
                     self.result.update(state="READY", detail="车端已连续三帧匹配")
                     break

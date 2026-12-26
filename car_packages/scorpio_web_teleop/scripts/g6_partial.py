@@ -174,7 +174,8 @@ def query(port, command, size, kind=4):
 
 
 def start(port, ros, rotation_setting=1040):
-    check_setting(rotation_setting)
+    if rotation_setting != "auto":
+        check_setting(rotation_setting)
     port.dtr = False
     port.write(b"\xa5\x65")
     time.sleep(0.2)
@@ -184,9 +185,16 @@ def start(port, ros, rotation_setting=1040):
     if query(port, 0xD1, 1) != b"\x06" or query(port, 0x93, 4) != bytes(4):
         raise RuntimeError("Expected D1=06 and zero angle offset")
     actual = int.from_bytes(query(port, 0x0D, 4), "little")
-    if actual != rotation_setting:
+    if rotation_setting == "auto":
+        if actual not in WINDOWS:
+            raise RuntimeError(f"Unsupported G6 rotation readback {actual}. No rate change attempted.")
+    elif actual != rotation_setting:
         raise RuntimeError(f"Expected G6 rotation setting {rotation_setting}, got {actual}")
     status = query(port, 0x92, 3, 6)
+    # The SDK aborts on 02. This G6 has also reported 11/20 during stop/start.
+    # Keep these flagged for observation only, reject unknown or fault replies.
+    if status[0] not in (0, 1, 0x11, 0x20) or status[1:] != bytes(2):
+        raise RuntimeError(f"G6 hardware error {status.hex()}")
     ros.logwarn(
         "G6 observation only. Setting %d. Health %s. Missing sectors are invalid.",
         actual, status.hex(),
@@ -196,6 +204,7 @@ def start(port, ros, rotation_setting=1040):
     if header[:2] != b"\xa5\x5a" or header[6:] != b"\x81":
         raise RuntimeError("G6 scan start failed")
     port.timeout = 0.04
+    return actual
 
 
 def points(echoes):
@@ -269,7 +278,9 @@ def main():
         raise RuntimeError("Explicit observation mode required")
     if any(name in topics for name, _ in rospy.get_published_topics()):
         raise RuntimeError("G6 scan or cloud already has a publisher")
-    setting = check_setting(rospy.get_param("~rotation_setting", 1040))
+    setting = rospy.get_param("~rotation_setting", 1040)
+    if setting != "auto":
+        check_setting(setting)
     scan = LaserScan()
     scan.header.frame_id = "laser_frame"
     scan.angle_min, scan.angle_max = -math.pi, math.pi
@@ -280,7 +291,7 @@ def main():
     ) as port:
         fcntl.ioctl(port.fileno(), termios.TIOCEXCL)
         try:
-            start(port, rospy, setting)
+            setting = start(port, rospy, setting)
             pub = rospy.Publisher("/scan", LaserScan, queue_size=1)
             cloud = rospy.Publisher("/g6/echoes", PointCloud2, queue_size=1)
 

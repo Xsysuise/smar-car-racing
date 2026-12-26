@@ -8,6 +8,19 @@ import yaml
 from PIL import Image
 
 from competition import check_map
+from .lidar import g6_issue
+
+
+def partial_g6(scan):
+    """Only the driver's actual full-angle single-turn grid, with holes intact."""
+    if not isinstance(scan, dict) or scan.get("issue") != g6_issue(0.1, 0, 1818):
+        return False
+    mm = scan.get("mm")
+    angle, step = scan.get("angle"), scan.get("step")
+    return (isinstance(mm, (list, tuple)) and len(mm) == 1818
+            and _finite((angle, step)) and abs(angle + math.pi) < 1e-5
+            and abs(step * 1817 - math.tau) < 1e-5
+            and any(d == 0 for d in mm))
 
 
 def _verified(path, digest):
@@ -57,9 +70,9 @@ class RaceMatcher:
             return row * self.width + col
         return None
 
-    def score(self, pose, scan):
+    def score(self, pose, scan, *, preview=False):
         """Fraction of sampled endpoints near a wall. Off-map hits count as misses."""
-        if not isinstance(scan, dict) or scan.get("issue"):
+        if not isinstance(scan, dict) or (scan.get("issue") and not (preview and partial_g6(scan))):
             return 0.0
         try:
             mount, mm = scan["mount"], scan["mm"]
@@ -76,10 +89,11 @@ class RaceMatcher:
             if cell is None or not self.free[cell]:
                 return 0.0
             indices = []
+            near, far = (150, 6000) if preview else (80, 8000)
             for i, d in enumerate(mm):
                 if type(d) is not int or not 0 <= d <= 100000:
                     return 0.0
-                if 80 < d < 8000:
+                if near < d < far:
                     indices.append(i)
             if len(indices) < 40:
                 return 0.0

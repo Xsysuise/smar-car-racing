@@ -56,6 +56,9 @@ class Task:
             if f.get("conflict") or f.get("unconfirmed"):
                 errors.insert(0, f.get("conflict_reason") or "车端控制权或停车状态未确认")
             loc = f.get("relocation") or {}
+            if loc.get("preview") is True or f.get("preview") is True:
+                if not any("预览" in str(issue) for issue in errors):
+                    errors.insert(0, "当前为隔离预览，匹配结果不可发车")
             if live.pending or live.awaiting or loc.get("purpose") != "start" or loc.get("state") != "READY":
                 errors.insert(0, "等待车端确认起点定位")
             return errors
@@ -170,6 +173,11 @@ class Task:
             # Recover only the opportunity to confirm, never a launch command.
             loc = frame.get("relocation") or {}
             start = loc.get("purpose") == "start"
+            if start and loc.get("state") == "OBSERVED" and loc.get("preview") is True:
+                self.key = self.owner = None
+                self.sent = False
+                self.status = dict(state="IDLE", detail=loc.get("detail") or "起点预览定位已完成")
+                return
             if start and loc.get("state") in ("WAITING", "MATCHING", "READY"):
                 self.key = self.owner = None
                 self.sent = False

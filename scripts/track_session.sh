@@ -9,6 +9,8 @@ case "$#:${1:-}:${2:-}" in
     *) echo "需要现场交接。底盘会通电。用法 track_session.sh --hardware-handover --preview|--onboard" >&2; exit 2 ;;
 esac
 mode=$2
+preview_arg=preview:=false
+if [[ "$mode" == --preview ]]; then preview_arg=preview:=true; fi
 set --
 source scripts/team_env.bash
 [[ "$ROS_MASTER_URI" == http://127.0.0.1:11321 && "$ROS_HOSTNAME" == 127.0.0.1 ]]
@@ -25,7 +27,7 @@ flock -n 8 || exit 1
 degraded="$TEAM_ROOT/run/navigation-degraded"
 retry="$TEAM_ROOT/run/retry-navigation"
 rm -f -- "$degraded" "$retry"
-python3 -B - "$mode" <<'PY'
+python3 -B - "$mode" "$preview_arg" <<'PY'
 import os, socket, sys
 from pathlib import Path
 import roslaunch
@@ -56,20 +58,27 @@ if package != Path.cwd() / "car_packages/scorpio_web_teleop":
     raise SystemExit("硬件启动包来自其他工作空间")
 # Resolve includes, xacro, executable paths and actual merged parameters before
 # the chassis is powered. No ROS master or driver is started by this parser.
-config = roslaunch.config.load_config_default([str(package / "launch/driver_fusion.launch")], None)
+launch = str(package / "launch/driver_fusion.launch")
+config = roslaunch.config.load_config_default([(launch, [sys.argv[2]])], None)
 names = [n.namespace + n.name for n in config.nodes]
 for node in set(OWNERS.values()) | {"/ydlidar_lidar_publisher", "/rf2o_laser_odometry",
                                    "/cmd_vel_to_ackermann_cmd_node"}:
     if names.count(node) != 1:
         raise SystemExit("硬件启动文件缺少唯一节点 " + node)
 for node in config.nodes:
+    if node.namespace + node.name == "/ydlidar_lidar_publisher":
+        identity = (("scorpio_web_teleop", "g6_partial.py") if preview else
+                    ("ydlidar_ros_driver", "ydlidar_ros_driver_node"))
+        if (node.package, node.type) != identity or node.respawn or node.required:
+            raise SystemExit("G6 驱动与当前会话不符")
     if not roslib.packages.find_node(node.package, node.type):
         raise SystemExit("未找到节点程序 " + node.package + "/" + node.type)
 for key, value in {"/scorpio_base_driver/hall_encoder": False,
                    "/scorpio_base_driver/static_test": False, "/motor/angle_offset": 10,
                    "/camera/realsense2_camera/publish_tf": False,
                    "/rf2o_laser_odometry/publish_tf": False, "/team_ekf/publish_tf": False,
-                   "/ydlidar_lidar_publisher/partial_scan": False}.items():
+                   "/ydlidar_lidar_publisher/partial_scan": preview,
+                   **({"/ydlidar_lidar_publisher/rotation_setting": "auto"} if preview else {})}.items():
     actual = config.params[key].value
     if type(actual) is not type(value) or actual != value:
         raise SystemExit("硬件参数不符 " + key)
@@ -90,7 +99,7 @@ for dev in Path("/dev").glob("video[0-9]*"):
 PY
 # The driver launch owns its local master. Navigation is optional only in
 # isolated preview. Never respawn a driver or retry a failed launch here.
-roslaunch -p 11321 scorpio_web_teleop driver_fusion.launch &
+roslaunch -p 11321 scorpio_web_teleop driver_fusion.launch "$preview_arg" &
 drivers=$!
 nav=
 cleanup() {

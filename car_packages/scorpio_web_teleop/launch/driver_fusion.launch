@@ -1,4 +1,5 @@
 <launch>
+  <arg name="preview" default="false"/>
   <!-- Only track_session.sh starts this tree after hardware handover. The
        OEM driver_bringup would duplicate the base driver and odom TF. -->
   <group if="$(eval optenv('ROS_MASTER_URI', '') in ('http://127.0.0.1:11321', 'http://127.0.0.1:11321/') and optenv('ROS_HOSTNAME', '') == '127.0.0.1')">
@@ -7,9 +8,17 @@
       <arg name="dp_rgist" value="true"/>
     </include>
     <param name="/camera/realsense2_camera/publish_tf" type="bool" value="false"/>
-    <include file="$(find scorpio_web_teleop)/launch/g6_lidar.launch">
+    <include unless="$(arg preview)" file="$(find scorpio_web_teleop)/launch/g6_lidar.launch">
       <arg name="profile" value="baseline"/>
     </include>
+    <group if="$(arg preview)">
+      <!-- One non-required observation driver. Unsupported firmware or
+           readback closes the port without falling back to the writing SDK. -->
+      <include file="$(find scorpio_web_teleop)/launch/g6_lidar.launch">
+        <arg name="profile" value="partial"/>
+      </include>
+      <param name="/ydlidar_lidar_publisher/rotation_setting" type="string" value="auto"/>
+    </group>
 
     <rosparam command="load" file="$(find scorpio_base)/cfg/device_config.yaml"/>
     <node pkg="scorpio_web_teleop" type="run_encoder.sh" name="scorpio_base_driver"

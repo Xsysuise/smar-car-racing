@@ -295,6 +295,7 @@ class Reader:
             scan=points,
             amcl_age=round(amcl_age, 3),
             amcl_covariance=covariance,
+            amcl_issue=issue,
             localization_issue=issue,
             front_clear=corridor_clear(points, 1) if sa <= 0.75 else None,
             rear_clear=corridor_clear(points, -1) if sa <= 0.75 else None,

@@ -3,8 +3,8 @@
 set -eo pipefail
 umask 077
 case "$#:${1:-}" in
-    0:|1:--preview) ;;
-    *) echo "Usage: bash scripts/race_stack.sh [--preview]" >&2; exit 2 ;;
+    0:|1:--preview|1:--onboard) ;;
+    *) echo "Usage: bash scripts/race_stack.sh [--preview|--onboard]" >&2; exit 2 ;;
 esac
 mode=${1:-}
 set --
@@ -13,7 +13,15 @@ cd "$(dirname "$0")/.."
     { echo "请在车端本组独立仓库执行" >&2; exit 2; }
 source scripts/team_env.bash
 [[ "$ROS_MASTER_URI" == http://127.0.0.1:11321 && "$ROS_HOSTNAME" == 127.0.0.1 ]] || exit 2
-if [[ "$mode" == --preview ]]; then
+if [[ "$mode" == --onboard ]]; then
+    systemctl --user is-active --quiet xsysuise-onboard.service
+    python3 -B - <<'PY'
+from competition.course import CALIBRATED
+if not CALIBRATED:
+    raise SystemExit("赛道标定待实车复核，不能接入自主速度通道")
+PY
+fi
+if [[ -n "$mode" ]]; then
     exec 9>"$TEAM_ROOT/run/navigation.lock"
     flock -n 9 || { echo "本组导航预览已占用" >&2; exit 1; }
 fi
@@ -111,4 +119,6 @@ else:
 PY
 if [[ "$mode" == --preview ]]; then
     exec roslaunch --wait scorpio_web_teleop race_navigation.launch enable_drive:=false
+elif [[ "$mode" == --onboard ]]; then
+    exec roslaunch --wait scorpio_web_teleop race_navigation.launch enable_drive:=true
 fi

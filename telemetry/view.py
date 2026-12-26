@@ -70,14 +70,15 @@ class Manual:
         self.publish, self.clock = publish, clock
         self.until = 0
         self.active = False
+        self.authorized = lambda: True
 
-    def update(self, key="", safe=False, linear=0.10, angular=0.24):
+    def update(self, key="", safe=False, linear=0.10, angular=0.24, *, received=None):
         with self.lock:
-            if key in KEYS and safe:
+            if key in KEYS and safe and self.authorized():
                 linear, angular = speeds(linear, angular)
                 direction, steer = KEYS[key]
                 self.active = True
-                self.until = self.clock() + 0.29
+                self.until = (self.clock() if received is None else received) + 0.29
                 self.publish(linear * direction, angular * steer * direction)
             elif self.active:
                 self.publish(0.0, 0.0)
@@ -426,6 +427,7 @@ class Controller:
         self.pending = self.stationary_since = None
         self.locked_at = 0
         self.request = None
+        self.autonomous = False
         reader.run.check_sensors = self.check_sensors
         self.assessment = None
         self.gate = (
@@ -580,23 +582,38 @@ class Controller:
             )
         frame["exclusive"] = False
 
+    def observe(self, intervention=""):
+        """Read a resident run without driving the state machine from SSH."""
+        frame = self.sample(False)
+        frame.update(mission=self.reader.run.status.copy(), connected=False,
+                     driving=self.drive.active, intervention=intervention)
+        self.review_stop(frame, {}, False, True, time.monotonic())
+        return frame
+
     def poll(self):
         """Advance using fresh vehicle data, never resubmit a previous manual key."""
         r = self.reader
-        if not r.run.busy and not self.drive.active:
+        manual = self.drive.active or (self.autonomous and self.armed)
+        review = self.autonomous and r.run.unconfirmed
+        if not r.run.busy and not manual and not review:
             return
         frame = self.sample(False)
         now = time.monotonic()
-        if self.drive.active and (now - self.last >= 0.28 or not manual_ready(frame)):
+        if manual and (now - self.last >= 0.28 or not manual_ready(frame)):
             self.release()
             self.interrupted = True
+        if review:
+            self.review_stop(frame, {}, False, True, now)
         if r.run.busy:
+            # Only the resident local timer can extend a running autonomous
+            # grant. SSH observations never extend it or refresh manual keys.
+            local = self.autonomous and r.run.authorized(r.run.key)
             r.run.step(
                 self.request, frame, r.travel,
                 self.enabled and bool(self.request)
-                and now - self.last < 0.45
+                and (local if self.autonomous else now - self.last < 0.45)
                 and ready(frame, running=r.run.mission is not None),
-                received=self.last,
+                received=now if local else self.last,
             )
             self.reconcile()
 
@@ -623,7 +640,11 @@ class Controller:
         )
         now = time.monotonic()
         received = now if received is None else received
-        fresh = 0 <= received - self.last < 0.28 and 0 <= now - received < 0.28
+        initial = self.autonomous and (
+            (request and r.run.authorized(request.get("id")))
+            or (manual and cmd.get("key") == "")
+        )
+        fresh = (initial or 0 <= received - self.last < 0.28) and 0 <= now - received < 0.28
         self.last = received
         self.request = request if cmd.get("manual") is False and cmd.get("ackStop") is None else None
         if manual and (not fresh or self.interrupted):
@@ -665,7 +686,12 @@ class Controller:
                     connected,
                     cmd.get("linear", 0.10),
                     cmd.get("angular", 0.24),
+                    received=received if self.autonomous else None,
                 )
+                if self.autonomous and cmd.get("key") in KEYS and not self.drive.active:
+                    self.release()
+                    connected = False
+                    frame.update(conflict=True, conflict_reason="手动授权已过期，请松键后重新接管")
             except SERVICE_ERRORS:
                 self.release()
                 connected = False
@@ -681,7 +707,7 @@ class Controller:
         return frame
 
 
-def main(profile, allow_manual=False):
+def open_ros(profile, allow_manual=False):
     root = Path.home() / "xsysuise_racing/run/view"
     root.mkdir(parents=True, exist_ok=True)
     uri = "http://127.0.0.1:" + str(PROFILES[profile])
@@ -695,7 +721,7 @@ def main(profile, allow_manual=False):
         os.environ.pop(name, None)
     owner = master_pid(uri)
     if not owner:
-        return
+        raise RuntimeError("无法连接 ROS master " + uri)
     import rospy
     import tf2_ros
     from actionlib_msgs.msg import GoalStatusArray
@@ -741,6 +767,13 @@ def main(profile, allow_manual=False):
         subs.append(rospy.Subscriber(
             PLANNER_INPUT, Twist, controls.gate.receive, queue_size=1, tcp_nodelay=True,
         ))
+    return rospy, uri, owner, reader, controls, listener, subs
+
+
+def main(profile, allow_manual=False):
+    if profile == "team" and allow_manual:
+        raise SystemExit("请使用 telemetry.onboard client，不允许第二个本组控制器")
+    rospy, uri, owner, reader, controls, listener, subs = open_ros(profile, allow_manual)
     runtime = VehicleLoop(controls)
     runtime.start()
     check = 0

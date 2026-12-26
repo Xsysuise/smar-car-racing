@@ -1,0 +1,160 @@
+"""No ROS master, serial devices or real motion. Verify the vehicle socket and AMCL boundary."""
+
+import json
+from pathlib import Path
+import socket
+from tempfile import TemporaryDirectory
+import threading
+import time
+from types import SimpleNamespace as Obj
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from competition import course
+from telemetry.navigation import Run
+from telemetry.onboard import IDLE, STOP, Server, Handler, Station, operation
+from telemetry.relocalize import Relocation
+from telemetry.runtime import VehicleLoop
+from telemetry.view import Controller
+from test_vehicle_runtime import observations
+
+
+class Onboard(TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)
+        self.run = Run(Mock())
+        self.reader = Obj(run=self.run, shared=None, travel=0)
+        self.c = Controller(self.reader, True, Mock(), lambda: Obj(linear=Obj(), angular=Obj()))
+        self.c.sample = lambda refresh: observations()
+        self.loop = VehicleLoop(self.c, autonomous=True)
+        self.location = Mock()
+        self.location.status.return_value = dict(state="IDLE")
+        self.location.launch_issue.return_value = "未定位"
+        self.station = Station(self.loop, self.location, self.directory)
+        self.loop.start()
+        self.addCleanup(self.loop.close)
+
+    def test_socket_observe_reconnect_and_manual_release(self):
+        path = str(self.directory / "test.sock")
+        server = Server(path, Handler)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+        self.addCleanup(server.shutdown)
+
+        def connect():
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(0.8)
+            sock.connect(path)
+            self.addCleanup(sock.close)
+            return sock
+
+        def send(sock, cmd):
+            sock.sendall(json.dumps(cmd).encode() + b"\n")
+            return json.loads(sock.recv(65536))
+
+        waiting = connect()
+        self.assertEqual(send(waiting, IDLE)["service"], "waiting")
+        server.station = self.station
+        a, b = connect(), connect()
+        self.assertTrue(send(a, IDLE)["autonomous"])
+        self.assertTrue(send(a, dict(manual=True, key=""))["connected"])
+        self.assertTrue(send(a, dict(manual=True, key="w"))["driving"])
+        self.assertTrue(send(b, IDLE)["conflict"])
+        self.assertTrue(self.c.drive.active)
+        a.close()
+        until = time.monotonic() + 0.5
+        while self.c.drive.active and time.monotonic() < until:
+            time.sleep(0.01)
+        self.assertFalse(self.c.drive.active)
+        self.assertFalse(send(b, dict(manual=True, key="w"))["driving"])
+        self.assertFalse(send(b, STOP)["driving"])
+
+    def test_unexpected_restart_requires_stop_review(self):
+        self.station.remember("old")
+        restored = Station(self.loop, self.location, self.directory)
+        restored.reconcile()
+        self.assertEqual(self.run.status["id"], "old")
+        self.assertTrue(self.run.unconfirmed)
+        self.assertTrue(restored.mark.exists())
+        self.assertIn("old", self.loop.seen)
+
+    def test_reject_malformed_stale_or_unlocalized_launch(self):
+        for cmd in [dict(IDLE, mission={"id": "x"}), dict(STOP, mission={}),
+                    dict(manual=True, key="w", linear=10), dict(IDLE, relocate=1),
+                    dict(IDLE, goal=[1, 2]), dict(IDLE, change_bay="C", run_id="x")]:
+            with self.assertRaises(ValueError):
+                operation(cmd)
+        now = time.monotonic()
+        start = dict(IDLE, mission=dict(id="new", launch=True, bay="A"))
+        self.assertIn("过期", self.station.exchange(1, start, now, now - 1)["intervention"])
+        with patch.object(course, "CALIBRATED", True):
+            f = self.station.exchange(1, start, now, now)
+            self.assertIn("未定位", f["preflight"])
+            self.assertIn("拒绝", f["intervention"])
+            self.assertFalse(self.run.busy)
+            self.run.factory.assert_not_called()
+
+    def test_location_three_distinct_scans_and_finite_confirmation(self):
+        data = observations()
+        data.update(amcl_age=0, localization_issue="")
+        reader = self.reader
+        reader.planner_idle = True
+        reader.snapshot = lambda: data
+        reader.last_status = 0
+        clock = [0.0]
+        amcl, matcher = Mock(), Mock()
+        matcher.score.return_value = 0.9
+        loc = Relocation(reader, amcl, matcher, lambda: clock[0])
+        loc.deadline = 12
+        loc.result = dict(state="WAITING", purpose="start")
+        amcl.seed.side_effect = lambda pose, commit: commit(lambda: 0.25)
+
+        def wait(dt):
+            clock[0] += dt
+            reader.last_status = clock[0]
+            stamp = clock[0]
+            header = Obj(stamp=Obj(to_sec=lambda: stamp))
+            reader.amcl = (header, stamp, data["mapped"])
+            reader.last_scan = (header, stamp)
+            data["scan"]["seq"] = round(stamp * 100)
+
+        def check_ready(dt):
+            if loc.result["state"] == "READY":
+                self.assertFalse(loc.launch_issue(data))
+                self.assertEqual(loc.result["matches"], 3)
+                clock[0] += 16
+            else:
+                wait(dt)
+
+        with patch("telemetry.relocalize.time.sleep", check_ready):
+            loc._match(0, "start")
+        self.assertEqual(loc.status()["state"], "FAILED")
+        self.assertEqual(amcl.update.call_count, 3)
+        self.assertTrue(loc.launch_issue(data))
+
+    def test_current_does_not_seed_start_and_cancel_blocks_late_publish(self):
+        data = observations()
+        data["mapped"] = [0.4, 1.3, 0.9]
+        self.reader.planner_idle = True
+        self.reader.snapshot = lambda: data
+        self.reader.last_status = 0
+        clock = [0.0]
+        amcl = Mock()
+        loc = Relocation(self.reader, amcl, Mock(), lambda: clock[0])
+        loc.deadline = 12
+        loc.result = dict(state="WAITING", purpose="current")
+        publish = Mock()
+
+        def cancel_before_publish(pose, commit):
+            self.assertEqual(pose, data["mapped"])
+            loc.cancel()
+            return commit(publish)
+
+        amcl.seed.side_effect = cancel_before_publish
+        with patch("telemetry.relocalize.time.sleep", lambda t: clock.__setitem__(0, clock[0]+t)):
+            loc._work(0, "current")
+        amcl.seed.assert_called_once()
+        publish.assert_not_called()
+        self.assertEqual(loc.status()["state"], "FAILED")

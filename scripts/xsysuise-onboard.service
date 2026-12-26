@@ -1,0 +1,15 @@
+[Unit]
+Description=Scorpio team on-board mission and manual control supervisor
+
+[Service]
+Type=simple
+WorkingDirectory=%h/xsysuise_racing/repo
+ExecStart=/bin/bash --noprofile --norc -ec 'source scripts/team_env.bash && exec /usr/bin/python3 -Bu -m telemetry.onboard serve'
+UMask=0077
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=6
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

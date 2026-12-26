@@ -1,11 +1,12 @@
 """Vehicle side of a single, explicitly confirmed move_base run."""
 
 from concurrent.futures import Future
+from dataclasses import replace
 import threading
 import time
 
 from competition import course
-from competition.mission import TERMINAL, Mission, Reading
+from competition.mission import LIMIT, TERMINAL, Mission, Reading
 from competition.move_base import MoveBase
 
 from .quality import axis_issue, corridor_clear
@@ -14,6 +15,12 @@ from .quality import axis_issue, corridor_clear
 GRID = "7a9d66baec89a928064c71ec849630146915b070a9d495dfda43e83d91f91144"
 TEB = "/move_base/TebLocalPlannerROS"
 GLOBAL = "/move_base/GlobalPlanner"
+DWELL_LEGS = ("unload", "park")
+EDITABLE = ("NAVIGATING", "VERIFY", "RETRY", "SCAN_HOLD")
+
+
+def dwell_settings(legs):
+    return {leg.key: leg.dwell for leg in legs if leg.key in DWELL_LEGS}
 
 
 def at_start(xyt):
@@ -165,6 +172,7 @@ class Run:
         self.deadline = 0
         self.key = None
         self.background = False
+        self.resident = False
         self.pending = None
         self.revoked = False
         self.emergency = None
@@ -210,8 +218,66 @@ class Run:
 
     def abort_warmup(self, reason):
         pending, self.pending = self.pending, None
-        self.status = dict(id=self.key, state="ABORTED", detail=reason)
+        self.status = dict(self.status, bay=pending.bay, state="ABORTED", detail=reason)
         pending.discard()
+
+    def change_dwell(self, run_id, change):
+        """Only change a future dwell in this resident run. Keep all deadlines."""
+        with self.lock:
+            m, now = self.mission, time.monotonic()
+            if not isinstance(run_id, str) or not run_id or run_id != self.key:
+                return "拒绝调整停车时长，任务编号不匹配"
+            if (not self.resident or not m or self.revoked or m.state not in EDITABLE
+                    or not self.authorized(run_id) or self.unconfirmed
+                    or now >= min(self.deadline, m.deadline, m.started + LIMIT)):
+                return "拒绝调整停车时长，任务未在运行或已撤权"
+            if not isinstance(change, dict) or set(change) != {"leg", "seconds"}:
+                return "拒绝调整停车时长，参数无效"
+            key, seconds = change["leg"], change["seconds"]
+            if key not in DWELL_LEGS or type(seconds) is not int or not 2 <= seconds <= 10:
+                return "拒绝调整，仅可将卸货或倒库停车设为 2 至 10 整秒"
+            for i in range(m.index + 1, len(m.legs)):
+                leg = m.legs[i]
+                if leg.key == key:
+                    updated = replace(leg, dwell=seconds)
+                    m.legs = m.legs[:i] + (updated,) + m.legs[i + 1:]
+                    self.status = dict(self.status, dwell=dwell_settings(m.legs))
+                    place = "卸货" if key == "unload" else "倒库"
+                    return f"已将{place}停车时长调整为 {seconds} 秒"
+            return "拒绝调整停车时长，该路段已开始或已完成"
+
+    def change_bay(self, run_id, bay):
+        """Change only a future branch. Never re-send or rebuild the active goal."""
+        with self.lock:
+            if not isinstance(run_id, str) or not run_id or run_id != self.key:
+                return False, "拒绝换库，任务编号不匹配"
+            if bay not in ("A", "B"):
+                return False, "拒绝换库，库位无效"
+            if (not self.busy or self.unconfirmed or self.revoked
+                    or time.monotonic() >= self.deadline or not self.authorized(run_id)):
+                return False, "拒绝换库，任务未在运行或已撤权"
+            if self.status.get("bay") == bay:
+                return False, "拒绝换库，当前任务已选 " + bay + " 库"
+            if self.pending:
+                self.pending.bay = bay
+            else:
+                m = self.mission
+                if m.state not in EDITABLE:
+                    return False, "拒绝换库，当前状态无法切换"
+                # Apply the same dwell settings before comparing prefixes.
+                # A completed unload may already have a non-default duration.
+                dwell = dwell_settings(m.legs)
+                future = tuple(
+                    replace(leg, dwell=dwell[leg.key]) if leg.key in dwell else leg
+                    for leg in course.course(bay)
+                )
+                keep = m.index + 1
+                if m.legs[:keep] != future[:keep]:
+                    return False, "拒绝换库，已进入库位分叉段"
+                m.legs = m.legs[:keep] + future[keep:]
+                m.bay = bay
+            self.status = dict(self.status, bay=bay)
+            return True, "已切换至 " + bay + " 库，当前目标保持不变"
 
     def cancel(self, why):
         self.revoked = True
@@ -257,8 +323,8 @@ class Run:
                 return self.status
             key = request.get("id") if request else None
             now = time.monotonic()
-            # Only a new SSH packet can renew the lease. Timer ticks supply
-            # the original receipt time and cannot manufacture a heartbeat.
+            # The default route keeps the original SSH receipt time. Only the
+            # resident scheduler may supply a new local sensor sampling time.
             received = now if received is None else received
             new = (
                 isinstance(key, str)
@@ -270,17 +336,20 @@ class Run:
                 self.key = key
                 self.emergency = None
                 self.revoked = False
-                self.status = dict(id=key, state="FAILED", detail="车端预检未通过")
+                self.status = dict(
+                    id=key, bay=request.get("bay"), dwell=dict.fromkeys(DWELL_LEGS, 2),
+                    state="FAILED", detail="车端预检未通过",
+                )
                 if (
                     not allowed or blockers(frame) or request.get("launch") is not True
                     or request.get("bay") not in ("A", "B")
-                    or not 0 <= now - received < 0.28
+                    or not 0 <= now - received < 0.28 or not self.authorized(key)
                 ):
                     return self.status
                 self.deadline = received + 0.45
                 if self.background:
                     self.pending = Warmup(self.factory, request["bay"], now + 2.0)
-                    self.status = dict(id=key, state="STARTING", detail="连接规划器并复核起点")
+                    self.status = dict(self.status, state="STARTING", detail="连接规划器并复核起点")
                     return self.status
             if self.pending:
                 p = self.pending
@@ -297,14 +366,18 @@ class Run:
                     return self.status
                 new = True
             if new:
-                pending, self.pending = self.pending, None
+                # Keep busy true throughout the handoff. The resident service
+                # tracks outstanding runs independently for crash recovery.
+                pending = self.pending
                 try:
                     self.planner = pending.result.result() if pending else self.factory()
                     self.planner.nav.permitted = self.permitted
                     self.mission = Mission(request["bay"], self.planner.nav)
+                    self.pending = None
                 except Exception as exc:
+                    self.pending = None
                     self.status = dict(
-                        id=key, state="FAILED",
+                        self.status, state="FAILED",
                         detail="无法连接导航或规划器参数服务 · " + type(exc).__name__,
                     )
                     if self.planner:
@@ -315,7 +388,7 @@ class Run:
                     self.mission = None
                     self.planner.close()
                     self.planner = None
-                    self.status = dict(id=key, state="FAILED", detail="请重新核验定位和授权")
+                    self.status = dict(self.status, state="FAILED", detail="请重新核验定位和授权")
                     return self.status
             m = self.mission
             if not m:
@@ -356,6 +429,8 @@ class Run:
                 m.tick(now, r, abort=key != self.key or not allowed)
             self.status = dict(
                 id=self.key,
+                bay=m.bay,
+                dwell=dwell_settings(m.legs),
                 state=m.state,
                 index=m.index,
                 detail=m.events[-1]["message"],

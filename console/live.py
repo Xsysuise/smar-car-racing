@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 
+from competition.mission import TERMINAL
 from competition.observer import Observer, reference
 from console import maps, survey
 from console.recording import Recorder
@@ -56,6 +57,12 @@ class Live:
         self.renderer = Renderer(desktop)
         self.recorder = Recorder(self.ip, key)
         self.task = Task()
+        self.onboard = False
+        self.pending = None
+        self.awaiting = False
+        self.feedback = ""
+        self.feedback_until = 0
+        self.last_run = None
         self.still_since = None
         self.survey = dict(state="idle")
         self.view = None
@@ -76,9 +83,18 @@ class Live:
         self.until = self.pressed = 0
 
     def reset(self, bay=None, keep_view=False):
-        if self.task.key:
-            self.renderer.localization_action(self.profile, "stop")
-        self.task.disconnected()
+        if self.onboard:
+            # Losing the observer never cancels or replays a vehicle command.
+            self.task = Task()
+            self.pending = None
+            self.awaiting = False
+            self.feedback = ""
+            self.last_run = None
+            self.onboard = keep_view and self.profile == "team"
+        else:
+            if self.task.key:
+                self.renderer.localization_action(self.profile, "stop")
+            self.task.disconnected()
         self.still_since = None
         if not keep_view:
             self.view = None
@@ -94,6 +110,8 @@ class Live:
             return "未配置实车接管地址"
         if not f or now - self.received > 0.28:
             return "等待车端实时回执"
+        if self.onboard and f.get("service") == "waiting":
+            return f.get("conflict_reason") or "等待本组 ROS 11321"
         if not f.get("bridge"):
             return f.get("conflict_reason") or (
                 "共享遥控接口或底盘未就绪"
@@ -119,7 +137,40 @@ class Live:
             self.renderer.localization_action(self.profile, "stop")
         self.task.stop()
 
+    def vehicle_online(self, now):
+        return bool(
+            self.onboard and self.frame and self.frame.get("autonomous") is True
+            and self.frame.get("service") != "waiting" and now - self.received <= 0.28
+        )
+
+    def queue(self, now, **command):
+        self.pending = dict(manual=False, key="", **command)
+        self.queued = now
+        self.watched = now
+        self.revision += 1
+
+    def outgoing(self, now):
+        """Only the SSH writer may consume a one-shot command."""
+        if self.onboard and self.pending:
+            cmd, self.pending = self.pending, None
+            if not cmd.get("interrupt") and (
+                not self.vehicle_online(now) or now - self.queued > 0.28
+            ):
+                if cmd.get("mission") or cmd.get("relocate") is True:
+                    self.task = Task()
+                self.feedback = "请求过期，请重新核验"
+                self.feedback_until = now + 5
+                return dict(manual=False, key="")
+            self.awaiting = True
+        else:
+            cmd = self.control(now)
+        if cmd.get("mission"):
+            self.task.sent = True
+        return cmd
+
     def control(self, now):
+        if self.onboard and (self.task.key or self.pending or self.awaiting):
+            return dict(manual=False, key="")
         if self.task.key:
             # Only a confirmed launch can reach this branch. A second browser
             # watching the map must never prolong an abandoned run.
@@ -169,13 +220,63 @@ class Live:
         self.until = now + 15
         return {"token": self.token, "frame": self.count}
 
+    def intervene(self, p, now):
+        action = p["action"]
+        if not self.manual or not self.vehicle_online(now):
+            raise ValueError("需启用本组控制并等待车端上线")
+        if self.pending or self.awaiting or self.task.mode in ("stopping", "unconfirmed"):
+            raise ValueError("请先等待车端回执或核实停车")
+        if self.survey["state"] == "mapping":
+            raise ValueError("请先结束建图")
+        if p.get("token") != self.token:
+            raise ValueError("手动会话已变化")
+        if self.token and (self.direction or not self.connected or not stopped(self.frame)):
+            raise ValueError("请先松开按键并等待车辆停稳")
+        if action in ("task_start", "task_reset"):
+            if self.task.key or self.task.preparing != (action == "task_reset"):
+                raise ValueError("任务状态已变化")
+            if not stopped(self.frame):
+                raise ValueError("请先在起点停稳")
+            self.task.status = dict(state="LOCALIZING", detail="等待车端起点定位")
+            self.release()
+            self.queue(now, relocate=True)
+        elif action == "change_bay":
+            if (
+                not self.task.key or p.get("run_id") != self.task.key
+                or self.frame.get("can_change_bay") is not True
+                or p.get("bay") not in ("A", "B")
+            ):
+                raise ValueError("任务或目标车库已变化")
+            self.queue(now, change_bay=p["bay"], run_id=self.task.key)
+        elif action == "change_dwell":
+            leg, seconds = p.get("leg"), p.get("seconds")
+            if (
+                not self.task.key or p.get("run_id") != self.task.key
+                or leg not in ("unload", "park")
+                or leg not in (self.frame.get("editable_dwell") or [])
+            ):
+                raise ValueError("任务已变化或该路段不可修改")
+            if type(seconds) is not int or not 2 <= seconds <= 10:
+                raise ValueError("停留时间须为 2 至 10 秒的整数")
+            self.queue(now, change_dwell=dict(leg=leg, seconds=seconds), run_id=self.task.key)
+        else:
+            if p.get("confirm") is not True or p.get("run_id") != self.task.key:
+                raise ValueError("请重新确认当前任务及原地重定位")
+            if not self.task.key and not stopped(self.frame):
+                raise ValueError("请先停稳")
+            self.task.stop()
+            self.release()
+            self.queue(now, relocate="current")
+        return self.state()
+
     def command(self, p):
         # Parsing an image must not hold the manual-control lock.
         config = (
             maps.selection(p)
             if p.get("action") == "map"
             else maps.selection({"mode": "race"})
-            if p.get("action") in ("task_start", "task_reset")
+            if p.get("action") in ("task_start", "task_reset") and not self.onboard
+            and not (self.profile == "team" and self.frame is None)
             else None
         )
         with self.lock:
@@ -193,9 +294,16 @@ class Live:
                     self.task.heartbeat = now
                 return dict(self.state(), owned=owned, autoOwned=auto_owned)
             if action == "stop":
-                self.stop_task()
                 self.release()
-                self.revision += 1  # Invalidate any arm or launch still in flight.
+                if self.onboard or (self.profile == "team" and self.frame is None):
+                    self.pending = None
+                    if not self.frame or now - self.received >= 0.5 or self.frame.get("service") == "waiting":
+                        raise ValueError("车端失联，停止未送达，任务可能仍在运行")
+                    self.task.stop()
+                    self.queue(now, interrupt=True)
+                else:
+                    self.stop_task()
+                    self.revision += 1  # Invalidate any arm or launch still in flight.
                 return {"ok": True}
             if action == "disarm":
                 if self.token and p.get("token") == self.token:
@@ -240,7 +348,16 @@ class Live:
                 self.number, self.direction, self.pressed = n, key, now
                 self.until = now + 15
                 return {"ok": True}
-            if self.task.key:
+            if self.profile == "team" and self.frame is None and action in ("task_start", "task_reset", "task_launch"):
+                raise ValueError("请等待车端上线")
+            if self.onboard and action in (
+                "task_start", "task_reset", "change_bay", "change_dwell", "vehicle_relocate"
+            ):
+                return self.intervene(p, now)
+            if self.onboard and (self.pending or self.awaiting):
+                raise ValueError("请等待车端回执")
+            local_view = self.onboard and action in ("map", "relocate", "relocate_stop")
+            if self.task.key and not local_view:
                 raise ValueError("请先停止本轮任务并等待停车确认")
             if action == "arm":
                 return self.arm(p, now)
@@ -256,7 +373,7 @@ class Live:
             mapping = self.survey["state"] == "mapping"
             if mapping and action not in ("survey_stop", "survey_cancel"):
                 raise ValueError("请先结束建图")
-            if self.task.preparing and action not in (
+            if self.task.preparing and not local_view and action not in (
                 "task_launch",
                 "relocate",
                 "relocate_stop",
@@ -265,13 +382,20 @@ class Live:
                 raise ValueError("请先退出起点定位")
             if action == "relocate_stop":
                 self.renderer.localization_action(
-                    self.profile, "stop", task=self.task.preparing
+                    self.profile, "stop", task=self.task.preparing and not self.onboard
                 )
                 self.location = None
                 self.revision += 1
                 return self.state()
             if action == "task_launch" and p.get("confirm") is True:
                 self.task.launch(self, now)
+                if self.onboard:
+                    if self.task.key:
+                        self.release()
+                        self.queue(now, mission=self.task.command(self.observer.bay))
+                    else:
+                        self.revision += 1
+                    return self.state()
                 if self.task.key:
                     self.release()
                     self.renderer.localization_action(
@@ -320,13 +444,13 @@ class Live:
             if action in ("map", "relocate"):
                 if action == "map":
                     self.renderer.load_map(
-                        dict(config, task=True) if self.task.preparing else config
+                        dict(config, task=True) if self.task.preparing and not self.onboard else config
                     )
                 else:
                     self.renderer.relocate(
-                        self.profile, maps.pose_request(p), task=self.task.preparing
+                        self.profile, maps.pose_request(p), task=self.task.preparing and not self.onboard
                     )
-                    if self.task.preparing:
+                    if self.task.preparing and not self.onboard:
                         self.task.status = dict(
                             state="LOCALIZING", detail="重新检查起点"
                         )
@@ -404,20 +528,32 @@ class Live:
             if pic and pic.profile == self.profile and now - pic.received < 2:
                 image = pic.seq
                 active_map.update({"state": "live", **(pic.meta or {})})
+            resident = self.onboard or (self.profile == "team" and self.frame is None)
+            unknown = resident and (not f or f.get("service") == "waiting")
+            task = dict(
+                self.task.status,
+                active=self.task.active,
+                preparing=self.task.preparing,
+            )
+            if unknown:
+                task = dict(
+                    state="UNKNOWN", active=False, preparing=False,
+                    detail=(f or {}).get("conflict_reason") or "车端状态未知，自动任务可能仍在运行",
+                )
             return dict(
                 profile=self.profile,
+                autonomous=resident,
+                intervention=self.feedback if now < self.feedback_until else "",
+                canControl=self.manual,
+                intervening=bool(self.pending or self.awaiting),
                 bay=self.observer.bay,
                 revision=self.revision,
                 message="" if f else self.error or "数据中断，重连中",
                 blocked=self.reason(now),
                 armed=bool(self.token),
-                mode=self.task.mode,
+                mode="unknown" if unknown else self.task.mode,
                 preflight=self.task.preflight(self, now),
-                task=dict(
-                    self.task.status,
-                    active=self.task.active,
-                    preparing=self.task.preparing,
-                ),
+                task=task,
                 recording=self.recorder.status(),
                 survey=self.survey,
                 frame=self.count,
@@ -455,8 +591,6 @@ class Live:
             self.still_since = None
         elif self.still_since is None:
             self.still_since = now
-        was_tracking = self.task.mode == "auto"
-        self.task.accept(f)
         # An idle reply can arrive after the browser has just claimed control.
         # It cannot acknowledge or reject the new handover.
         awaiting_review = (
@@ -465,26 +599,54 @@ class Live:
             and self.ack_stop == f.get("unconfirmed")
             and f.get("can_ack_stop") is True
         )
+        was_tracking = self.task.mode == "auto"
+        if self.profile == "team" and f.get("autonomous") is True:
+            self.onboard = True
+            self.awaiting = False
+            if f.get("intervention"):
+                self.feedback = f["intervention"]
+                self.feedback_until = now + 5
+            # If a different operator launched while our request was in flight,
+            # discard unsent relocations/launches rather than replacing their run.
+            incoming = f.get("mission") or {}
+            if (
+                self.pending and not self.pending.get("interrupt")
+                and incoming.get("id") and incoming.get("id") != self.task.key
+                and incoming.get("state") not in TERMINAL
+            ):
+                self.pending = None
+            # An older idle poll may return after an operator has queued a command.
+            if not self.pending and not awaiting_review and f.get("service") != "waiting":
+                self.task.accept_onboard(f)
+                if self.task.key:
+                    self.release()
+                bay = incoming.get("bay")
+                if self.task.key or incoming.get("id") != self.last_run:
+                    self.last_run = incoming.get("id")
+                    if bay in ("A", "B") and bay != self.observer.bay:
+                        self.observer.select_bay(bay)
+        else:
+            self.task.accept(f)
         if f.get("unconfirmed") and not awaiting_review:
             self.task.disconnected()
             self.task.status = dict(
                 state="UNCONFIRMED", detail="请现场核实停车后再接管"
             )
             self.release()
-        if was_tracking and self.task.mode != "auto":
+        if not self.onboard and was_tracking and self.task.mode != "auto":
             self.renderer.localization_action(self.profile, "stop")
         pic = self.renderer.current(self.profile)
         meta = (pic.meta or {}) if pic and now - pic.received < 0.6 else {}
         attempt = (meta.get("id"), meta.get("attempt"))
         if meta and attempt != self.map_attempt:
             # Native RViz can receive a new seed independently of the web UI.
-            if self.map_attempt is not None and self.task.key:
+            if not self.onboard and self.map_attempt is not None and self.task.key:
                 self.stop_task()
             self.map_attempt = attempt
             self.observer = Observer(self.digest, self.observer.bay)
         mode = meta.get("mode", self.renderer.selected["mode"])
         observed = f
-        if mode != "live":
+        if mode != "live" and not (self.onboard and self.task.active):
             # A seed alone must never advance the course state machine.
             coasting = meta.get("state") == "done" or (
                 not meta.get("running") and meta.get("verified") is True
@@ -504,7 +666,7 @@ class Live:
                 method="DR" if coasting else "AMCL",
             )
         self.location = self.observer.update(observed, now)
-        if mode != "live" and not self.location["pose"]:
+        if observed is not f and not self.location["pose"]:
             self.location["info"] = (
                 "起点估计，等待激光匹配" if mode == "race" else "当前为非赛道地图"
             )
@@ -545,9 +707,12 @@ class Live:
     def stream(self, profile):
         remote = (
             "cd ~/xsysuise_racing/repo && source /opt/ros/noetic/setup.bash && "
-            "exec python3 -Bu -m telemetry.view "
-            + profile
-            + (" --manual" if self.manual else "")
+            "exec python3 -Bu -m "
+            + (
+                "telemetry.onboard client"
+                if profile == "team"
+                else "telemetry.view " + profile + (" --manual" if self.manual else "")
+            )
         )
         proc = subprocess.Popen(
             [
@@ -579,15 +744,21 @@ class Live:
             while self.active() and self.profile == profile:
                 sent = self.clock()
                 with self.lock:
-                    cmd = self.control(sent)
+                    if self.profile != profile:
+                        break
+                    cmd = (
+                        dict(manual=False, key="")
+                        if first and profile == "team"
+                        else self.outgoing(sent)
+                    )
                     session = self.token
-                    if cmd.get("mission"):
-                        self.task.sent = True
                 proc.stdin.write((json.dumps(cmd) + "\n").encode())
                 proc.stdin.flush()
                 if not select.select([proc.stdout], [], [], 8 if first else 1.0)[0]:
                     raise OSError
                 f = json.loads(proc.stdout.readline(131072))
+                if profile == "team" and f.get("autonomous") is not True:
+                    raise ValueError("未接入本组车端常驻服务")
                 if self.manual and f.get("route") != profile:
                     f.update(
                         bridge=False,
@@ -632,7 +803,10 @@ class Live:
                 try:
                     self.stream(self.profile)
                 except (OSError, ValueError, KeyError, TypeError):
-                    self.error = "未连接所选 ROS，自动重试中"
+                    self.error = (
+                        "车端常驻服务未连接，任务状态未知，自动重试中"
+                        if self.profile == "team" else "未连接所选 ROS，自动重试中"
+                    )
                     self.shutdown.wait(1.2)
         finally:
             self.shutdown.set()

@@ -963,6 +963,20 @@ dialog p {
   #match {font-size:11px;padding-left:6px}
 }
 
+#onboardBar:not([hidden]) {
+  display:flex;align-items:center;gap:14px;margin-top:10px;
+  padding:7px 14px;font-size:13px;line-height:1.5;
+}
+#onboardMode {color:var(--mint);white-space:nowrap}
+#onboardMode.warn {color:var(--amber)}
+#onboardDetail {flex:1;overflow-wrap:anywhere}
+#vehicleRelocate,#dwell {height:30px;white-space:nowrap}
+#dwellDialog label {display:flex;align-items:center;gap:16px;margin:13px 0}
+#dwellDialog input,#dwellDialog select {flex:1;accent-color:var(--mint)}
+#dwellDialog output {min-width:48px;color:var(--mint)}
+#dwellHint {font-size:13px}
+body:has(#onboardBar:not([hidden])) .scene {min-height:clamp(300px,calc(100dvh - 580px),710px)}
+
 /* Desktop operations share one row below the native viewport. */
 .operations {
   display:grid;

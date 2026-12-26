@@ -38,6 +38,21 @@ class Task:
         self.status = dict(state="LOCALIZING", detail="检查起点位置与车头方向")
 
     def issues(self, live, now, purpose):
+        if live.onboard:
+            # The car owns localization and the final safety checks. No host
+            # map, RViz process or local AMCL job is required for dispatch.
+            f = live.frame or {}
+            if not live.manual:
+                return ["未配置实车控制地址"]
+            if not f or now - live.received > 0.25:
+                return ["等待车端实时回执"]
+            if f.get("service") == "waiting":
+                return [f.get("conflict_reason") or "等待车端 ROS 11321"]
+            errors = list(f["preflight"]) if isinstance(f.get("preflight"), list) else blockers(f)
+            loc = f.get("relocation") or {}
+            if live.pending or loc.get("purpose") != "start" or loc.get("state") != "READY":
+                errors.insert(0, "等待车端确认起点定位")
+            return errors
         pic = live.renderer.current(live.profile)
         meta = (pic.meta or {}) if pic else {}
         f = live.frame or {}
@@ -94,11 +109,14 @@ class Task:
             )
             return
         self.key = secrets.token_hex(12)
-        self.owner = secrets.token_urlsafe(24)
+        self.owner = None if live.onboard else secrets.token_urlsafe(24)
         self.heartbeat = now
         self.sent = False
         self.deadline = now + 0.8
-        self.status = dict(state="STARTING", detail="正在确认定位跟踪与车端控制权")
+        self.status = dict(
+            state="STARTING",
+            detail="等待车端发车回执" if live.onboard else "正在确认定位跟踪与车端控制权",
+        )
         live.watched = now
 
     def tracking(self, live, now):
@@ -136,6 +154,18 @@ class Task:
     def command(self, bay):
         if self.key and self.status["state"] != "STOPPING":
             return dict(id=self.key, bay=bay, launch=not self.sent)
+
+    def accept_onboard(self, frame):
+        """Adopt the authoritative run on first connect and every reconnect."""
+        response = frame.get("mission") or {}
+        active = response.get("id") and response.get("state") not in TERMINAL
+        if not active and self.preparing and not frame.get("unconfirmed"):
+            # A previous run's terminal result can still be in every frame.
+            return
+        self.owner = None
+        self.key = response["id"] if active else None
+        self.sent = bool(active)
+        self.status = dict(response) if response.get("state") else dict(state="IDLE", detail="")
 
     def accept(self, frame):
         if not self.key:

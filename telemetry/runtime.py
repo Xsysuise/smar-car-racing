@@ -1,5 +1,6 @@
-"""Vehicle-side scheduler. The SSH stream transports heartbeats, never a clock."""
+"""Vehicle scheduler with separate SSH leases and opt-in resident mission ownership."""
 
+import math
 import queue
 import threading
 import time
@@ -11,9 +12,23 @@ class VehicleLoop:
     PERIOD = 0.1
     WATCH = 0.025
 
-    def __init__(self, controls):
+    def __init__(self, controls, *, autonomous=False):
+        if type(autonomous) is not bool:
+            raise ValueError("常驻自主模式需要显式布尔值")
+        if autonomous and (not controls.enabled or controls.shared or not controls.gate):
+            raise ValueError("常驻自主模式仅允许本组独占控制器")
         self.controls = controls
+        self.autonomous = controls.autonomous = autonomous
+        self.grant = None
+        self.seen = set()
+        self.epoch = self.processing = 0
+        self.revoked_at = -math.inf
+        self.last_poll = self.last_watch = -math.inf
+        self.guard = threading.Lock()
+        if autonomous:
+            controls.drive.authorized = self.manual_allowed
         self.run = controls.reader.run
+        self.run.resident = autonomous
         self.run.background = True
         self.run.authorized = self.authorized
         self.closed = threading.Event()
@@ -24,10 +39,29 @@ class VehicleLoop:
         self.monitor = threading.Thread(target=self.watch, name="race-guard", daemon=True)
 
     def start(self):
+        self.last_poll = self.last_watch = time.monotonic()
         self.monitor.start()
         self.worker.start()
 
+    def manual_allowed(self):
+        # A publisher can take time to connect. Check again at the write itself.
+        now = time.monotonic()
+        return bool(
+            not self.closed.is_set() and self.processing == self.epoch and not self.run.busy
+            and now >= getattr(self.controls.reader, "conflict_until", 0)
+            and 0 <= now - self.controls.last < 0.28
+            and 0 <= now - self.last_watch < 0.22
+        )
+
     def authorized(self, key):
+        if self.autonomous:
+            now = time.monotonic()
+            return bool(
+                key and self.grant == (key, self.epoch)
+                and not self.closed.is_set() and not self.run.revoked
+                and 0 <= now - self.last_poll < 0.45
+                and 0 <= now - self.last_watch < 0.22
+            )
         packet = self.latest
         if not packet or self.closed.is_set():
             return False
@@ -41,22 +75,136 @@ class VehicleLoop:
             and 0 <= time.monotonic() - received < 0.45
         )
 
+    def interrupt(self):
+        """Invalidate pending writes before waiting on any worker or ROS RPC."""
+        with self.guard:
+            self.grant = None
+            self.epoch += 1
+            self.revoked_at = time.monotonic()
+            self.latest = None
+            self.run.revoked = True
+            self.controls.interrupted = True
+        # The independent guard cancels only this run's action handle. Avoid
+        # waiting on the FSM lock here, especially during a planner RPC.
+        if self.controls.gate:
+            self.controls.gate.watchdog()
+        self.controls.drive.update()
+
     def exchange(self, cmd, received=None):
-        """Only the SSH thread calls this. Output backpressure cannot stall polling."""
+        """One reply per packet. A busy mailbox cannot queue a second launch."""
         if self.closed.is_set():
             raise RuntimeError("车端控制循环已停止")
         received = time.monotonic() if received is None else received
-        self.latest = (received, cmd)
+        if not isinstance(cmd, dict) or type(received) not in (int, float) or not math.isfinite(received):
+            raise ValueError("车端指令或接收时间无效")
+        cmd = dict(cmd)
+        for field in ("mission", "change_dwell"):
+            if isinstance(cmd.get(field), dict):
+                cmd[field] = dict(cmd[field])
+        if self.autonomous and (cmd.get("interrupt") is True or (
+            cmd.get("manual") is True and (self.run.busy or self.grant is not None)
+        )):
+            self.interrupt()
         reply = queue.Queue(maxsize=1)
-        self.inbox.put_nowait((received, cmd, reply))
+        with self.guard:
+            if not self.autonomous:
+                self.latest = (received, cmd)
+            try:
+                self.inbox.put_nowait((received, cmd, reply, self.epoch))
+            except queue.Full as exc:
+                raise RuntimeError("车端控制队列忙，未接受指令") from exc
         try:
             result = reply.get(timeout=0.8)
         except queue.Empty as exc:
-            self.closed.set()
+            if self.autonomous:
+                self.interrupt()
+            else:
+                self.closed.set()
             raise RuntimeError("车端控制循环超时") from exc
         if isinstance(result, Exception):
             raise result
         return result
+
+    def resident_step(self, cmd, received, epoch):
+        """The only admission path for an independent single-run grant."""
+        c, run = self.controls, self.run
+        self.processing = epoch
+        if cmd.get("interrupt") is True:
+            c.release()
+            c.interrupted = True
+            if run.busy:
+                c.poll()
+            return c.observe("已撤销控制授权，请核实停车")
+
+        request = cmd.get("mission")
+        fresh = (
+            epoch == self.epoch and received > self.revoked_at
+            and 0 <= time.monotonic() - received < 0.28
+        )
+        idle = cmd.get("manual") is False and cmd.get("key") == ""
+        if "mission" in cmd:
+            key = request.get("id") if isinstance(request, dict) else None
+            if not (
+                idle and set(cmd) == {"manual", "key", "mission"}
+                and isinstance(key, str) and key.strip() == key and 0 < len(key) <= 128
+                and set(request) == {"id", "bay", "launch"}
+                and request.get("bay") in ("A", "B") and request.get("launch") is True
+            ):
+                return c.observe("拒绝启动，需完整的一次性确认")
+            if key in self.seen:
+                return c.observe("拒绝重复启动同一任务")
+            self.seen.add(key)
+            if run.busy or run.unconfirmed or not fresh:
+                return c.observe("拒绝启动，任务未结束、停车未确认或指令过期")
+            # Never resurrect a grant revoked while this packet was queued.
+            with self.guard:
+                current = epoch == self.epoch
+                if current:
+                    self.grant = (key, epoch)
+                    run.revoked = False
+            if not current:
+                return c.observe("拒绝启动，授权已撤销")
+            frame = c.step(cmd, received)
+            if not run.busy:
+                self.grant = None
+                frame["intervention"] = "拒绝启动，车端预检未通过"
+            else:
+                frame["intervention"] = "已接受本轮自主任务"
+            return frame
+
+        if "change_dwell" in cmd:
+            if not (fresh and idle and set(cmd) == {"manual", "key", "change_dwell", "run_id"}):
+                return c.observe("拒绝调整停车时长，指令过期或格式无效")
+            return c.observe(run.change_dwell(cmd["run_id"], cmd["change_dwell"]))
+
+        if "change_bay" in cmd:
+            if not (fresh and idle and set(cmd) == {"manual", "key", "change_bay", "run_id"}):
+                return c.observe("拒绝换库，指令过期或格式无效")
+            changed, note = run.change_bay(cmd["run_id"], cmd["change_bay"])
+            if changed:
+                c.request = dict(c.request, bay=cmd["change_bay"])
+            return c.observe(note)
+
+        if run.busy:
+            if cmd.get("manual") is True:
+                # A launch ahead of us may have become active after enqueue.
+                if not run.revoked:
+                    self.interrupt()
+                c.interrupted = True
+                c.poll()
+                return c.observe("已请求接管，等待自动任务停稳")
+            return c.observe()
+        if cmd.get("manual") is True and (
+            not fresh or "key" not in cmd or not isinstance(cmd["key"], str)
+        ):
+            c.release()
+            c.interrupted = True
+            return c.observe("拒绝手动指令，请松键并重新接管")
+        # Idle may release an existing manual publisher but never drives an
+        # active mission. A held key alone cannot acknowledge a failed stop.
+        frame = c.step(cmd if cmd.get("manual") is True else {}, received)
+        frame["intervention"] = ""
+        return frame
 
     def loop(self):
         due = time.monotonic() + self.PERIOD
@@ -69,14 +217,19 @@ class VehicleLoop:
                 if self.closed.is_set():
                     break
                 if packet is not None:
-                    received, cmd, reply = packet
+                    received, cmd, reply, epoch = packet
                     try:
-                        reply.put_nowait(self.controls.step(cmd, received))
+                        frame = (self.resident_step(cmd, received, epoch) if self.autonomous
+                                 else self.controls.step(cmd, received))
+                        reply.put_nowait(frame)
                     except Exception as exc:
                         reply.put_nowait(exc)
                         return
                 if time.monotonic() >= due and not self.closed.is_set():
                     self.controls.poll()
+                    self.last_poll = time.monotonic()
+                    if self.autonomous and not self.run.busy:
+                        self.grant = None
                     # Keep a stable cadence while skipping missed periods.
                     due += self.PERIOD
                     if due <= time.monotonic():
@@ -98,9 +251,12 @@ class VehicleLoop:
                     self.controls.gate.watchdog()
                 self.run.watchdog()
                 self.controls.drive.watchdog()
+                self.last_watch = time.monotonic()
         finally:
             # No control worker is allowed to outlive a failed supervisor.
             self.closed.set()
+            if self.autonomous:
+                self.interrupt()
 
     def close(self):
         self.closed.set()

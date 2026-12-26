@@ -40,7 +40,13 @@ def read_grid(meta, raw):
             and 0 <= free < occupied <= 1
         ):
             raise ValueError("请检查分辨率、阈值和原点，AMCL 需要原点角度为 0")
-        with Image.open(BytesIO(raw), formats=("PPM", "PNG")) as im:
+        # ROS Noetic on the vehicle ships a Pillow without open(formats=...).
+        # Restrict by signature before dispatch, then verify the decoder.
+        if not raw.startswith((b"P5", b"\x89PNG\r\n\x1a\n")):
+            raise ValueError("请选择二进制 PGM 或 PNG")
+        with Image.open(BytesIO(raw)) as im:
+            if im.format not in ("PPM", "PNG"):
+                raise ValueError("地图格式无效")
             w, h = im.size
             if not (2 <= w <= 4096 and 2 <= h <= 4096 and w * h <= MAX_BYTES):
                 raise ValueError("地图边长最多 4096 像素、总计最多 4194304 个栅格")

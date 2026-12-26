@@ -38,6 +38,12 @@ class MapTests(unittest.TestCase):
         self.assertEqual(cfg["grid"]["origin"], [-1, -2])
         self.assertNotIn("seed", cfg)
 
+    def test_unsupported_image_is_rejected_before_decoding(self):
+        with patch("console.maps.Image.open") as decoder:
+            with self.assertRaises(ValueError):
+                maps.read_grid(META, b"GIF89a")
+            decoder.assert_not_called()
+
     def test_invalid(self):
         for meta in [
             META.replace("0.05", "-1"),

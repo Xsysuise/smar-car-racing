@@ -2,12 +2,15 @@
 
 from dataclasses import dataclass
 from math import cos, isfinite, sin
-from typing import Protocol
+from typing import Optional, Protocol
 
-from .course import RAMP_LATERAL_LIMIT, START, Pose, course
+from .course import START, Pose, course
 
 LIMIT = 300
 TERMINAL = {"FINISHED", "FAILED", "ABORTED", "UNCONFIRMED"}
+SCAN_HOLD_SECONDS = 3.0
+SCAN_RETRY_LEGS = {"load", "unload", "outer", "island", "inner", "gate", "home"}
+STALE_SCAN = "激光数据过期"
 
 
 class Navigation(Protocol):
@@ -30,6 +33,7 @@ class Reading:
     avoidance_ready: bool
     rear_clear: bool
     blocked: bool = False
+    scan_seq: Optional[int] = None
 
     def issue(self):
         if not all(
@@ -51,10 +55,12 @@ class Reading:
             return "控制权丢失"
         if not self.map_matches or not self.avoidance_ready:
             return "地图或避障预检失败"
-        if not 0 <= self.scan_age <= 0.75:
-            return "激光数据过期"
         if not 0 <= self.pose_age <= 0.5 or not 0 <= self.odom_age <= 0.5:
             return "定位或里程计过期"
+        if self.scan_age < 0:
+            return "激光时间无效"
+        if self.scan_age > 0.75:
+            return STALE_SCAN
         return ""
 
     def stopped(self):
@@ -148,13 +154,66 @@ class Mission:
             return
         self.reason = why
         self.outcome = "ABORTED" if abort else "FAILED"
-        self.stop_deadline = self.last + 3.0
+        pending = self.state == "SCAN_HOLD" and self.active
+        if not pending:
+            self.stop_deadline = self.last + 3.0
         self.transition("STOPPING", why + "，核实停车")
+        if self.active and not pending:
+            self.cancel_goal()
+
+    def cancel_goal(self):
+        try:
+            self.nav.cancel()
+        except Exception:
+            self.reason = "取消异常，需人工确认停车"
+            self.transition("UNCONFIRMED", self.reason)
+
+    def scan_hold(self, r):
+        """Only an isolated scan lapse may use the ordinary leg's single retry."""
+        if type(r.scan_seq) is not int or r.scan_seq < 1 or r.scan_age >= 3.0:
+            return self.fail("激光帧序或时效异常")
+        if self.state != "SCAN_HOLD":
+            if (
+                self.state != "NAVIGATING"
+                or self.leg.key not in SCAN_RETRY_LEGS
+                or self.attempt > self.leg.retries
+            ):
+                return self.fail(STALE_SCAN)
+            # Never turn a goal that was already cancelled by someone else
+            # into a new request when the lidar returns.
+            try:
+                result = self.nav.result()
+            except Exception:
+                return self.fail("导航通信异常")
+            if result != "ACTIVE":
+                return self.fail("断扫时目标已结束或失联")
+            self.scan_seq = r.scan_seq
+            self.good_scans = 0
+            self.stop_deadline = self.last + SCAN_HOLD_SECONDS
+            self.transition("SCAN_HOLD", "激光过期，撤销目标并停车等待新扫描")
+            return self.cancel_goal()
+        if self.last >= self.stop_deadline or r.scan_seq < self.scan_seq:
+            return self.fail("等待扫描超时或帧序回退")
         if self.active:
             try:
-                self.nav.cancel()
+                result = self.nav.result()
             except Exception:
-                self.transition("UNCONFIRMED", "取消异常，需人工确认停车")
+                return self.fail("导航通信异常")
+            if result == "ACTIVE":
+                self.scan_seq = r.scan_seq
+                return
+            if result != "CANCELLED":
+                return self.fail("未收到本轮目标取消回执")
+            self.active = False
+        stopped = self.stationary(r, 0.6)
+        if r.scan_age > 0.75 or not r.stopped():
+            self.good_scans = 0
+        elif r.scan_seq > self.scan_seq:
+            self.good_scans += 1
+        self.scan_seq = r.scan_seq
+        if stopped and self.good_scans >= 2:
+            # Do not reset the stage deadline or use a separate retry budget.
+            self.dispatch(r)
 
     def stationary(self, r, duration):
         if not r.stopped():
@@ -202,19 +261,17 @@ class Mission:
         if dt > 0.75:
             return self.fail("监测中断")
         issue = r.issue()
-        if issue:
+        if issue and issue != STALE_SCAN:
             return self.fail(issue)
         p = r.pose
         if p.distance(self.last_pose) > 0.16 + 0.4 * dt or p.error(self.last_pose) > 0.38 + dt:
             return self.fail("定位跳变")
         self.last_pose = p
         leg = self.leg
-        if leg.key in ("cross", "park", "exit"):
+        if leg.axis_limit:
             target = leg.target
             cross = abs((p.x - target.x) * sin(target.yaw) - (p.y - target.y) * cos(target.yaw))
-            limit = RAMP_LATERAL_LIMIT if leg.key == "cross" else 0.035
-            heading = leg.heading if leg.key == "cross" else 0.12
-            if cross > limit or p.error(target) > heading:
+            if cross > leg.axis_limit or p.error(target) > leg.heading:
                 return self.fail("偏离坡道或库位轴线")
         if leg.key == "park":
             self.reverse = self.origin - r.travel
@@ -224,6 +281,8 @@ class Mission:
             return self.fail("前进段出现反向运动")
         if r.blocked:
             return self.fail("通道被占用")
+        if self.state == "SCAN_HOLD" or issue == STALE_SCAN:
+            return self.scan_hold(r)
         if self.state == "RETRY":
             if self.stationary(r, 0.6):
                 self.dispatch(r)

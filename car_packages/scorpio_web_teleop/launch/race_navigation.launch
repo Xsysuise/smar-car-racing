@@ -1,0 +1,31 @@
+<launch>
+  <!-- Existing team odometry, robot TF and scan only. Never launch a driver,
+       a second lidar, GMapping, a static TF, RViz or a navigation goal. -->
+  <arg name="map_yaml" default="$(env HOME)/xsysuise_racing/run/maps/competition/map.yaml"/>
+  <arg name="enable_drive" default="false" doc="Route move_base to the chassis only after team preflight and physical handover."/>
+  <arg name="config" value="$(find scorpio_web_teleop)/config/race"/>
+
+  <!-- Refuse to start any navigation node on the shared ROS master. -->
+  <group if="$(eval env('ROS_MASTER_URI') == 'http://127.0.0.1:11321')">
+    <node pkg="map_server" type="map_server" name="map_server" required="true"
+          args="&quot;$(arg map_yaml)&quot;" output="screen">
+      <param name="frame_id" value="map"/>
+    </node>
+
+    <node pkg="amcl" type="amcl" name="amcl" required="true" output="screen">
+      <rosparam command="load" file="$(arg config)/amcl.yaml"/>
+      <remap from="scan" to="/scan"/>
+    </node>
+
+    <node pkg="move_base" type="move_base" name="move_base" required="true" output="screen">
+      <rosparam command="load" file="$(arg config)/costmap.yaml" ns="global_costmap"/>
+      <rosparam command="load" file="$(arg config)/costmap.yaml" ns="local_costmap"/>
+      <rosparam command="load" file="$(arg config)/move_base.yaml"/>
+      <rosparam command="load" file="$(arg config)/teb.yaml" ns="TebLocalPlannerROS"/>
+      <!-- No direct RViz goals. The action interface remains /move_base. -->
+      <remap from="/move_base_simple/goal" to="/xsysuise_racing/unused/simple_goal"/>
+      <remap from="/cmd_vel" to="/xsysuise_racing/preview/cmd_vel" unless="$(arg enable_drive)"/>
+      <remap from="/odom" to="/odometry/filtered"/>
+    </node>
+  </group>
+</launch>

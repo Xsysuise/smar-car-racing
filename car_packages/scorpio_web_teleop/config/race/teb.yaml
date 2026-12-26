@@ -1,0 +1,42 @@
+# /move_base/TebLocalPlannerROS. Mission overrides per-leg limits and goal
+# tolerances through dynamic_reconfigure and restores these defaults on exit.
+odom_topic: /odometry/filtered
+max_vel_x: 0.11
+max_vel_x_backwards: 0.04
+max_vel_trans: 0.15
+max_vel_y: 0.0
+max_vel_theta: 0.60
+acc_lim_x: 0.35
+acc_lim_theta: 0.90
+# Provisional. The steering command clips near 0.28 m at the current trim.
+min_turning_radius: 0.30
+wheelbase: 0.315
+# The platform cmd_vel_to_ackermann_cmd_node performs the steering conversion.
+cmd_angle_instead_rotvel: false
+use_proportional_saturation: true
+allow_init_with_backwards_motion: false
+weight_kinematics_nh: 1000.0
+weight_kinematics_turning_radius: 40.0
+# Smaller than the slowest direction limit (0.04 m/s).
+penalty_epsilon: 0.01
+
+xy_goal_tolerance: 0.08
+yaw_goal_tolerance: 0.16
+free_goal_vel: false
+trans_stopped_vel: 0.015
+theta_stopped_vel: 0.05
+dt_ref: 0.20
+dt_hysteresis: 0.03
+max_global_plan_lookahead_dist: 1.60
+global_plan_overwrite_orientation: true
+feasibility_check_no_poses: 8
+enable_homotopy_class_planning: false
+
+footprint_model:
+  type: polygon
+  vertices: [[-0.30, -0.15], [0.30, -0.15], [0.30, 0.15], [-0.30, 0.15]]
+include_costmap_obstacles: true
+costmap_obstacles_behind_robot_dist: 1.70
+min_obstacle_dist: 0.04
+inflation_dist: 0.12
+weight_obstacle: 60.0

@@ -146,7 +146,7 @@
       </div>
       <section class="operations" aria-label="实车操作">
         <section class="panel operation">
-          <h2><svg viewBox="0 0 24 24"><path d="M5 21V4m0 1c6-6 8 4 15-1v10c-7 5-9-5-15 1"/></svg>期末任务<span id="taskFlag">待命</span></h2>
+          <h2><svg viewBox="0 0 24 24"><path d="M5 21V4m0 1c6-6 8 4 15-1v10c-7 5-9-5-15 1"/></svg>期末任务<button id="preflight" aria-haspopup="dialog" aria-controls="preflightDialog" title="只读查看当前发车条件" disabled>预检</button><span id="taskFlag">待命</span></h2>
           <p id="taskDetail">加载期末图并定位，确认自动驾驶后才发车</p>
           <div><button class="primary" id="begin" disabled>准备起点定位</button><button id="abortTask" hidden>取消</button></div>
         </section>
@@ -171,6 +171,15 @@
       </section>
       <footer><span id="info">等待车端数据</span><span>空格停止本组任务或遥控 · 不影响其他控制器</span></footer>
     </main>
+    <dialog id="preflightDialog" aria-labelledby="preflightTitle">
+      <form method="dialog">
+        <h2 id="preflightTitle">发车预检</h2>
+        <p id="preflightSummary" aria-live="polite"></p>
+        <ul id="preflightIssues"></ul>
+        <p>结果随车端状态更新。查看预检不会切换地图或启动任务。</p>
+        <button autofocus>关闭</button>
+      </form>
+    </dialog>
     <dialog id="dialog">
       <form method="dialog">
         <h2 id="title"></h2>

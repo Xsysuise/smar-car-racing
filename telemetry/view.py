@@ -14,7 +14,8 @@ from pathlib import Path
 
 from .agent import master_pid
 from .handover import SERVICE_ERRORS, Handover, speeds
-from .navigation import TEB, Run, course, stopped
+from .lidar import g6_issue
+from .navigation import GLOBAL, TEB, Run, course, stopped
 from .signals import orientation
 from .storage import PROFILES
 
@@ -125,7 +126,13 @@ class Reader:
         self.last_scan = (
             msg.header,
             now,
-            dict(seq=self.seq, mm=mm, angle=msg.angle_min, step=msg.angle_increment),
+            dict(
+                seq=self.seq,
+                mm=mm,
+                angle=msg.angle_min,
+                step=msg.angle_increment,
+                issue=g6_issue(msg.scan_time, msg.time_increment, len(mm)),
+            ),
         )
 
     def odometry(self, msg):
@@ -166,6 +173,17 @@ class Reader:
         if source == WEB:
             self.last_web = time.monotonic()
         if source == self.ros.get_name() or (source == PLANNER and self.run.owns()):
+            return
+        # move_base may send its final zero just after cancellation has been
+        # acknowledged. Do not confuse that brake with a new driver's input.
+        mission = self.run.mission
+        if (
+            source == PLANNER
+            and mission is not None
+            and mission.state in ("SCAN_HOLD", "VERIFY", "RETRY", "STOPPING")
+            and msg.linear.x == 0.0
+            and msg.angular.z == 0.0
+        ):
             return
         if (
             source == WEB
@@ -226,6 +244,7 @@ class Reader:
         return dict(
             scan=points,
             scan_age=round(sa, 3),
+            scan_issue=scan[2].get("issue", "") if scan else "",
             hz=round(hz, 1),
             odom_age=round(oa, 3),
             odom=odom[2] if oa <= 0.5 else None,
@@ -262,15 +281,25 @@ def manual_ready(frame):
     return frame.get("bridge") is True and odometry_ready(frame)
 
 
-def ready(frame):
-    """Autonomy still requires current lidar in the vehicle frame."""
+def ready(frame, *, running=False):
+    """A stale but valid last frame may only enter an existing mission's stop path."""
     scan = frame.get("scan")
+    age = frame.get("scan_age", 99)
     return bool(
         odometry_ready(frame)
         and scan
+        and not frame.get("scan_issue")
         and scan.get("mount")
         and any(scan.get("mm", ()))
-        and 0 <= frame.get("scan_age", 99) <= 0.75
+        and (
+            0 <= age <= 0.75
+            or (
+                running
+                and 0.75 < age < 3.0
+                and type(scan.get("seq")) is int
+                and scan["seq"] > 0
+            )
+        )
     )
 
 
@@ -278,6 +307,8 @@ def ready(frame):
 class Topology:
     bridge: bool = False
     planner: bool = False
+    global_planner: bool = False
+    preview: bool = False
     teb: bool = False
     exclusive: bool = False
     web: bool = False
@@ -305,6 +336,14 @@ def topology(ros, shared, local_publisher=False):
         and ros.get_param("/move_base/base_local_planner", "")
         == "teb_local_planner/TebLocalPlannerROS"
     )
+    global_planner = (
+        planner
+        and GLOBAL + "/set_parameters" in services
+        and ros.get_param("/move_base/base_global_planner", "")
+        == "global_planner/GlobalPlanner"
+    )
+    preview_topic = "/xsysuise_racing/preview/cmd_vel"
+    preview = PLANNER in pubs.get(preview_topic, ())
     web = WEB in sources
     allowed = {PLANNER}
     if shared:
@@ -315,6 +354,8 @@ def topology(ros, shared, local_publisher=False):
     problem = ""
     if other:
         problem = "其他控制源已注册 · " + "、".join(sorted(other))
+    elif preview and (subs.get(preview_topic) or PLANNER in sources):
+        problem = "预览速度被订阅或接入底盘"
     elif (PLANNER in sources or statuses) and not planner:
         problem = "无法核实 move_base 目标"
     elif shared and web:
@@ -330,6 +371,8 @@ def topology(ros, shared, local_publisher=False):
         bridge=chain and (not shared or web),
         planner=planner,
         teb=teb,
+        global_planner=global_planner,
+        preview=preview,
         exclusive=chain and planner and PLANNER in sources and not problem,
         web=web,
         problem=problem,
@@ -391,6 +434,8 @@ class Controller:
             bridge=g.bridge,
             planner=g.planner,
             teb=g.teb,
+            global_planner=g.global_planner,
+            preview=g.preview,
             exclusive=g.exclusive
             and quiet
             and not self.drive.active
@@ -478,7 +523,7 @@ class Controller:
             and cmd.get("ackStop") is None
             and not moving
             and fresh
-            and ready(frame),
+            and ready(frame, running=r.run.mission is not None),
         )
         self.review_stop(frame, cmd, manual, fresh, now)
         connected = False

@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Team car only. No arguments inspect readiness. --preview starts isolated navigation.
+set -eo pipefail
+umask 077
+case "$#:${1:-}" in
+    0:|1:--preview) ;;
+    *) echo "Usage: bash scripts/race_stack.sh [--preview]" >&2; exit 2 ;;
+esac
+mode=${1:-}
+set --
+cd "$(dirname "$0")/.."
+[[ "$(pwd -P)" == "$HOME/xsysuise_racing/repo" ]] ||
+    { echo "请在车端本组独立仓库执行" >&2; exit 2; }
+source scripts/team_env.bash
+[[ "$ROS_MASTER_URI" == http://127.0.0.1:11321 && "$ROS_HOSTNAME" == 127.0.0.1 ]] || exit 2
+if [[ "$mode" == --preview ]]; then
+    exec 9>"$TEAM_ROOT/run/navigation.lock"
+    flock -n 9 || { echo "本组导航预览已占用" >&2; exit 1; }
+fi
+timeout 12s python3 -B - <<'PY'
+import os
+from hashlib import sha256
+from pathlib import Path
+import time
+from urllib.parse import urlsplit
+
+import rospkg
+from competition.check_map import YAML_HASH, PGM_HASH
+from telemetry.agent import master_pid
+from telemetry.navigation import stopped
+from telemetry.view import CONVERTER, Reader, ready, stamp_age
+
+uri = os.environ["ROS_MASTER_URI"]
+pid = master_pid(uri)
+if not pid:
+    raise SystemExit("本组 11321 未运行，未启动任何服务")
+maps = Path(os.environ["TEAM_ROOT"]) / "run/maps/competition"
+for name, digest in (("map.yaml", YAML_HASH), ("map.pgm", PGM_HASH)):
+    src = maps / name
+    if not src.is_file() or sha256(src.read_bytes()).hexdigest() != digest:
+        raise SystemExit("期末地图缺失或原件校验失败 " + str(src))
+packages = rospkg.RosPack()
+for name in ("map_server", "amcl", "move_base", "global_planner", "costmap_2d", "teb_local_planner"):
+    try:
+        packages.get_path(name)
+    except rospkg.ResourceNotFound:
+        raise SystemExit("缺少本组导航依赖 " + name)
+if Path(packages.get_path("scorpio_web_teleop")).resolve() != Path.cwd() / "car_packages/scorpio_web_teleop":
+    raise SystemExit("导航启动包来自其他工作空间")
+
+import rospy
+import tf2_ros
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import LaserScan
+
+def inspect_graph():
+    code, _, actual = rospy.get_master().getUri()
+    if code != 1 or urlsplit(actual).port != 11321:
+        raise SystemExit("当前 master 并非本组 11321")
+    if master_pid(uri) != pid or rospy.get_param("/use_sim_time", False):
+        raise SystemExit("本组 master 已改变或正在使用仿真时钟")
+    code, _, graph = rospy.get_master().getSystemState()
+    if code != 1:
+        raise SystemExit("无法检查本组 ROS 图")
+    pub, sub, srv = map(dict, graph)
+    nodes = {n for group in graph for _, names in group for n in names}
+    clashes = {n for n in nodes if "gmapping" in n.lower() or
+               n.rsplit("/", 1)[-1] in ("map_server", "amcl", "move_base", "web_teleop")}
+    preview = "/xsysuise_racing/preview/cmd_vel"
+    for topic in ("/map", "/amcl_pose", "/initialpose", "/cmd_vel", "/move_base/status",
+                  "/move_base/goal", "/move_base_simple/goal", "/xsysuise_racing/unused/simple_goal", preview):
+        clashes.update(pub.get(topic, ()))
+    clashes.update(set(pub.get("/ackermann_cmd", ())) - {CONVERTER})
+    clashes.update(sub.get(preview, ()))
+    clashes.update(srv.get("/static_map", ()))
+    if clashes:
+        raise SystemExit("本组地图、导航或控制链存在冲突 " + ", ".join(sorted(clashes)))
+    for topic in ("/scan", "/odometry/filtered"):
+        if len(pub.get(topic, ())) != 1:
+            raise SystemExit(topic + " 需要唯一发布者")
+
+rospy.init_node("race_preview_check", anonymous=True, disable_rosout=True)
+inspect_graph()
+tf = tf2_ros.Buffer(rospy.Duration(4))
+listener = tf2_ros.TransformListener(tf)
+reader = Reader(rospy, tf)
+reader.tf_error = tf2_ros.TransformException
+scan = rospy.Subscriber("/scan", LaserScan, reader.scan, queue_size=1)
+odom = rospy.Subscriber("/odometry/filtered", Odometry, reader.odometry, queue_size=1)
+deadline = time.monotonic() + 4
+while time.monotonic() < deadline:
+    time.sleep(0.08)
+    if tf.can_transform("map", "odom", rospy.Time(0)):
+        raise SystemExit("已存在 map 到 odom 的变换")
+    frame = reader.snapshot()
+    if not (reader.seq >= 2 and ready(frame) and stopped(frame)):
+        continue
+    body, stamp = reader.transform("odom", "base_footprint")
+    laser, mount_stamp = reader.transform("base_footprint", "laser_frame")
+    now = rospy.get_time()
+    if (body and laser and reader.last_scan[0].frame_id.strip("/") == "laser_frame"
+            and stamp_age(stamp, now) <= 0.4
+            and (mount_stamp == 0 or stamp_age(mount_stamp, now) <= 0.4)):
+        inspect_graph()
+        print("本组地图、扫描、里程计、停车、TF 和控制源检查通过")
+        break
+else:
+    raise SystemExit("预检未通过，请检查有效 /scan、/odometry/filtered、停稳状态和 TF")
+PY
+if [[ "$mode" == --preview ]]; then
+    exec roslaunch --wait scorpio_web_teleop race_navigation.launch enable_drive:=false
+fi

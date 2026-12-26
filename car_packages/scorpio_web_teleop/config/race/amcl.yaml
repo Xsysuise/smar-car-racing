@@ -1,0 +1,32 @@
+# Only AMCL owns map -> odom. The existing EKF owns odom -> base_footprint.
+global_frame_id: map
+odom_frame_id: odom
+base_frame_id: base_footprint
+use_map_topic: true
+first_map_only: true
+tf_broadcast: true
+transform_tolerance: 0.30
+save_pose_rate: -1.0
+
+# Provisional start from competition.course.START, variances in m² and rad².
+initial_pose_x: -1.082
+initial_pose_y: 5.312
+initial_pose_a: 0.0
+initial_cov_xx: 0.01
+initial_cov_yy: 0.01
+initial_cov_aa: 0.0225
+
+odom_model_type: diff-corrected
+laser_model_type: likelihood_field
+laser_max_beams: 90
+laser_min_range: 0.10
+laser_max_range: 6.0
+laser_sigma_hit: 0.12
+laser_likelihood_max_dist: 1.0
+min_particles: 350
+max_particles: 1800
+kld_err: 0.03
+kld_z: 0.99
+update_min_d: 0.015
+update_min_a: 0.025
+resample_interval: 1

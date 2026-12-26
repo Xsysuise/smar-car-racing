@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 from competition import course
 from telemetry.handover import Handover
-from telemetry.navigation import GRID, TEB
+from telemetry.navigation import GLOBAL, GRID, TEB
 from telemetry.view import (
     CONVERTER,
     DRIVER,
@@ -41,13 +41,21 @@ class VehicleControl(TestCase):
             WEB + "/command_timeout": 0.5,
             WEB + "/port": 8080,
             WEB + "/bind_host": "127.0.0.1",
+            PLANNER + "/base_global_planner": "global_planner/GlobalPlanner",
             PLANNER + "/base_local_planner": "teb_local_planner/TebLocalPlannerROS",
         }
         self.ros.get_param.side_effect = self.params.get
         self.ros.get_master().getSystemState.return_value = (
             1,
             "",
-            (self.pubs, self.subs, {TEB + "/set_parameters": [PLANNER]}),
+            (
+                self.pubs,
+                self.subs,
+                {
+                    TEB + "/set_parameters": [PLANNER],
+                    GLOBAL + "/set_parameters": [PLANNER],
+                },
+            ),
         )
         self.state = {
             "ros_ok": True,
@@ -166,6 +174,43 @@ class VehicleControl(TestCase):
         self.now += 0.3
         self.controls.drive.watchdog()
         self.assertEqual(self.posts, ["/api/cmd", "/api/stop"] * 3)
+
+    @patch.object(course, "CALIBRATED", True)
+    def test_stale_scan_cancels_before_a_single_replan(self):
+        self.navigation()
+        self.observations["scan"]["seq"] = 1
+        self.planner.nav.result.return_value = "ACTIVE"
+        self.assertEqual(self.step(self.auto)["mission"]["state"], "NAVIGATING")
+        heartbeat = {
+            "manual": False,
+            "mission": dict(self.auto["mission"], launch=False),
+        }
+        self.observations["scan_age"] = 0.8
+        self.assertEqual(self.step(heartbeat)["mission"]["state"], "SCAN_HOLD")
+        self.planner.nav.cancel.assert_called_once()
+        self.planner.nav.result.return_value = "CANCELLED"
+        self.step(heartbeat)
+        self.reader.command(message(PLANNER))
+        self.observations["scan_age"] = 0.1
+        self.observations["scan"]["seq"] = 2
+        for _ in range(8):
+            self.assertEqual(self.step(heartbeat)["mission"]["state"], "SCAN_HOLD")
+        self.planner.nav.send.assert_called_once()
+        self.reader.last_status = self.now
+        self.observations["scan"]["seq"] = 3
+        self.assertEqual(self.step(heartbeat)["mission"]["state"], "NAVIGATING")
+        self.assertEqual(self.planner.nav.send.call_count, 2)
+        self.observations["scan_age"] = 1
+        self.assertEqual(self.step(heartbeat)["mission"]["state"], "STOPPING")
+
+    @patch.object(course, "CALIBRATED", True)
+    def test_multiturn_scan_blocks_only_autonomy(self):
+        self.navigation()
+        self.observations["scan_issue"] = "G6 扫描疑似跨圈合帧"
+        f = self.step(self.auto)
+        self.assertEqual(f["mission"]["state"], "FAILED")
+        self.planner.nav.send.assert_not_called()
+        self.assertTrue(self.step(self.hand)["driving"])
 
     def test_graph_requires_the_driver_and_no_competing_writers(self):
         self.subs["/ackermann_cmd"] = ["/monitor"]

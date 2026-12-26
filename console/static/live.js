@@ -194,6 +194,7 @@
     mark("scanStatus",
       !seen ? "视口未就绪" : lost ? "扫描中断" : waiting ? "等待扫描" : uneven ? "间隔波动" : "实时扫描",
       !seen || waiting ? "warn" : lost ? "lost" : uneven ? "warn" : "good");
+    $("scanStatus").title = state.sample?.scan_issue || "RViz 最近接收的激光扫描状态";
     text("frameAge", Number.isFinite(age) ? fmt(age, 2) + " s" : "");
     text("beam", state.beams ? state.beams + " 点" : "—");
     $("frameAge").classList.toggle("warn", age > 0.75);
@@ -358,6 +359,30 @@
     const t = Math.max(0, Math.floor(Date.now()/1000 - start));
     return Math.floor(t/60) + " 分 " + String(t%60).padStart(2,"0") + " 秒";
   }
+  function preflightLocked() {
+    const f = state.sample;
+    return setupLocked() || keys.size > 0 || pointer !== null || !!f?.driving ||
+      Math.abs(f?.v) > 0.015 || Math.abs(f?.w) > 0.05;
+  }
+  function showPreflight() {
+    const items = Array.isArray(state.preflight) ? state.preflight : null;
+    const list = $("preflightIssues"), signature = JSON.stringify(items);
+    if (list.dataset.signature === signature) return;
+    list.dataset.signature = signature;
+    flag("preflightSummary", !items ? "等待预检数据" : items.length ?
+      items.length + " 项条件未满足" : "当前检查通过，仍需驾驶员确认自动驾驶",
+      items && !items.length ? "good" : "warn");
+    list.replaceChildren(...(items || []).map(reason => {
+      const li = document.createElement("li");
+      li.textContent = reason;
+      return li;
+    }));
+  }
+  $("preflight").onclick = () => {
+    if (!state || preflightLocked() || $("dialog").open) return;
+    showPreflight();
+    $("preflightDialog").showModal();
+  };
   function operations() {
     const t = state.task, r = state.recording, s = state.survey;
     const mapping = s.state === "mapping", driving = state.mode === "auto" || state.mode === "stopping";
@@ -369,8 +394,8 @@
     }
     text("phaseLabel",driving ? "任务执行阶段" : t.preparing ? "定位准备 · 手动" : "赛道阶段估计");
     const label = {IDLE:"待命",LOCALIZING:"起点定位",BLOCKED:"未放行",STOPPING:"停车核验",ABORTED:"已取消",
-      UNCONFIRMED:"核查停车",FAILED:"失败",FINISHED:"已完成"}[t.state] || "执行中";
-    flag("taskFlag",label,["UNCONFIRMED","BLOCKED","FAILED"].includes(t.state) ? "warn" : t.active ? "good" : "");
+      SCAN_HOLD:"停车等待扫描",UNCONFIRMED:"核查停车",FAILED:"失败",FINISHED:"已完成"}[t.state] || "执行中";
+    flag("taskFlag",label,["SCAN_HOLD","UNCONFIRMED","BLOCKED","FAILED"].includes(t.state) ? "warn" : t.active ? "good" : "");
     const retry = retryLocalization();
     details("taskDetail",t.state==="LOCALIZING" ? (retry ? "定位已结束，请重新定位并核对起点" :
       state.map.state==="matched" ? "已匹配，请核对起点和车头方向" : "正在起点定位，可在 RViz 指定位姿") :
@@ -378,6 +403,11 @@
     text("begin",driving ? "停止任务" : retry ? "重新定位起点" : t.preparing ? "确认自动驾驶" : "准备起点定位");
     $("begin").classList.toggle("launch", t.preparing && !retry);
     $("begin").disabled = driving ? state.mode === "stopping" : mapping || setupLocked();
+    $("preflight").disabled = preflightLocked();
+    if ($("preflightDialog").open) {
+      if ($("preflight").disabled) $("preflightDialog").close();
+      else showPreflight();
+    }
     $("abortTask").hidden = !t.preparing;
     const recorder = {idle:"待机",starting:"连接相机",recording:"录制中",closing:"封装中",transferring:"传输中",
       saved:"已保存",interrupted:"待核实",retry:"传输失败",checking:"查询中",error:"录制失败"};
@@ -474,7 +504,7 @@
       state.mode !== "manual" || (state.armed && !token);
   }
   function canInput() {
-    return (token || pendingClaim) && !transitioning && !$("dialog").open && focused() && fresh() &&
+    return (token || pendingClaim) && !transitioning && !$("dialog").open && !$("preflightDialog").open && focused() && fresh() &&
       (state.mode === "manual" || (!connected && state.mode === "unconfirmed"));
   }
   function renderManual() {
@@ -570,6 +600,7 @@
   };
   $("stop").onclick = () => {
     if ($("dialog").open) $("dialog").close();
+    if ($("preflightDialog").open) $("preflightDialog").close();
     stopped++;
     drop(false);
     owner = undefined;
@@ -663,7 +694,8 @@
       if (!e.repeat && e.type === "keydown") $("stop").click();
       return;
     }
-    if (e.key === "Escape") {
+    if ($("preflightDialog").open) return;
+    if (e.key === "Escape" && e.type === "keydown") {
       if (picking) setPicking(false);
       document.querySelector(".expanded")?.classList.remove("expanded");
       if (token || pendingClaim) drop();
@@ -834,6 +866,7 @@
       renderer: "本机服务未连接，重试中",
       location: null,
       message: "本机服务未连接",
+      preflight:null,
       armed: false,
       blocked: "等待重连",
     };

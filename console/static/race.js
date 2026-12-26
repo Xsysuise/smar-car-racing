@@ -10,6 +10,7 @@
     VERIFY: "核实停稳",
     REACHED: "已到达",
     RETRY: "重规划",
+    SCAN_HOLD: "停车等待扫描",
     FINISHED: "已完成",
     STOPPING: "核实停车",
     FAILED: "未完成",

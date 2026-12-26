@@ -72,7 +72,7 @@ def geometry():
                 length=round(sum(r["length"] for r in rows), 2),
                 ok=detour_ok
                 and all(
-                    not r["conflicts"] and (r["radius"] is None or r["radius"] >= 0.25) for r in rows
+                    not r["conflicts"] and (r["radius"] is None or r["radius"] >= course.MIN_TURNING_RADIUS) for r in rows
                 ),
             )
         data["map"] = "verified"

@@ -2,10 +2,19 @@
   <!-- 常驻底盘 + G6；建图/导航阶段切换时不重启底盘，不重启 roscore -->
   <arg name="model_red" default="false"/>
   <arg name="hall_encoder" default="false"/>
-  <include file="$(find scorpio_bringup)/launch/driver_bringup.launch">
-    <arg name="model_red" value="$(arg model_red)"/>
-    <arg name="hall_encoder" value="$(arg hall_encoder)"/>
-    <arg name="laser_enable" value="false"/>
-  </include>
-  <include file="$(find scorpio_web_teleop)/launch/g6_lidar.launch"/>
+  <arg name="lidar_profile" default="baseline"/>
+  <group if="$(eval optenv('ROS_MASTER_URI', '') == 'http://127.0.0.1:11321')">
+    <include file="$(find scorpio_bringup)/launch/driver_bringup.launch">
+      <arg name="model_red" value="$(arg model_red)"/>
+      <arg name="hall_encoder" value="$(arg hall_encoder)"/>
+      <arg name="laser_enable" value="false"/>
+    </include>
+    <!-- The silver URDF already owns the camera depth and colour frames.
+         Keep D435 image streams without a second publisher for those TFs. -->
+    <param unless="$(arg model_red)" name="/camera/realsense2_camera/publish_tf"
+           type="bool" value="false"/>
+    <include file="$(find scorpio_web_teleop)/launch/g6_lidar.launch">
+      <arg name="profile" value="$(arg lidar_profile)"/>
+    </include>
+  </group>
 </launch>

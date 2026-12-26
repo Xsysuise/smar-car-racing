@@ -1,0 +1,129 @@
+"""Cross-check the team navigation profile against the mission without ROS."""
+
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from unittest.mock import Mock
+
+import yaml
+
+from competition import course, move_base
+from telemetry.navigation import TEB, Planner
+
+PACKAGE = Path(__file__).resolve().parents[1] / "car_packages" / "scorpio_web_teleop"
+
+
+def params(name):
+    return yaml.safe_load((PACKAGE / "config" / "race" / (name + ".yaml")).read_text())
+
+
+class RaceStack(unittest.TestCase):
+    def test_only_team_nodes_and_preview_by_default(self):
+        launch = ET.parse(PACKAGE / "launch" / "race_navigation.launch")
+        self.assertEqual(
+            launch.find("arg[@name='enable_drive']").get("default"), "false"
+        )
+        group = launch.find("group")
+        self.assertIn(
+            "env('ROS_MASTER_URI') == 'http://127.0.0.1:11321'", group.get("if")
+        )
+        self.assertEqual(
+            {node.get("name") for node in launch.findall(".//node")},
+            {"map_server", "amcl", "move_base"},
+        )
+        self.assertFalse(launch.findall(".//include"))
+        planner = group.find("node[@name='move_base']")
+        route = planner.find("remap[@from='/cmd_vel']")
+        self.assertEqual(route.get("unless"), "$(arg enable_drive)")
+        self.assertEqual(route.get("to"), "/xsysuise_racing/preview/cmd_vel")
+        self.assertIsNotNone(planner.find("remap[@from='/move_base_simple/goal']"))
+        self.assertIsNotNone(planner.find("rosparam[@ns='TebLocalPlannerROS']"))
+
+    def test_segment_switch_and_restore_both_planners(self):
+        p = Planner.__new__(Planner)
+        p.local = Mock()
+        p.global_planner = Mock()
+        p.original = {}
+        for client, defaults in (
+            (p.local, params("teb")),
+            (p.global_planner, params("move_base")["GlobalPlanner"]),
+        ):
+            client.get_configuration.return_value = defaults
+            client.update_configuration.side_effect = lambda config: dict(config)
+        for leg in course.course("B"):
+            self.assertTrue(
+                p.apply(move_base.profile(leg), move_base.global_profile(leg))
+            )
+            bay = leg.key in ("park", "exit")
+            self.assertEqual(
+                p.local.update_configuration.call_args.args[0][
+                    "global_plan_overwrite_orientation"
+                ],
+                not bay,
+            )
+            self.assertEqual(
+                p.global_planner.update_configuration.call_args.args[0],
+                {
+                    "orientation_mode": 2 if bay else 1,
+                    "cost_factor": 0.01 if leg.axis_limit else 3.0,
+                },
+            )
+        p.close()
+        p.global_planner.update_configuration.assert_called_with(
+            {"orientation_mode": 1, "cost_factor": 3.0}
+        )
+        saved = p.local.update_configuration.call_args.args[0]
+        for k, v in saved.items():
+            self.assertEqual(v, params("teb")[k])
+
+    def test_localization_and_live_costmaps(self):
+        amcl, layers, mb = params("amcl"), params("costmap"), params("move_base")
+        self.assertEqual(
+            [amcl["initial_pose_" + key] for key in ("x", "y", "a")],
+            [course.START.x, course.START.y, course.START.yaw],
+        )
+        self.assertEqual(amcl["base_frame_id"], layers["robot_base_frame"])
+        self.assertEqual(amcl["global_frame_id"], mb["global_costmap"]["global_frame"])
+        self.assertEqual(amcl["odom_frame_id"], mb["local_costmap"]["global_frame"])
+        self.assertFalse(mb["GlobalPlanner"]["allow_unknown"])
+        self.assertFalse(mb["clearing_rotation_allowed"])
+        self.assertFalse(mb["recovery_behavior_enabled"])
+        self.assertTrue(mb["local_costmap"]["always_send_full_costmap"])
+        self.assertLess(1 / mb["local_costmap"]["publish_frequency"], 0.75)
+        self.assertEqual(layers["walls"]["map_topic"], "/map")
+        laser = layers["obstacles"][layers["obstacles"]["observation_sources"]]
+        self.assertEqual(laser["topic"], "/scan")
+        self.assertTrue(laser["marking"] and laser["clearing"])
+        self.assertTrue(0 < laser["expected_update_rate"] <= 0.75)
+
+    def test_teb_can_accept_every_leg(self):
+        teb = params("teb")
+        self.assertEqual(TEB, "/move_base/TebLocalPlannerROS")
+        self.assertEqual(
+            params("move_base")["base_local_planner"],
+            "teb_local_planner/TebLocalPlannerROS",
+        )
+        self.assertFalse(teb["cmd_angle_instead_rotvel"])
+        self.assertEqual(teb["odom_topic"], "/odometry/filtered")
+        self.assertEqual(teb["min_turning_radius"], course.MIN_TURNING_RADIUS)
+        footprint = params("costmap")["footprint"]
+        self.assertEqual(teb["footprint_model"]["vertices"], footprint)
+        for index, size in enumerate((course.LENGTH, course.WIDTH)):
+            axis = [point[index] for point in footprint]
+            self.assertAlmostEqual(max(axis) - min(axis), size)
+        for bay in "AB":
+            for leg in course.course(bay):
+                profile = move_base.profile(leg)
+                self.assertTrue(profile.keys() <= teb.keys())
+                for name in ("max_vel_x", "max_vel_x_backwards"):
+                    self.assertLess(teb["penalty_epsilon"], profile[name])
+                    self.assertLessEqual(profile[name], teb["max_vel_trans"])
+                self.assertLessEqual(profile["xy_goal_tolerance"], leg.tolerance)
+                self.assertLessEqual(profile["yaw_goal_tolerance"], leg.heading)
+                if leg.key == "park":
+                    approach = next(p for p in course.course(bay) if p.key == "align")
+                    depth = leg.target.distance(approach.target)
+                    self.assertGreater(
+                        teb["costmap_obstacles_behind_robot_dist"], depth
+                    )
+                    self.assertGreater(teb["max_global_plan_lookahead_dist"], depth)

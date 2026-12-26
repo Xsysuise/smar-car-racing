@@ -53,7 +53,7 @@ for pkg in scorpio_web_teleop scorpio_navigation scorpio_base scorpio_bringup yd
     printf "%s -> %s\n" "$pkg" "$dir"
 done
 # Parse the complete include chains offline, without starting any ROS node.
-for file in driver_g6 web_teleop mapping_nodes nav_nodes; do
+for file in driver_g6 web_teleop mapping_nodes nav_nodes race_navigation; do
     roslaunch --nodes scorpio_web_teleop "$file.launch" > "$base/run/logs/$file.nodes"
     echo "$file.launch parsed"
 done

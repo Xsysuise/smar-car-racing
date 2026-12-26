@@ -6,14 +6,15 @@ from bisect import bisect_right
 from dataclasses import replace
 from math import atan2, cos, degrees, sin, sqrt
 
-from .course import START, Pose, traces, detour, inspect, check_detour
+from .course import MIN_TURNING_RADIUS, START, Pose, traces, detour, inspect, check_detour
 from .mission import LIMIT, Mission, Reading, TERMINAL
 
 SCENARIOS = {
     "normal": "标准流程",
     "detour": "内场障碍重规划",
     "alignment": "坡前对正失败",
-    "scan": "激光过期",
+    "scan": "坡道断扫终止",
+    "dropout": "普通路段断扫恢复",
     "takeover": "控制权被接管",
     "rear": "倒库后方受阻",
     "slip": "倒车里程不足",
@@ -32,10 +33,14 @@ class VirtualCar:
         self.calls = []
         self.time = 0.0
         self.cancel_count = 0
+        self.frame = 1
 
     def send(self, leg):
+        resume = self.status == "CANCELLED" and self.calls[-1:] == [leg.key]
         self.leg = leg
-        self.time = self.distance = 0.0
+        self.time = 0.0
+        if not resume:
+            self.distance = 0.0
         index = self.mission.index
         self.path = self.paths[index]
         self.calls.append(leg.key)
@@ -60,21 +65,27 @@ class VirtualCar:
     def observe(self):
         key = getattr(getattr(self, "leg", None), "key", "")
         inject = self.time >= 2
+        # Simulate a single missing interval. The observation clock advances
+        # during cancellation even though the robot is stationary.
+        missing = self.scenario == "dropout" and 12 < self.frame <= 24
+        age = 0.08 + (self.frame - 12) * STEP if missing else 0.08
         return Reading(
             self.pose,
             self.speed,
             self.turn,
             self.travel,
             0.02,
-            1.0 if self.scenario == "scan" and key == "cross" and inject else 0.08,
+            1.0 if self.scenario == "scan" and key == "cross" and inject else age,
             0.03,
             not (self.scenario == "takeover" and inject),
             True,
             True,
             not (self.scenario == "rear" and key == "park" and inject),
+            scan_seq=12 if missing else self.frame,
         )
 
     def advance(self):
+        self.frame += 1
         if self.status != "ACTIVE":
             return
         self.time += STEP
@@ -165,7 +176,10 @@ def main():
     if args.verify:
         rows = inspect(args.bay)
         if (
-            any(r["conflicts"] or (r["radius"] is not None and r["radius"] < 0.25) for r in rows)
+            any(
+                r["conflicts"] or (r["radius"] is not None and r["radius"] < MIN_TURNING_RADIUS)
+                for r in rows
+            )
             or not check_detour()
         ):
             parser.error("预演路径未通过静态检查")

@@ -876,6 +876,7 @@ dialog p {
   font-variant-numeric: tabular-nums;
   color: #bfd5e4;
 }
+#scanStatus {pointer-events:auto;cursor:help}
 #scanStatus.lost {
   color: var(--red);
 }
@@ -983,6 +984,16 @@ dialog p {
 .operation > div:last-child button:first-child {flex:1}
 .operation button {font-weight:600;height:36px}
 #begin.launch {color:#241802; background:var(--amber); border-color:var(--amber)}
+#preflight {font-size:12px; height:23px; padding:0 9px; color:var(--blue)}
+#preflightDialog {width:410px;max-height:85vh;overflow:auto}
+#preflightDialog p {font-size:13px;margin:12px 0}
+#preflightSummary {font-weight:600}
+#preflightIssues {padding-left:1.3em;font-size:14px;line-height:1.6;overflow-wrap:anywhere}
+#preflightIssues li {display:list-item;white-space:normal;color:var(--text);font-size:inherit}
+#preflightIssues li::after {content:none}
+#preflightIssues li + li {margin-top:6px}
+#preflightIssues li::marker {color:var(--amber)}
+#preflightDialog button {width:100%}
 .rates label {display:grid;grid-template-columns:auto 1fr 80px;align-items:center;gap:8px}
 .rates output {text-align:right; font:13px var(--mono); color:var(--text)}
 .rates input {width:100%; min-width:0; margin:0; accent-color:var(--mint); cursor:pointer}

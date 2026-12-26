@@ -44,6 +44,7 @@ def frame(**extra):
         calibrated=True,
         planner=True,
         teb=True,
+        global_planner=True,
         costmap=True,
         exclusive=True,
     )

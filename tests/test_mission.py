@@ -53,7 +53,7 @@ class MissionTests(TestCase):
             "slip": "park",
             "timeout": "load",
         }
-        self.assertEqual(set(SCENARIOS), set(cases) | {"normal", "detour"})
+        self.assertEqual(set(SCENARIOS), set(cases) | {"normal", "detour", "dropout"})
         for scenario, last in cases.items():
             r = Rehearsal("B", scenario)
             out = r.finish()
@@ -61,6 +61,81 @@ class MissionTests(TestCase):
             self.assertEqual(r.car.calls[-1], last)
             self.assertLessEqual(r.car.calls.count(last), 2)
             self.assertTrue(out["reason"])
+
+    def test_scan_recovery_retries_current_goal_without_resetting_timeout(self):
+        for bay in "AB":
+            r = Rehearsal(bay, "dropout")
+            original = r.mission.deadline
+            while r.steps < 30:
+                r.step()
+            self.assertEqual(r.car.calls, ["load", "load"])
+            self.assertEqual(r.car.cancel_count, 1)
+            self.assertEqual(r.mission.deadline, original)
+            self.assertEqual(r.finish()["state"], "FINISHED")
+
+    def test_scan_hold_waits_for_ack_stop_and_two_different_frames(self):
+        r = Rehearsal("A")
+        m, car = r.mission, r.car
+        observation = car.observe()
+        m.tick(0.1, replace(observation, scan_age=0.8))
+        self.assertEqual(m.state, "SCAN_HOLD")
+        car.status = "ACTIVE"
+        for i in range(2, 11):
+            m.tick(i / 10, replace(observation, scan_seq=i))
+        self.assertEqual(car.calls, ["load"])
+        car.status = "CANCELLED"
+        for i in range(11, 20):
+            m.tick(i / 10, replace(observation, scan_seq=11))
+        self.assertEqual(car.calls, ["load"])
+        m.tick(2.0, replace(observation, scan_seq=12, velocity=0.1))
+        self.assertEqual(car.calls, ["load"])
+        for i in range(21, 28):
+            m.tick(i / 10, replace(observation, scan_seq=i))
+        self.assertEqual(car.calls, ["load", "load"])
+        m.tick(2.8, replace(observation, scan_seq=27, scan_age=0.9))
+        self.assertEqual(m.state, "STOPPING")
+
+    def test_scan_hold_never_overrides_a_fault_or_abort(self):
+        for change in (
+            {"scan_seq": None},
+            {"pose_age": 1.0},
+            {"owns_control": False},
+            {"avoidance_ready": False},
+            {"map_matches": False},
+            {"blocked": True},
+            {"pose": course.Pose(0, 0, 0)},
+        ):
+            r = Rehearsal("B")
+            r.mission.tick(0.1, replace(r.car.observe(), scan_age=0.9, **change))
+            self.assertEqual(r.mission.state, "STOPPING")
+        for abort in (False, True):
+            r = Rehearsal("A")
+            r.mission.tick(0.1, replace(r.car.observe(), scan_age=0.8))
+            r.mission.tick(0.2, replace(r.car.observe(), owns_control=abort), abort)
+            self.assertEqual(r.mission.state, "STOPPING")
+            self.assertEqual(r.car.cancel_count, 1)
+            self.assertEqual(r.car.calls, ["load"])
+
+    def test_missing_cancel_ack_cannot_resume(self):
+        r = Rehearsal("B")
+        r.car.cancel = Mock()
+        r.mission.tick(0.1, replace(r.car.observe(), scan_age=0.8))
+        for i in range(2, 34):
+            r.mission.tick(i / 10, replace(r.car.observe(), scan_seq=i))
+        r.car.cancel.assert_called_once()
+        self.assertEqual(r.mission.state, "UNCONFIRMED")
+        self.assertEqual(r.car.calls, ["load"])
+
+    def test_axis_and_heading_budget_account_for_rotating_corners(self):
+        for bay, clearance in (("A", 0.05), ("B", 0.25)):
+            for leg in course.course(bay):
+                if not leg.axis_limit:
+                    continue
+                width = leg.axis_limit + course.LENGTH * math.sin(leg.heading) / 2
+                self.assertLess(width, 0.065 if leg.key == "cross" else clearance)
+                profile = move_base.profile(leg)
+                self.assertLessEqual(profile["xy_goal_tolerance"], leg.axis_limit)
+                self.assertLessEqual(profile["yaw_goal_tolerance"], leg.heading)
 
     def test_manual_abort(self):
         r = Rehearsal("A")
@@ -148,8 +223,22 @@ class MissionTests(TestCase):
             for row in course.inspect(bay):
                 self.assertEqual(row["conflicts"], 0)
                 if row["radius"] is not None:
-                    self.assertGreaterEqual(row["radius"], 0.25)
+                    self.assertGreaterEqual(row["radius"], course.MIN_TURNING_RADIUS)
         self.assertTrue(course.check_detour())
+        self.assertGreaterEqual(course.minimum_radius(course.detour()), course.MIN_TURNING_RADIUS)
+
+    @skipUnless((check_map.MAP_DIR / "map.yaml").exists(), "需要本机期末图")
+    def test_bay_b_balances_rear_guard_and_mouth(self):
+        from competition.track_check import map_grid, mouth_budget, rear_budget
+
+        free = map_grid()
+        align, park = course.course("B")[9:11]
+        previous = replace(park, target=course.BAY_B_REFERENCE)
+        self.assertLess(rear_budget(previous, free)[1], 0)
+        self.assertGreater(rear_budget(park, free)[1], 0.015)
+        self.assertGreater(mouth_budget(park, free)[1], 0.015)
+        depth = park.target.distance(align.target)
+        self.assertGreaterEqual(depth - park.tolerance - align.tolerance, 1.10)
 
     def test_action_contract(self):
         target = Obj(header=Obj(), pose=Obj(position=Obj(), orientation=Obj()))

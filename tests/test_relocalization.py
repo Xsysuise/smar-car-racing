@@ -107,6 +107,7 @@ class IntegrationTests(TestCase):
             grid=GRID,
             planner=True,
             teb=True,
+            global_planner=True,
             costmap=True,
             calibrated=True,
             exclusive=True,

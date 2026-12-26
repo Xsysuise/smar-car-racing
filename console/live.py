@@ -412,6 +412,7 @@ class Live:
                 blocked=self.reason(now),
                 armed=bool(self.token),
                 mode=self.task.mode,
+                preflight=self.task.preflight(self, now),
                 task=dict(
                     self.task.status,
                     active=self.task.active,

@@ -1,6 +1,7 @@
 """ROS Noetic action boundary. The offline UI never instantiates this client."""
 
-from math import sin, cos
+from math import cos, sin
+
 from . import course
 
 STATES = {
@@ -28,16 +29,30 @@ def build_goal(leg, factory, stamp):
     return goal
 
 
+def global_profile(leg):
+    # Only the three short, axis-guarded legs need reduced inflation weighting.
+    # Obstacle layers and the local planner's footprint checks remain active.
+    return {
+        "cost_factor": 0.01 if leg.key in ("cross", "park", "exit") else 3.0,
+        # Keep the heading along the bay axis even when velocity is negative.
+        "orientation_mode": 2 if leg.key in ("park", "exit") else 1,
+    }
+
+
 def profile(leg):
     reverse = leg.key == "park"
+    # TEB reports a radial tolerance. It must also satisfy the FSM's narrower
+    # lateral limit on the ramp and while driving into or out of a bay.
+    tolerance = min(leg.tolerance, leg.axis_limit or leg.tolerance)
     return dict(
         max_vel_x=0.04 if reverse else leg.speed,
         max_vel_x_backwards=abs(leg.speed) if reverse else 0.04,
-        xy_goal_tolerance=leg.tolerance * 0.8,
+        xy_goal_tolerance=tolerance * 0.8,
         yaw_goal_tolerance=leg.heading * 0.8,
         include_costmap_obstacles=True,
         free_goal_vel=False,
         allow_init_with_backwards_motion=reverse,
+        global_plan_overwrite_orientation=leg.key not in ("park", "exit"),
     )
 
 
@@ -61,7 +76,7 @@ class MoveBase:
         import rospy
         from move_base_msgs.msg import MoveBaseGoal
 
-        if not self.apply_profile(profile(leg)):
+        if not self.apply_profile(profile(leg), global_profile(leg)):
             raise RuntimeError("未能验证导航参数")
         goal = build_goal(leg, MoveBaseGoal, rospy.Time.now())
         self.sent = True

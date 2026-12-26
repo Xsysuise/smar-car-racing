@@ -14,3 +14,11 @@ catkin_install_python(PROGRAMS
   scripts/web_teleop.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
+
+install(FILES scripts/guard_g6.py DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/scripts)
+install(FILES launch/race_navigation.launch launch/g6_lidar.launch launch/driver_g6.launch
+  DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/launch
+)
+install(DIRECTORY config/race
+  DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/config
+)

@@ -11,6 +11,7 @@ RESOLUTION = 0.05
 ORIGIN = -10.0
 HEIGHT = 384
 LENGTH, WIDTH = 0.60, 0.30  # historical envelope, pending physical measurement
+MIN_TURNING_RADIUS = 0.30
 CALIBRATED = False
 
 
@@ -48,10 +49,15 @@ class Leg:
     heading: float = 0.20
     retries: int = 1
     handles: Tuple[float, float] = (0.0, 0.0)  # cubic preview handles, in map cells
+    axis_limit: float = 0.0  # nonzero only for straight, constrained segments
 
 
 # Wall registration and lane corrections are documented in calibration.md.
 START = Pose(-1.082, 5.312, 0.0)
+# Preserve the registered depth for comparison. The candidate is 3 cm
+# closer to the mouth to balance rear scan and front corner clearance.
+BAY_B_REFERENCE = Pose(-3.550, 5.250, 0.0)
+BAY_B_STOP = Pose(BAY_B_REFERENCE.x + 0.030, BAY_B_REFERENCE.y, BAY_B_REFERENCE.yaw)
 
 # The deck touches the inner barrier, toward the start (+Y). Its edges
 # cannot be inferred from /map. Only use this offset for rehearsals.
@@ -68,6 +74,9 @@ def course(bay):
         raise ValueError("请指定 A 库或 B 库")
     lane = 91.5 if bay == "A" else 78.5
     turn = 72 if bay == "A" else 92.5
+    # A has only 5 cm of static side clearance. Allow for the front or rear
+    # corner swinging out in addition to a lateral error at the car centre.
+    bay_offset, bay_yaw = (0.025, 0.055) if bay == "A" else (0.035, 0.075)
     return (
         Leg("load", "装货", "装货区停车", Pose(0.909, 3.464, radians(-90)), 0.11, 55, 2, handles=(28, 34)),
         Leg(
@@ -90,6 +99,7 @@ def course(bay):
             24,
             heading=RAMP_HEADING_LIMIT,
             retries=0,
+            axis_limit=RAMP_LATERAL_LIMIT,
         ),
         Leg("unload", "卸货", "卸货区停车", Pose(-3.358, 2.056, radians(90)), 0.15, 35, 2, handles=(18, 20)),
         Leg("outer", "绕障", "外侧绕行", landmark(143, 113, 0), 0.14, 35, handles=(19, 12)),
@@ -104,23 +114,34 @@ def course(bay):
             landmark(154, lane, 0),
             0.10,
             32,
-            tolerance=0.035,
-            heading=0.075,
+            tolerance=bay_offset,
+            heading=bay_yaw,
             handles=(13, 12) if bay == "A" else (12, 10),
         ),
         Leg(
             "park",
             "倒库",
             bay + " 库倒车停车",
-            landmark(129, lane, 0) if bay == "A" else Pose(-3.55, 5.25, 0),
+            landmark(129, lane, 0) if bay == "A" else BAY_B_STOP,
             -0.07,
             32,
             2,
             tolerance=0.04,
-            heading=0.075,
+            heading=bay_yaw,
             retries=0,
+            axis_limit=bay_offset,
         ),
-        Leg("exit", "出库", "前驶出库", landmark(151, lane, 0), 0.10, 25, retries=0),
+        Leg(
+            "exit",
+            "出库",
+            "前驶出库",
+            landmark(151, lane, 0),
+            0.10,
+            25,
+            heading=bay_yaw if bay == "A" else 0.12,
+            retries=0,
+            axis_limit=bay_offset,
+        ),
         Leg("home", "返程", "回起点停车", START, 0.14, 32, 2, handles=(13, 13)),
     )
 
@@ -178,6 +199,13 @@ def overlaps(pose, free):
     return False
 
 
+def minimum_radius(path):
+    return min(
+        (a.distance(b) / a.error(b) for a, b in zip(path, path[1:]) if a.error(b) > 1e-7),
+        default=None,
+    )
+
+
 def inspect(bay):
     resolution, size, _, free = check_map.read_map()
     if resolution != RESOLUTION or size != (384, HEIGHT):
@@ -186,16 +214,13 @@ def inspect(bay):
     for leg, path in zip(course(bay), traces(bay)):
         hits = [p.pixel() for p in path if overlaps(p, free)]
         length = sum(a.distance(b) for a, b in zip(path, path[1:]))
-        radius = min(
-            (a.distance(b) / a.error(b) for a, b in zip(path, path[1:]) if a.error(b) > 1e-7),
-            default=None,
-        )
+        radius = minimum_radius(path)
         rows.append(
             dict(
                 key=leg.key,
                 length=round(length, 3),
                 samples=len(path),
-                radius=round(radius, 3) if radius is not None else None,
+                radius=radius,
                 conflicts=len(hits),
                 first=hits[0] if hits else None,
             )
@@ -217,6 +242,10 @@ def check_detour():
     _, _, _, free = check_map.read_map()
     u, v, radius = OBSTACLE
     available = {(x, y) for x, y in free if hypot(x - u, y - v) > radius}
-    return any(overlaps(p, available) for p in traces("A")[6]) and not any(
-        overlaps(p, available) for p in detour()
+    alternate = detour()
+    radius = minimum_radius(alternate)
+    return (
+        (radius is None or radius >= MIN_TURNING_RADIUS)
+        and any(overlaps(p, available) for p in traces("A")[6])
+        and not any(overlaps(p, available) for p in alternate)
     )

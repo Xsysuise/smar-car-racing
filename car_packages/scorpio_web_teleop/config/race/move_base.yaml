@@ -1,0 +1,40 @@
+base_global_planner: global_planner/GlobalPlanner
+base_local_planner: teb_local_planner/TebLocalPlannerROS
+controller_frequency: 10.0
+planner_frequency: 1.0
+controller_patience: 3.0
+planner_patience: 3.0
+oscillation_timeout: 6.0
+oscillation_distance: 0.06
+# Mission decides whether to retry. No rotation or blind costmap clearing.
+recovery_behavior_enabled: false
+clearing_rotation_allowed: false
+make_plan_clear_costmap: false
+make_plan_add_unreachable_goal: false
+shutdown_costmaps: false
+
+GlobalPlanner:
+  allow_unknown: false
+  default_tolerance: 0.0
+  use_dijkstra: true
+  # Keep the normal wall penalty on turns. The mission switches only the
+  # global cost multiplier on constrained straights and restores it on exit.
+  cost_factor: 3.0
+  neutral_cost: 50
+  orientation_mode: 1
+
+global_costmap:
+  global_frame: map
+  rolling_window: false
+  update_frequency: 3.0
+  publish_frequency: 1.0
+
+local_costmap:
+  global_frame: odom
+  rolling_window: true
+  width: 4.0
+  height: 4.0
+  update_frequency: 10.0
+  publish_frequency: 5.0
+  # telemetry.view consumes full OccupancyGrid messages, not costmap_updates.
+  always_send_full_costmap: true

@@ -13,6 +13,7 @@ class Element extends EventTarget {
   dataset = {};
   setAttribute(){}
   setPointerCapture(){}
+  replaceChildren(...nodes) {this.children = nodes;}
   getBoundingClientRect() {return {width:0, height:0};}
   getContext() {return {setTransform(){}, clearRect(){}};}
   click() {if (!this.disabled) return this.onclick();}
@@ -32,6 +33,7 @@ async function desk() {
   pad.dataset.key = "wa";
   const window = new EventTarget();
   const document = Object.assign(new EventTarget(), {
+    createElement:() => new Element(),
     getElementById:$, querySelector:$, querySelectorAll:s => s === "[data-key]" ? [pad] : [],
     hasFocus:() => true,
   });
@@ -105,6 +107,42 @@ async function desk() {
   }
   return {state,$,pad,window,document,backend,calls,drive,tick,key,confirm};
 }
+
+test("preflight renders the watch results only, preserves manual ownership and allows space to stop", async () => {
+  const {$,state,calls,key,tick,confirm,drive} = await desk();
+  state.preflight = ["激光过期", "move_base 未连接"];
+  state.sample.scan_issue = "扫描间隔 1.2 秒";
+  await tick();
+  assert.equal($("scanStatus").title, state.sample.scan_issue);
+  $("preflight").click();
+  assert.equal($("preflightDialog").open, true);
+  assert.deepEqual($("preflightIssues").children.map(li => li.textContent), state.preflight);
+  state.preflight = [];
+  await tick();
+  assert.match($("preflightSummary").textContent, /通过.*仍需驾驶员确认/);
+  assert.equal($("preflightIssues").children.length, 0);
+  $("preflightDialog").close();
+  await confirm("arm");
+  state.sample.connected = true;
+  await tick();
+  key("KeyW");
+  $("preflight").click();
+  assert.equal($("preflightDialog").open,false);
+  key("KeyW", false);
+  await tick();
+  $("preflight").click();
+  key("KeyW");
+  assert.deepEqual(drive(), ["w",""]);
+  assert.equal(calls("disarm").length,0);
+  key("Space");
+  assert.equal($("preflightDialog").open,false);
+  assert.equal(calls("stop").length,1);
+  for (const op of ["task_start","task_reset","task_launch","map","relocate"])
+    assert.equal(calls(op).length,0);
+  state.mode = "auto";
+  await tick();
+  assert.equal($("preflight").disabled,true);
+});
 
 test("handover is explicit, first held key survives the arm and connection delay without RViz or scans", async () => {
   const {$,state,backend,calls,drive,key,confirm,tick} = await desk();

@@ -11,6 +11,7 @@ from competition.move_base import MoveBase
 # SHA-256 of ROS trinary grid bytes after checking frame, origin, size and resolution.
 GRID = "7a9d66baec89a928064c71ec849630146915b070a9d495dfda43e83d91f91144"
 TEB = "/move_base/TebLocalPlannerROS"
+GLOBAL = "/move_base/GlobalPlanner"
 
 
 def at_start(xyt):
@@ -33,11 +34,17 @@ def blockers(frame, starting=True):
         errors.append("赛道标定待实车复核")
     if not frame.get("planner"):
         errors.append("move_base 未连接")
+    elif not frame.get("global_planner"):
+        errors.append("全局规划参数服务未就绪")
     elif not frame.get("teb"):
         errors.append("TEB 未就绪")
     elif not frame.get("costmap"):
         errors.append("避障地图过期")
-    if not frame.get("exclusive"):
+    if frame.get("scan_issue"):
+        errors.append(frame["scan_issue"])
+    if frame.get("preview"):
+        errors.append("当前为隔离导航预览，速度未接底盘")
+    elif not frame.get("exclusive"):
         errors.append("导航未独占底盘")
     if frame.get("grid") != GRID or not frame.get("mapped"):
         errors.append("车端未在期末图定位")
@@ -82,23 +89,40 @@ class Planner:
         self.client = actionlib.SimpleActionClient("/move_base", MoveBaseAction)
         if not self.client.wait_for_server(rospy.Duration(0.4)):
             raise RuntimeError("move_base 连接超时")
-        self.params = Client(TEB, timeout=0.5)
+        self.local = Client(TEB, timeout=0.5)
+        self.global_planner = Client(GLOBAL, timeout=0.5)
         self.original = {}
         self.nav = MoveBase(self.client, self.apply)
 
-    def apply(self, values):
-        previous = self.params.get_configuration(timeout=0.35)
+    def configure(self, client, values):
+        previous = client.get_configuration(timeout=0.35)
         if not previous or not values.keys() <= previous.keys():
             return False
+        original = self.original.setdefault(client, {})
         for key in values:
-            self.original.setdefault(key, previous[key])
-        actual = self.params.update_configuration(values)
+            original.setdefault(key, previous[key])
+        actual = client.update_configuration(values.copy())
         return all(actual.get(k) == v for k, v in values.items())
 
+    def apply(self, local_values, global_values):
+        # Full TEB obstacle handling stays active on every leg, including axes.
+        return self.configure(self.local, local_values) and self.configure(
+            self.global_planner, global_values
+        )
+
     def close(self):
-        if self.original:
-            self.params.update_configuration(self.original)
-            self.original.clear()
+        # A failed service must not prevent restoration of the other planner.
+        failed = []
+        for client, saved in reversed(list(self.original.items())):
+            try:
+                actual = client.update_configuration(saved.copy())
+                if any(actual.get(k) != v for k, v in saved.items()):
+                    failed.append(client)
+            except Exception:
+                failed.append(client)
+        self.original.clear()
+        if failed:
+            raise RuntimeError("规划器参数未完全恢复")
 
 
 class Run:
@@ -171,7 +195,7 @@ class Run:
                     Exception
                 ) as exc:  # ROS transport, actionlib and dynamic_reconfigure errors
                     self.status["detail"] = (
-                        "无法连接 move_base 或 TEB · " + type(exc).__name__
+                        "无法连接导航或规划器参数服务 · " + type(exc).__name__
                     )
                     return self.status
                 if time.monotonic() - now > 0.25:
@@ -204,6 +228,7 @@ class Run:
                 frame["grid"] == GRID,
                 frame["costmap"],
                 rear_clear(frame["scan"]),
+                scan_seq=(frame.get("scan") or {}).get("seq"),
             )
             if new:
                 m.start(now, r)
@@ -221,7 +246,7 @@ class Run:
                     self.planner.close()
                 except Exception as exc:
                     self.status["detail"] += (
-                        "，需核查 TEB 参数恢复 · " + type(exc).__name__
+                        "，需核查全局规划和 TEB 参数恢复 · " + type(exc).__name__
                     )
                 self.planner = self.mission = None
             return self.status

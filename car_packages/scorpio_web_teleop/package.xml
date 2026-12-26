@@ -12,4 +12,11 @@
   <exec_depend>rospy</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>
   <exec_depend>rospkg</exec_depend>
+  <!-- Runtime plugins for the team-only race_navigation.launch. -->
+  <exec_depend>map_server</exec_depend>
+  <exec_depend>amcl</exec_depend>
+  <exec_depend>move_base</exec_depend>
+  <exec_depend>global_planner</exec_depend>
+  <exec_depend>costmap_2d</exec_depend>
+  <exec_depend>teb_local_planner</exec_depend>
 </package>

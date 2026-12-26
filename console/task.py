@@ -57,24 +57,37 @@ class Task:
             or not live.renderer.fresh(live.profile, now)
         ):
             errors.append("本机起点尚未匹配")
-        if (
-            not live.manual
-            or now - live.received > 0.25
-            or not f
-            or not ready(f)
-            or f["scan_age"] + now - live.received > 0.75
-            or f["odom_age"] + now - live.received > 0.25
-        ):
-            errors.append("等待实车连接与新鲜数据")
+        lag = now - live.received
+        if not live.manual or not f or lag > 0.25:
+            errors.append("等待实车控制链路和车端回执")
+        else:
+            if not f.get("odom") or f["odom_age"] + lag > 0.25:
+                errors.append("里程计数据过期")
+            if f["scan_age"] + lag > 0.75:
+                errors.append("激光扫描已超过 0.75 秒")
+            elif not ready(f) and not (f.get("scan_issue") or f.get("conflict")):
+                errors.append("需有效扫描、安装变换和里程计")
         if live.digest != GRID:
             errors.append("期末图数据不符")
         errors.extend(blockers(f))
         return errors
 
+    def preflight(self, live, now):
+        if self.mode != "manual":
+            return ["请先完成本轮任务或核实停车"]
+        issues = self.issues(live, now, "prepare")
+        if live.survey["state"] == "mapping":
+            issues.insert(0, "请先结束建图")
+        if not self.preparing:
+            issues.insert(0, "尚未准备本轮起点定位")
+        if live.token and (live.direction or not live.connected):
+            issues.insert(0, "请松开行驶键并等待底盘确认")
+        return issues
+
     def launch(self, live, now):
         if not self.preparing:
             raise ValueError("请先开始任务")
-        errors = self.issues(live, now, "prepare")
+        errors = self.preflight(live, now)
         if errors:
             self.status = dict(
                 state="BLOCKED", detail=" · ".join(errors), issues=errors

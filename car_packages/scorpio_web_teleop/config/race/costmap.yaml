@@ -1,0 +1,41 @@
+# Shared by the global map and rolling local window. Dimensions are provisional.
+robot_base_frame: base_footprint
+footprint: [[-0.30, -0.15], [0.30, -0.15], [0.30, 0.15], [-0.30, 0.15]]
+footprint_padding: 0.01
+resolution: 0.05
+transform_tolerance: 0.40
+track_unknown_space: true
+plugins:
+  - {name: walls, type: "costmap_2d::StaticLayer"}
+  - {name: obstacles, type: "costmap_2d::ObstacleLayer"}
+  - {name: inflation, type: "costmap_2d::InflationLayer"}
+
+walls:
+  map_topic: /map
+  first_map_only: true
+  subscribe_to_updates: false
+  track_unknown_space: true
+  trinary_costmap: true
+
+obstacles:
+  enabled: true
+  combination_method: 1
+  track_unknown_space: true
+  obstacle_range: 3.0
+  raytrace_range: 3.5
+  observation_sources: g6
+  g6:
+    topic: /scan
+    data_type: LaserScan
+    marking: true
+    clearing: true
+    inf_is_valid: false
+    # Noetic ObservationBuffer expects a maximum interval in seconds.
+    expected_update_rate: 0.75
+    observation_persistence: 0.0
+    min_obstacle_height: 0.0
+    max_obstacle_height: 1.0
+
+inflation:
+  inflation_radius: 0.30
+  cost_scaling_factor: 12.0

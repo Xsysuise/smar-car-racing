@@ -73,6 +73,24 @@ class AmclGuard(TestCase):
             f = self.tick(**trial)
         self.assertIn("不吻合", f["localization_issue"])
 
+    def test_trial_missing_scan_time_pose_holds_then_recovers_only_on_real_score(self):
+        self.run.mission = Obj(leg=Obj(speed=.08))
+        options = dict(trial=True, anchor_stamp=1., method="TF", pose_age=.35,
+                       amcl_issue="", amcl_age=.01, correction_age=.2, front_clear=True)
+        self.assertTrue(self.tick(**options)["map_verified"])
+        self.tf.lookup_transform.side_effect = LookupError
+        for _ in range(6):
+            f = self.tick(**options)
+        self.assertFalse(f["map_verified"])
+        self.assertEqual(f["tracking"], "hold")
+        self.assertEqual(f["trial_hold"], f["localization_issue"])
+        self.assertNotIn("trial_hold", self.tick(**dict(options, anchor_stamp=0.)))
+        self.tf.lookup_transform.side_effect = None
+        restored = self.tick(**options)
+        self.assertTrue(restored["map_verified"])
+        self.assertFalse(restored["localization_issue"])
+        self.assertNotIn("trial_hold", restored)
+
     def test_short_tf_skew_then_deadline(self):
         self.tf.lookup_transform.side_effect = LookupError
         self.assertEqual(self.tick()["match_score"], 0.87)

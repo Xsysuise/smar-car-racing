@@ -145,7 +145,7 @@ class Station:
                 self.trial_owner = None
             if self.manual_owner is session:
                 self.manual_owner = None
-                self.loop.interrupt()
+                self.loop.interrupt("手动连接已断开")
 
     def frame(self, raw, note=""):
         f = raw.copy()
@@ -171,6 +171,9 @@ class Station:
             if reason:
                 errors.append(reason)
         f["preflight"] = errors
+        event = self.loop.controls.last_manual_stop
+        if isinstance(event, dict):
+            f["manualStop"] = event
         if note:
             f["intervention"] = note
         self.last = f
@@ -193,11 +196,9 @@ class Station:
                     self.loop.interrupt()
                 elif 0 <= now - received < .28:
                     self.loop.trial_until = received + .8
-            if op == "trial_continue" and self.trial_owner is not session:
-                return self.frame(self.loop.exchange(IDLE), "拒绝继续，请使用本轮发车连接")
             if self.manual_owner is not None and (now >= self.until or not self.loop.controls.armed):
                 self.manual_owner = None
-                self.loop.interrupt()
+                self.loop.interrupt("手动控制租约失效")
             if op == "interrupt":
                 self.manual_owner = None
                 return self.frame(self.loop.exchange(STOP, received))
@@ -208,10 +209,14 @@ class Station:
                             driving=self.loop.controls.drive.active,
                             conflict_reason="另一个连接持有手动控制权",
                             intervention="拒绝操作，请先中断并确认停稳" if op != "idle" else "")
+            if op == "trial_continue" and self.trial_owner is not session:
+                return self.frame(self.loop.exchange(IDLE), "拒绝继续，请使用本轮发车连接")
             if op != "idle" and (not 0 <= received - previous < 0.28 or not 0 <= now - received < 0.28):
                 if op == "manual" and self.manual_owner is session:
                     # This private sentinel never enters the wire protocol.
-                    f = self.loop.exchange(dict(manual=True, key="", _pause=True), received)
+                    reason = ("手动请求在车端排队超时" if now - received >= VehicleLoop.MANUAL_COMMAND
+                              else "手动请求间隔过长")
+                    f = self.loop.exchange(dict(manual=True, key="", _pause=True, _pauseReason=reason), received)
                     if not f.get("manualPaused"):
                         self.manual_owner = None
                     return self.frame(f)

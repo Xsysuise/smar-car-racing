@@ -574,6 +574,11 @@ class VehicleControl(TestCase):
         self.reader.fusion = (self.now, dict(healthy, scan_issue="无新鲜扫描"))
         gate.watchdog()
         self.assertEqual(publish.call_args[0][0].linear.x, 0.0)
+        self.assertEqual(gate.stops[-1][1], "无新鲜扫描")
+        with patch("builtins.print") as printed:
+            self.controls.flush_stops()
+        self.assertEqual(printed.call_args.args[0], "navigation-stop")
+        self.assertFalse(gate.stops)
         gate.receive(message(PLANNER, 0.05))
         for change in (dict(stamp=self.now - 1), dict(continuity=False), dict(ready=False)):
             self.reader.fusion = (self.now, dict(healthy, **change))

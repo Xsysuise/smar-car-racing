@@ -76,7 +76,7 @@ async function desk() {
     manual_status(p) {
       return {frame:++state.frame, mode:state.mode, owned:state.armed && p.token === "manual",
         armed:state.armed, blocked:state.blocked || !state.sample, connected:!!state.sample?.connected,
-        paused:!!state.paused};
+        paused:!!state.paused, pauseReason:state.pauseReason || ""};
     },
     drive() {return {ok:true, paused:false, frame:state.frame};},
     disarm() {state.armed = false;},
@@ -92,7 +92,7 @@ async function desk() {
     const p = JSON.parse(opts.body);
     requests.push(p);
     const result = structuredClone(await backend[p.action]?.(p) ?? {ok:true});
-    return {ok:true, json:() => result};
+    return {ok:!result.error, json:() => result};
   }
   vm.runInNewContext(script, {
     document, window, fetch, AbortSignal, devicePixelRatio:1, ResizeObserver:class {observe(){}},
@@ -101,9 +101,10 @@ async function desk() {
   });
   await flush();
   function key(code, down = true, repeat = false) {
-    const e = new Event(down ? "keydown" : "keyup");
+    const e = new Event(down ? "keydown" : "keyup", {cancelable:true});
     Object.assign(e, {code, repeat});
     window.dispatchEvent(e);
+    return e.defaultPrevented;
   }
   async function confirm(id, ok = true) {
     $(id).click();
@@ -111,7 +112,9 @@ async function desk() {
     $("dialog").close(ok ? "ok" : "cancel");
     await flush();
   }
-  return {state,$,pad,window,document,backend,calls,drive,tick,key,confirm};
+  const delay = (ms, value) => new Promise(resolve => timer(() => resolve(value), ms));
+  return {state,$,pad,window,document,backend,calls,drive,tick,key,confirm,delay,
+    now:() => now, intervals:() => [...timers].filter(t => t.repeat).length};
 }
 
 test("preflight renders the watch results only, preserves manual ownership and allows space to stop", async () => {
@@ -256,7 +259,7 @@ test("a stalled watch cannot invalidate a fresh manual channel", async () => {
   key("KeyW");
   await tick(650);
   assert.equal(calls("disarm").length,0);
-  assert.equal(drive().length,8);
+  assert.equal(drive().length,11);
   assert.ok(calls("drive").at(-1).frame > calls("drive")[0].frame);
   backend.watch = watch;
   finish();
@@ -265,6 +268,65 @@ test("a stalled watch cannot invalidate a fresh manual channel", async () => {
   key("KeyW",false);
   assert.equal(drive().at(-1),"");
   assert.equal(calls("disarm").length,0);
+});
+
+for (const failure of ["reordered", "dropped"]) {
+  test("one minute held with delayed watch and isolated " + failure + " drive replies", async () => {
+    const {state,backend,confirm,tick,key,drive,calls,delay,now,intervals} = await desk();
+    await confirm("arm");
+    state.sample.connected = true;
+    await tick();
+    const frame = () => 10 + Math.floor(now()/75);
+    const status = backend.manual_status;
+    backend.manual_status = p => delay(20, {...status(p), frame:frame()});
+    backend.watch = () => delay(320, {...state, frame:frame()});
+    backend.drive = p => {
+      const reply = {ok:true, paused:false, frame:frame()};
+      if (p.key && p.n % 79 === 0) {
+        if (failure === "dropped") throw new TypeError("network reset");
+        return delay(190, reply);
+      }
+      return delay(62, reply);
+    };
+    key("ArrowUp");
+    for (let i = 0; i < 60; i++) {
+      await tick(1000);
+      assert.equal(drive().at(-1), "w", "unexpected stop after " + (i+1) + "s");
+      assert.equal(intervals(), 2, "one control poll and one key interval only");
+    }
+    key("ArrowUp", false);
+    assert.equal(drive().at(-1), "");
+    assert.equal(drive().filter(k => !k).length, 1);
+    await tick(400);
+    assert.equal(intervals(), 1);
+    assert.equal(calls("disarm").length, 0);
+  });
+}
+
+test("held arrows consume browser repeats without scrolling, changing speed or extra pulses", async () => {
+  const {state,confirm,tick,key,drive} = await desk();
+  await confirm("arm");
+  state.sample.connected = true;
+  await tick();
+  assert.equal(key("ArrowDown"), true);
+  for (let i=0; i<20; i++) assert.equal(key("ArrowDown", true, true), true);
+  assert.deepEqual(drive(), ["s"]);
+  key("ArrowDown",false);
+  assert.deepEqual(drive(), ["s",""]);
+});
+
+test("an explicit drive refusal stops immediately even when the status channel is healthy", async () => {
+  const {state,backend,confirm,tick,key,drive} = await desk();
+  await confirm("arm");
+  state.sample.connected = true;
+  await tick();
+  backend.drive = p => p.key ? {error:"接管已解除"} : {ok:true,frame:state.frame};
+  key("KeyW");
+  await flush();
+  assert.deepEqual(drive(), ["w",""]);
+  key("KeyW",true,true);
+  await tick(400);
+  assert.deepEqual(drive(), ["w",""]);
 });
 
 test("lost control acknowledgements stop, disarm and never replay on reconnect", async () => {
@@ -287,20 +349,23 @@ test("lost control acknowledgements stop, disarm and never replay on reconnect",
 });
 
 test("paused with temporary blocking retries neutral and requires physical release", async () => {
-  const {state,backend,key,confirm,tick,drive,calls} = await desk();
+  const {state,backend,key,confirm,tick,drive,calls,$} = await desk();
   await confirm("arm");
   state.sample.connected = true;
   await tick();
   key("KeyW");
   await flush();
   state.paused = true;
+  state.pauseReason = "车端回执滞后";
   state.blocked = "等待车端实时回执";
   backend.drive = p => ({ok:!p.key || !state.paused, frame:state.frame, paused:state.paused});
   await tick(120);
   assert.equal(drive().at(-1),"");
+  assert.match($("hint").textContent, /手动暂停 · 车端回执滞后/);
   state.paused = false;
   state.blocked = "";
   await tick(150);
+  assert.doesNotMatch($("hint").textContent, /车端回执滞后/);
   assert.ok(drive().filter(k => !k).length >= 2);
   const before = drive();
   key("KeyW", true, true);
@@ -337,14 +402,14 @@ test("healthy manual status alone cannot sustain a press without drive acknowled
 });
 
 test("an overtaken control reply cannot overwrite a later confirmed press", async () => {
-  const {state,backend,key,confirm,tick,drive,calls} = await desk();
+  const {state,backend,key,confirm,tick,drive,calls,$} = await desk();
   await confirm("arm");
   state.sample.connected = true;
   await tick();
   let finish;
   const check = backend.manual_status;
   backend.manual_status = p => new Promise(resolve => {
-    const stale = {...check(p), owned:false};
+    const stale = {...check(p), owned:false, paused:true, pauseReason:"早前暂停"};
     finish = () => resolve(stale);
   });
   await tick();
@@ -353,9 +418,10 @@ test("an overtaken control reply cannot overwrite a later confirmed press", asyn
   backend.manual_status = check;
   finish();
   await flush();
+  assert.doesNotMatch($("hint").textContent, /早前暂停/);
   await tick(180);
   key("KeyW", false);
-  assert.deepEqual(drive(),["w","w","w",""]);
+  assert.deepEqual(drive(),["w","w","w","w",""]);
   assert.equal(calls("disarm").length,0);
 });
 

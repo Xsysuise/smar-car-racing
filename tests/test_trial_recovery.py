@@ -1,10 +1,14 @@
 """Vehicle-side trial holds, no ROS or sockets."""
 
 from copy import deepcopy
+import math
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from telemetry.navigation import Run, blockers, segment_issue
+from telemetry.lidar import g6_issue
+from telemetry.navigation import Run, blockers, segment_issue, trial_scan_gap
+from telemetry.trial import SCAN_WAIT, corridors, tracking
+from telemetry.view import ready
 from test_vehicle_runtime import observations
 
 
@@ -59,6 +63,64 @@ class TrialRecovery(TestCase):
         self.assertEqual(self.run.mission.attempt, 1)
         self.nav.cancel.assert_not_called()
         self.nav.send.assert_called_once()
+
+    def test_one_sided_front_returns_after_41_seconds_do_not_stop_a_verified_track(self):
+        self.launch()
+        self.run.mission.started -= 41.1
+        origin = [0., 0., 0.]
+        rays = [(1.2, .08*i + .04) for i in range(4)]
+        x, y, yaw = self.frame["mapped"]
+        for step in range(60):
+            masks = []
+            clear, _ = corridors([(step*.1, step+1, origin, rays)], origin, origin, sectors=masks)
+            self.assertEqual(masks[0], 0xf0)
+            data = dict(trial=True, method="TF", v=.08, mapped=[x+.008*step, y, yaw],
+                        fusion=dict(ready=True, continuity=True), odom_age=.04, scan_age=.131,
+                        map_verified=True, match_score=.692, anchor_stamp=1., correction_age=41.2+step*.1,
+                        amcl_issue="AMCL 未及时更新", localization_issue="AMCL 未及时更新",
+                        front_mask=masks[0], front_sectors=4, front_obstacle=False, front_clear=clear)
+            tracking(data)
+            self.assertEqual(data["tracking"], "ekf")
+            status = self.tick(**data)
+            self.assertEqual(status["state"], "NAVIGATING")
+            self.assertNotIn("trial_hold", status)
+            self.assertTrue(self.run.permitted())
+        self.assertGreater(status["elapsed"], 47.)
+        self.nav.send.assert_called_once()
+        self.nav.cancel.assert_not_called()
+
+    def missing_turn(self):
+        scan = dict(seq=2, mount=[0, 0, 0], angle=-math.pi, step=math.tau/1817,
+                    mm=[1000, 0]*909, issue=g6_issue(.1, 0, 1818))
+        return dict(scan=scan, scan_age=.41, scan_issue=SCAN_WAIT, trial_hold=SCAN_WAIT,
+                    front_clear=False, rear_clear=False, method="TF", anchor_stamp=10.,
+                    localization_issue="AMCL 未及时更新", amcl_issue="AMCL 未及时更新")
+
+    def test_missing_turn_waits_without_drive_authority_and_keeps_one_goal(self):
+        self.launch()
+        gap = self.missing_turn()
+        frame = dict(self.frame, **gap)
+        self.assertTrue(trial_scan_gap(frame))
+        self.assertFalse(ready(frame, running=True))
+        self.assertTrue(blockers(frame, False))
+        self.assertFalse(blockers(frame, False, trial_wait=True))
+        self.assertEqual(self.tick(**gap)["state"], "NAVIGATING")
+        self.assertFalse(self.run.permitted())
+        self.assertNotIn("trial_hold", self.tick())
+        self.assertTrue(self.run.permitted())
+        self.nav.send.assert_called_once()
+        self.nav.cancel.assert_not_called()
+
+    def test_missing_turn_cannot_hide_hard_fault(self):
+        gap = self.missing_turn()
+        for fault in (dict(scan_age=.751), dict(scan=dict(gap["scan"], issue="来源异常")),
+                      dict(scan=dict(gap["scan"], seq=0)), dict(trial_hold="其他"),
+                      dict(scan_issue="扫描来源失效"), dict(localization_issue="里程计中断"),
+                      dict(front_obstacle=True), dict(conflict=True), dict(pose_age=.51)):
+            with self.subTest(fault=fault):
+                self.launch()
+                self.assertEqual(self.tick(**dict(gap, **fault))["state"], "STOPPING")
+                self.nav.cancel.assert_called_once()
 
     def test_reverse_success_is_consumed_once_after_clearance_recovers(self):
         self.launch()
@@ -159,7 +221,9 @@ class TrialRecovery(TestCase):
             status = self.tick()
         self.assertEqual(status["state"], "AWAITING")
         self.assertIn("已接受", self.run.continue_trial("trial", 1))
-        self.assertEqual(self.tick(**self.gap)["state"], "AWAITING")
+        for _ in range(25):
+            self.assertEqual(self.tick(**self.gap)["state"], "AWAITING")
+            self.assertFalse(self.run.permitted())
         self.assertIn("拒绝", self.run.continue_trial("trial", 1))
         self.assertEqual(self.tick()["state"], "AWAITING")
         self.nav.send.assert_called_once()

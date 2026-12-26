@@ -189,11 +189,40 @@ class ControlTests(TestCase):
         self.assertEqual(self.app.control(self.now)["key"], "")
         self.app.accept(sample(connected=True), self.now)
         self.assertFalse(key(2, "w")["ok"])
-        self.assertFalse(key(3, "")["paused"])
-        self.assertTrue(key(4, "s")["ok"])
+        self.assertTrue(key(3, "")["paused"])
+        self.assertFalse(key(4, "w")["ok"])
+        self.assertEqual(self.app.outgoing(self.now)["key"], "")
+        self.app.accept(sample(connected=True), self.now, neutral=True)
+        self.assertFalse(key(5, "")["paused"])
+        self.assertTrue(key(6, "s")["ok"])
         self.assertEqual(self.app.control(self.now)["key"], "s")
         self.app.accept(sample(connected=True, conflict=True), self.now)
         self.assertFalse(self.send("manual_status", token=token)["owned"])
+
+    def test_manual_receipt_uses_age_and_session_instead_of_frame_count(self):
+        token = self.arm()
+        self.app.accept(sample(connected=True), self.now)
+        first = self.send("manual_status", token=token)["frame"]
+        for _ in range(5):
+            self.now += .04
+            self.app.accept(sample(connected=True), self.now)
+        self.assertTrue(self.send("drive", token=token, n=1, key="w", frame=first)["ok"])
+        self.now += .06
+        self.app.accept(sample(connected=True), self.now)
+        with self.assertLogs("console.live", level="WARNING") as output:
+            self.assertFalse(self.send("drive", token=token, n=2, key="w", frame=first)["ok"])
+        self.assertIn("按键引用的回执", output.output[0])
+        self.assertNotIn(token, output.output[0])
+        self.assertIn("回执", self.send("manual_status", token=token)["pauseReason"])
+        self.assertEqual(self.send("manual_status", token="other")["pauseReason"], "")
+        self.assertEqual(self.app.outgoing(self.now)["key"], "")
+        last = self.app.count
+        self.send("disarm", token=token)
+        token = self.arm()
+        self.app.accept(sample(connected=True), self.now)
+        self.assertFalse(self.app.valid_manual_frame(last, self.now))
+        self.assertFalse(self.app.valid_manual_frame(last + 2, self.now))
+        self.assertTrue(self.app.valid_manual_frame(last + 1, self.now))
 
     def test_manual_status_cannot_renew_disconnected_car(self):
         token = self.arm()

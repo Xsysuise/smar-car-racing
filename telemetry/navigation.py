@@ -12,7 +12,9 @@ from competition import course
 from competition.mission import TERMINAL, TRIAL_HOLD_STATES, Mission, Reading, route
 from competition.move_base import MoveBase
 
+from .matching import partial_g6
 from .quality import axis_issue, corridor_clear
+from .trial import SCAN_WAIT
 
 # SHA-256 of ROS trinary grid bytes after checking frame, origin, size and resolution.
 GRID = "7a9d66baec89a928064c71ec849630146915b070a9d495dfda43e83d91f91144"
@@ -62,14 +64,35 @@ def scan_lapse(frame):
     )
 
 
+def trial_scan_gap(frame):
+    """Only a marked, recently received G6 turn may request a stopped wait."""
+    scan = frame.get("scan")
+    return bool(
+        frame.get("trial") is True and frame.get("trial_hold") == SCAN_WAIT
+        and frame.get("scan_issue") == SCAN_WAIT
+        and 0 <= frame.get("scan_age", 99) <= .75
+        and partial_g6(scan) and scan.get("mount") and any(scan["mm"])
+        and type(scan.get("seq")) is int and scan["seq"] > 0
+        and not frame.get("conflict") and not frame.get("front_obstacle")
+        and not frame.get("rear_obstacle")
+    )
+
+
 def trial_gap(frame):
     """Reader marks only missing evidence, never an observed obstruction."""
     reason = frame.get("trial_hold")
+    issue = frame.get("localization_issue")
+    missing_scan = trial_scan_gap(frame)
+    # An unscored turn cannot clear an AMCL warning. Keep it on the raw
+    # sample, accepting only a stationary wait with the anchored EKF pose.
+    if (missing_scan and issue == frame.get("amcl_issue") and frame.get("method") == "TF"
+            and frame.get("anchor_stamp", 0) > 0):
+        issue = ""
     if (frame.get("trial") is True and isinstance(reason, str) and reason.strip()
-            and not frame.get("scan_issue") and 0 <= frame.get("scan_age", 99) <= .75
+            and (missing_scan or not frame.get("scan_issue")) and 0 <= frame.get("scan_age", 99) <= .75
             and frame.get("odom") and 0 <= frame.get("odom_age", 99) <= .40
             and 0 <= frame.get("pose_age", 99) <= .50
-            and (not frame.get("localization_issue") or frame["localization_issue"] == reason)):
+            and (not issue or issue == reason)):
         return reason
     return ""
 
@@ -96,7 +119,7 @@ def blockers(frame, starting=True, *, holding=False, trial_wait=False):
         errors.append("TEB 未就绪")
     elif not frame.get("costmap") and not holding:
         errors.append("避障地图过期")
-    if frame.get("scan_issue"):
+    if frame.get("scan_issue") and not waiting:
         errors.append(frame["scan_issue"])
     if frame.get("via_conflict"):
         errors.append("TEB 途经点存在其他发布者")
@@ -420,6 +443,7 @@ class Run:
             "v", "w", "tracking", "match_score", "map_verified", "correction_age",
             "uncorrected_distance", "uncorrected_turn", "scan_age", "odom_age",
             "front_sectors", "rear_sectors", "front_obstacle", "rear_obstacle",
+            "front_mask", "rear_mask", "scan_issue", "ray_count",
             "costmap_age", "amcl_issue", "localization_issue", "conflict_reason")}
         try:
             print("race-transition", json.dumps(dict(values, **s), ensure_ascii=False),
@@ -549,7 +573,8 @@ class Run:
                         # Keep the current goal during a short-lived rise in
                         # uncertainty. The gate still enforces axis_check.
                         gap = axis_check(frame, m.leg)
-                if gap and self.trial_hold_until is not None and now >= self.trial_hold_until:
+                if (gap and m.state != "AWAITING" and self.trial_hold_until is not None
+                        and now >= self.trial_hold_until):
                     m.fail("分段试车等待超时（2 秒）· " + hold_detail(gap, m.leg.speed < 0))
                 elif gap and self.trial_hold_until is None:
                     self.trial_hold_until = now + TRIAL_HOLD_SECONDS
@@ -568,7 +593,7 @@ class Run:
                     # This uncertainty belongs to the future leg. Consume the
                     # click, keep checking the current stationary checkpoint.
                     advance = False
-            if not issue and not lapse:
+            if not issue and not lapse and not gap:
                 issue = ("激光断流超时" if frame.get("scan_age", 99) >= 3.0
                          else frame.get("scan_issue"))
             if issue and not new and m.state not in TERMINAL:

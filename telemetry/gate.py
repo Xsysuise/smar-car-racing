@@ -1,5 +1,6 @@
 """Single team output for explicitly authorized move_base commands only."""
 
+from collections import deque
 import math
 import threading
 import time
@@ -21,6 +22,8 @@ class VelocityGate:
         self.publisher = None
         self.until = 0.0
         self.goal = None
+        self.denial = ""
+        self.stops = deque(maxlen=16)
 
     def connect(self):
         if self.publisher is None:
@@ -45,9 +48,10 @@ class VelocityGate:
         out.linear.x, out.angular.z = v, w
         self.publisher.publish(out)
 
-    def stop(self):
+    def stop(self, reason="关闭输出"):
         if self.goal is not None:
             self.write()
+            self.stops.append((time.time(), reason))
             self.goal = None
             self.until = 0.0
 
@@ -58,13 +62,13 @@ class VelocityGate:
             now = time.monotonic()
             authorized = self.permission(now)
             if not authorized:
-                self.stop()
+                self.stop(self.denial or "速度授权中止")
                 return
             goal, leg = authorized
             v, w = msg.linear.x, msg.angular.z
             if self.goal is not None and now >= self.until:
                 self.revoke("规划器指令超时")
-                self.stop()
+                self.stop("规划器指令超时")
                 return
             if (
                 (getattr(msg, "_connection_header", None) or {}).get("callerid") != "/move_base"
@@ -79,13 +83,13 @@ class VelocityGate:
                 or abs(w) > profile(leg)["max_vel_theta"] + 1e-6
             ):
                 self.revoke("规划器来源、方向或速度越界")
-                self.stop()
+                self.stop("规划器来源、方向或速度越界")
                 return
             if not v:
-                self.stop()
+                self.stop("move_base 输出零速")
                 return
             if self.goal is not None and self.goal != goal:
-                self.stop()
+                self.stop("目标切换")
                 return
             self.goal, self.until = goal, now + self.TIMEOUT
             self.write(v, w)
@@ -97,10 +101,10 @@ class VelocityGate:
             now = time.monotonic()
             granted = self.permission(now)
             if not granted or self.goal != granted[0]:
-                self.stop()
+                self.stop((self.denial or "速度授权中止") if not granted else "目标切换")
             elif now >= self.until:
                 self.revoke("规划器指令超时")
-                self.stop()
+                self.stop("规划器指令超时")
 
     def close(self):
         with self.lock:

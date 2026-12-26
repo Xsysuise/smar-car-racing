@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from collections import deque
+from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,7 +17,9 @@ from .agent import master_pid
 from .gate import PLANNER_INPUT, VelocityGate
 from .handover import SERVICE_ERRORS, Handover, speeds
 from .lidar import g6_issue
-from .navigation import GLOBAL, TEB, Planner, Run, blockers, course, scan_lapse, segment_issue, stopped
+from .matching import partial_g6
+from .navigation import (GLOBAL, TEB, Planner, Run, blockers, course, scan_lapse,
+                         segment_issue, stopped, trial_scan_gap)
 from .quality import corridor_clear, map_issue, planar_covariance
 from .runtime import VehicleLoop
 from .signals import orientation
@@ -73,6 +76,7 @@ class Manual:
         self.active = False
         self.paused = False
         self.authorized = lambda: True
+        self.fault = lambda reason: None
 
     def update(self, key="", safe=False, linear=0.10, angular=0.24, *, received=None):
         with self.lock:
@@ -97,10 +101,15 @@ class Manual:
 
     def watchdog(self):
         with self.lock:
-            if self.active and (self.clock() >= self.until or not self.authorized()):
-                self.publish(0.0, 0.0)
-                self.active = False
-                self.paused = True
+            if not self.active:
+                return
+            expired = self.clock() >= self.until
+            if not expired and self.authorized():
+                return
+            self.publish(0.0, 0.0)
+            self.active = False
+            self.paused = True
+        self.fault("手动指令超时" if expired else "手动授权失效")
 
 
 class Reader:
@@ -163,10 +172,11 @@ class Reader:
         if self.trial:
             if (msg.header.frame_id.strip("/") == "laser_frame"
                     and (getattr(msg, "_connection_header", None) or {}).get("callerid") == "/ydlidar_lidar_publisher"
-                    and .07 <= msg.scan_time <= .18):
+                    and .07 <= msg.scan_time <= .18 and partial_g6(record[2])):
                 self.turns.push(msg.header.stamp.to_sec(), record[2], self.odom)
             else:
                 self.turns.turns.clear()
+                record[2]["issue"] = "G6 单圈来源或时序不符"
         self.last_scan = record
 
     def fusion_status(self, msg):
@@ -303,7 +313,20 @@ class Reader:
             self.conflict_reason = "导航目标正在执行"
             self.conflict_until = time.monotonic() + 2.0
 
-    def snapshot(self):
+    def manual_feedback(self):
+        """Fresh command feedback only. No transforms, lidar or planner calls."""
+        odom = self.odom
+        now = time.monotonic()
+        age = (max(0., now - odom[1], stamp_age(odom[0].stamp.to_sec(), self.ros.get_time()))
+               if odom else 99.)
+        return dict(
+            odom_age=age, odom=odom[2] if age <= .5 else None,
+            v=odom[3] if age <= .5 else None, w=odom[4] if age <= .5 else None,
+            conflict=now < self.conflict_until,
+            conflict_reason=self.conflict_reason if now < self.conflict_until else "",
+        )
+
+    def snapshot(self, *, manual=False):
         # Read the receipt before the clock. The 20 Hz callback can run in
         # the middle of scan projection, making an older clock look invalid.
         c = self.correction
@@ -341,8 +364,8 @@ class Reader:
             amcl_covariance=covariance,
             amcl_issue=issue,
             localization_issue=issue,
-            front_clear=corridor_clear(points, 1) if sa <= 0.75 else None,
-            rear_clear=corridor_clear(points, -1) if sa <= 0.75 else None,
+            front_clear=corridor_clear(points, 1) if not manual and sa <= 0.75 else None,
+            rear_clear=corridor_clear(points, -1) if not manual and sa <= 0.75 else None,
             scan_age=round(sa, 3),
             scan_issue=scan[2].get("issue", "") if scan else "",
             hz=round(hz, 1),
@@ -362,7 +385,11 @@ class Reader:
         )
         if self.require_fusion:
             self.check_fusion(frame, now, wall)
-            if self.trial:
+            if self.trial and manual:
+                # Keep the live map and raw scan, without projecting four
+                # revolutions for a navigation check while driving by hand.
+                frame["trial"] = True
+            elif self.trial:
                 self.turns.qualify(frame, wall, self.run.busy)
                 frame["correction_age"] = stamp_age(c[1], wall) if c and 0 <= now-c[0] <= .25 else 99.
                 frame["anchor_stamp"] = c[1] if c else 0.
@@ -380,6 +407,8 @@ class Reader:
         guard = getattr(self, "localization_guard", None)
         if guard and self.run.busy:
             guard(frame)
+        if manual:
+            frame.update(self.manual_feedback())
         return frame
 
 
@@ -520,7 +549,12 @@ class Controller:
         self.make_publisher, self.twist = make_publisher, twist
         self.publisher = None
         self.drive = Manual(self.shared.send if self.shared else self.send)
+        self.drive.fault = self.manual_fault
+        self.manual_stops = deque(maxlen=16)
+        self.last_manual_stop = None
+        self.manual_frame = {}
         self.graph = Topology()
+        self.manual_query = None
         self.refresh = 0
         self.last = -math.inf
         self.armed = False
@@ -550,18 +584,25 @@ class Controller:
         m = run.mission
         goal = getattr(reader, "active_goal", None)
         trial = getattr(m, "trial", False) is True
-        if (
-            not (course.CALIBRATED or trial) or not m or m.state != "NAVIGATING"
-            or not goal or run.revoked or now >= run.deadline
-            or not run.authorized(run.key) or not run.owns(goal)
-            or now < reader.conflict_until or now - reader.last_status > 0.5
-            or self.drive.active or self.publisher is not None
-            or not self.assessment
-        ):
-            return None
+        def deny(reason):
+            if self.gate:
+                self.gate.denial = reason
+
+        if not (course.CALIBRATED or trial) or not m or m.state != "NAVIGATING":
+            return deny("已离开导航状态")
+        if not goal or not run.owns(goal):
+            return deny("当前导航目标已结束或变更")
+        if run.revoked or now >= run.deadline or not run.authorized(run.key):
+            return deny("任务授权失效")
+        if now < reader.conflict_until or self.drive.active or self.publisher is not None:
+            return deny("控制源冲突")
+        if now - reader.last_status > 0.5:
+            return deny("move_base 目标状态过期")
+        if not self.assessment:
+            return deny("尚无控制采样")
         sampled, frame = self.assessment
         if trial != (frame.get("trial") is True) or (trial and getattr(run, "trial_hold_until", None) is not None):
-            return None
+            return deny(frame.get("trial_hold") or "等待试车条件恢复")
         lag = now - sampled
         # A fusion callback may have revoked the scan since the 10 Hz sample.
         # Recheck its receipt and source timestamps on every write/watchdog,
@@ -571,23 +612,35 @@ class Controller:
             reader.check_fusion(latest, now, reader.ros.get_time())
             if trial:
                 fusion = latest.get("fusion")
-                if (self.gate.publisher.get_num_connections() < 2 or not fusion_ok(fusion)
-                        or reader.turns.confirmed != epoch(fusion)
-                        or frame.get("scan_age", 99) + lag > .46):
-                    return None
+                if self.gate.publisher.get_num_connections() < 2:
+                    return deny("底盘速度订阅中断")
+                if not fusion_ok(fusion) or reader.turns.confirmed != epoch(fusion):
+                    return deny("轮速与 IMU 融合回执异常")
+                if frame.get("scan_age", 99) + lag > .46:
+                    return deny("试车扫描过期")
             elif latest["scan_issue"] or latest.get("localization_issue"):
-                return None
-        if (
-            not 0 <= lag <= 0.22 or frame.get("trial_hold") or blockers(frame, False)
-            or not ready(frame) or segment_issue(frame, m.leg)
-            or frame["odom_age"] + lag > 0.40
-            or frame["scan_age"] + lag > 0.75
-            or frame.get("costmap_age", 0) + lag > 0.75
-            or (trial and frame.get("map_verified") is not True)
-            or (not trial and frame.get("amcl_age", 0) + lag > 5.0)
-            or frame.get("pose_age", 99) + lag > 0.5
-        ):
-            return None
+                return deny(latest["scan_issue"] or latest["localization_issue"])
+        if not 0 <= lag <= .22:
+            return deny("控制采样过期")
+        if frame.get("trial_hold"):
+            return deny(frame["trial_hold"])
+        errors = blockers(frame, False)
+        if errors:
+            return deny(errors[0])
+        if not ready(frame):
+            return deny("里程计或扫描不可用")
+        issue = segment_issue(frame, m.leg)
+        if issue:
+            return deny(issue)
+        if frame["odom_age"] + lag > .40 or frame["scan_age"] + lag > .75:
+            return deny("里程计或扫描过期")
+        if frame.get("costmap_age", 0) + lag > .75:
+            return deny("避障地图过期")
+        if (trial and frame.get("map_verified") is not True) or (
+                not trial and frame.get("amcl_age", 0) + lag > 5.0):
+            return deny("地图定位校验未通过")
+        if frame.get("pose_age", 99) + lag > .5:
+            return deny("定位变换过期")
         return goal, m.leg
 
     def reconcile(self):
@@ -619,30 +672,122 @@ class Controller:
         msg.linear.x, msg.angular.z = linear, angular
         self.publisher.publish(msg)
 
+    def manual_fault(self, reason, frame=None):
+        """Record after braking. The control worker flushes outside the guard."""
+        now = time.monotonic()
+        if frame is None:
+            frame = self.assessment[1] if self.assessment else {}
+            if isinstance(self.reader, Reader):
+                frame = dict(frame, **self.reader.manual_feedback())
+                if self.refresh and now >= self.refresh:
+                    reason = "手动控制节点图核验超时"
+                elif self.graph.planner and now - self.reader.last_status > 1.:
+                    reason = "等待 move_base 目标状态"
+        if now < getattr(self.reader, "conflict_until", 0):
+            reason = getattr(self.reader, "conflict_reason", "控制源冲突")
+        elif frame.get("conflict_reason"):
+            reason = frame["conflict_reason"]
+        elif frame.get("bridge") is False:
+            reason = "底盘转向链路中断"
+        elif frame.get("odom_age", 0) > .4 or ("odom" in frame and not frame["odom"]):
+            reason = "里程计过期或无效"
+        fusion = frame.get("fusion") or {}
+        event = dict(reason=reason, time=round(time.time(), 3),
+                     command_age=round(now-self.last, 3) if math.isfinite(self.last) else None,
+                     graph_remaining=round(self.refresh-now, 3) if self.refresh else None,
+                     odom_age=frame.get("odom_age"), fusion_ready=fusion.get("ready"))
+        self.last_manual_stop = event
+        self.manual_stops.append(event)
+
+    def manual_fresh(self, now):
+        # Final local check at the actual write and on each watchdog tick.
+        # Neither uses a cached lidar frame or a synchronous master call.
+        if not isinstance(self.reader, Reader):
+            return manual_ready(self.manual_frame)
+        return (now < self.refresh and self.graph.bridge and not self.graph.problem
+                and (not self.graph.planner or now - self.reader.last_status <= 1.)
+                and odometry_ready(self.reader.manual_feedback()))
+
+    def flush_stops(self):
+        # Only the worker writes to the journal. The watchdog never waits on I/O.
+        while self.gate and self.gate.stops:
+            stamp, reason = self.gate.stops.popleft()
+            try:
+                print("navigation-stop", round(stamp, 3), reason, file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
+        while self.manual_stops:
+            try:
+                print("manual-stop", json.dumps(self.manual_stops.popleft(), ensure_ascii=False,
+                                                allow_nan=False), file=sys.stderr, flush=True)
+            except (OSError, TypeError, ValueError):
+                pass
+
     def release(self):
         self.drive.update()
         self.armed = False
         if self.publisher is not None:
+            if self.manual_query:
+                _, start, result = self.manual_query
+                self.manual_query = None, start, result  # Ignore replies for a retired publisher.
             time.sleep(0.04)  # Flush the release before disconnecting.
             self.publisher.unregister()
             self.publisher = None
             self.refresh = 0
 
-    def sample(self, refresh):
+    def manual_graph(self):
+        """One background master request, bound to this particular publisher.
+
+        Never extend a graph's 500 ms lifetime while waiting for an RPC.
+        Direct velocity, steering and goal callbacks still revoke immediately.
+        """
+        now = time.monotonic()
+        if self.manual_query:
+            owner, start, result = self.manual_query
+            if result.done():
+                self.manual_query = None
+                if owner is self.publisher:
+                    self.graph, self.refresh = result.result(), start + .5
+        if now >= self.refresh:
+            self.graph = Topology(problem="手动控制节点图核验超时")
+        elif self.manual_query is None and self.refresh - now <= .31:
+            result = Future()
+            self.manual_query = self.publisher, now, result
+
+            def lookup():
+                try:
+                    graph = topology(self.reader.ros, False, True)
+                except Exception:
+                    graph = Topology(problem="手动控制节点图核验失败")
+                result.set_result(graph)
+
+            threading.Thread(target=lookup, name="manual-graph", daemon=True).start()
+
+    def sample(self, refresh, *, feedback_only=False):
         r = self.reader
-        if self.enabled and (refresh or time.monotonic() >= self.refresh):
+        manual = (self.autonomous and self.armed and self.publisher is not None
+                  and not r.run.busy and not refresh)
+        if manual:
+            self.manual_graph()
+        elif self.enabled and (refresh or time.monotonic() >= self.refresh):
             local = self.publisher is not None or bool(self.gate and self.gate.publisher)
+            start = time.monotonic()
             self.graph = topology(r.ros, bool(self.shared), local)
-            if getattr(r, "require_fusion", False) is True:
-                r.trial = self.autonomous and self.graph.trial is True
-            self.refresh = time.monotonic() + 0.5
+            self.refresh = start + 0.5
         g = self.graph
+        if getattr(r, "require_fusion", False) is True:
+            r.trial = self.autonomous and g.trial is True
         problem = g.problem
         web = self.shared and g.web
         if web and not problem and not self.shared.check():
             problem = self.shared.reason
-        frame = r.snapshot()
+        if manual and isinstance(r, Reader):
+            frame = r.manual_feedback() if feedback_only else r.snapshot(manual=True)
+        else:
+            frame = r.snapshot()
         now = time.monotonic()
+        if manual and now >= self.refresh:
+            problem = "手动控制节点图核验超时"
         if g.planner and now - r.last_status > 1.0:
             problem = "等待 move_base 目标状态"
         if problem:
@@ -663,7 +808,8 @@ class Controller:
             and not self.drive.active
             and not frame["conflict"],
         )
-        self.assessment = (now, frame)
+        if not feedback_only:
+            self.assessment = (now, frame)
         return frame
 
     def review_stop(self, frame, cmd, manual, fresh, now):
@@ -711,16 +857,34 @@ class Controller:
 
     def observe(self, intervention=""):
         """Read a resident run without driving the state machine from SSH."""
-        frame = self.sample(False)
+        if self.autonomous and self.reader.run.busy and self.assessment:
+            # SSH observers cannot refresh the velocity gate's sensor deadline
+            # or replace the last frame validated on the local control timer.
+            sampled, assessed = self.assessment
+            lag = max(0., time.monotonic() - sampled)
+            frame = assessed.copy()
+            for field in ("odom_age", "scan_age", "pose_age", "amcl_age",
+                          "correction_age", "costmap_age"):
+                if type(frame.get(field)) in (float, int):
+                    frame[field] += lag
+        else:
+            frame = self.sample(False)
         frame.update(mission=self.reader.run.status.copy(), connected=False,
                      driving=self.drive.active, intervention=intervention)
         self.review_stop(frame, {}, False, True, time.monotonic())
         return frame
 
-    def pause_manual(self):
+    def pause_manual(self, reason="手动输入已超时", frame=None):
         """Brake without dropping the publisher. Only a fresh neutral command resumes."""
+        active = self.drive.active
         self.drive.pause()
-        frame = self.observe("手动输入已超时，已停车，请松开方向键")
+        if active:
+            self.manual_fault(reason)
+        if frame is None:
+            frame = self.observe()
+        else:
+            frame.update(mission=self.reader.run.status.copy(), connected=False, driving=False)
+        frame["intervention"] = "手动输入已超时，已停车，请松开方向键"
         if (self.armed and not self.interrupted and not self.reader.run.busy
                 and manual_ready(frame) and self.publisher is not None
                 and self.publisher.get_num_connections()
@@ -738,16 +902,25 @@ class Controller:
         review = self.autonomous and r.run.unconfirmed
         if not r.run.busy and not manual and not review:
             return
-        frame = self.sample(False)
+        if manual and self.autonomous and not review and not r.run.busy and isinstance(r, Reader):
+            frame = self.sample(False, feedback_only=True)
+        else:
+            frame = self.sample(False)
         now = time.monotonic()
         if manual:
             age = now - self.last
             if (not manual_ready(frame) or self.interrupted or
                     age >= (VehicleLoop.MANUAL_OWNER if self.autonomous else VehicleLoop.MANUAL_COMMAND)):
+                active = self.drive.active
                 self.release()
+                if active:
+                    self.manual_fault("手动控制中断或租约超时", frame)
                 self.interrupted = True
             elif self.autonomous and age >= VehicleLoop.MANUAL_COMMAND:
+                active = self.drive.active
                 self.drive.pause()
+                if active:
+                    self.manual_fault("手动指令超时", frame)
         if review:
             self.review_stop(frame, {}, False, True, now)
         if r.run.busy:
@@ -756,7 +929,8 @@ class Controller:
             local = self.autonomous and r.run.authorized(r.run.key)
             # Permission to process a cancellation only. ready(), goal checks
             # and the velocity gate still reject the original scan fault.
-            hold = local and r.run.mission is not None and odometry_ready(frame) and scan_lapse(frame)
+            hold = local and odometry_ready(frame) and (
+                (r.run.mission is not None and scan_lapse(frame)) or trial_scan_gap(frame))
             r.run.step(
                 self.request, frame, r.travel,
                 self.enabled and bool(self.request)
@@ -794,6 +968,9 @@ class Controller:
             or (manual and cmd.get("key") == "")
         )
         fresh = (initial or 0 <= received - self.last < 0.28) and 0 <= now - received < 0.28
+        if (manual and self.autonomous and self.armed and not fresh and not self.interrupted
+                and 0 <= now - self.last < VehicleLoop.MANUAL_OWNER and manual_ready(frame)):
+            return self.pause_manual("手动指令在采样期间过期", frame)
         self.last = received
         self.request = request if cmd.get("manual") is False and cmd.get("ackStop") is None else None
         if manual and (not fresh or self.interrupted):
@@ -823,6 +1000,7 @@ class Controller:
         self.review_stop(frame, cmd, manual, fresh, now)
         connected = False
         if manual and fresh and manual_ready(frame) and (self.armed or stopped(frame)):
+            self.manual_frame = frame
             self.armed = True
             if not self.shared and self.publisher is None:
                 self.publisher = self.make_publisher(
@@ -855,6 +1033,8 @@ class Controller:
         if manual and not self.armed and cmd.get("key") in KEYS:
             # Recovery of a sensor or SSH alone must not replay a held key.
             self.interrupted = True
+            if moving:
+                self.manual_fault("手动通道中断", frame)
         frame.update(connected=connected, driving=self.drive.active)
         return frame
 

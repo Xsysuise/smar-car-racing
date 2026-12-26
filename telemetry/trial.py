@@ -10,6 +10,7 @@ from .anchor import TOPIC as CORRECTION
 FLAG = "/move_base/xsysuise_segmented_trial"
 PARTIAL = "/ydlidar_lidar_publisher/partial_scan"
 PARTIAL_REASON = "G6 单圈降级观测，禁止参与融合"
+SCAN_WAIT = "分段试车等待连续有效单圈扫描"
 LOSSES = ("primary_gap", "primary_timeout", "bad_primary", "queue_age", "lost_interval", "invalid_sample")
 
 
@@ -37,9 +38,11 @@ def epoch(fusion):
 
 
 def fusion_ok(fusion):
+    # The 5 Hz EKF report describes its own laser input. In a trial the
+    # 10 Hz G6 is checked directly, including source, geometry and age.
     return bool(fusion and fusion.get("ready") is True
                 and type(fusion.get("continuity")) is bool
-                and fusion.get("scan_issue") == PARTIAL_REASON
+                and fusion.get("scan_issue") in (PARTIAL_REASON, "无新鲜扫描")
                 and all(type(fusion.get("counts", {}).get(k)) is int
                         and fusion["counts"][k] > 0 for k in ("imu", "encoder", "wheel")))
 
@@ -102,15 +105,23 @@ class TrialScans:
         f["localization_issue"] = f["amcl_issue"]
         turns = [turn for turn in tuple(self.turns)
                  if raw and turn[1] <= raw["seq"] and 0 <= wall - turn[0] <= .52]
-        if (not partial_g6(raw) or not raw.get("mount") or not 0 <= f["scan_age"] <= .38
-                or len(turns) < 2 or turns[-1][1] != raw["seq"] or len(turns[-1][3]) < 300):
-            f["scan_issue"] = "分段试车等待连续有效单圈扫描"
+        if (not partial_g6(raw) or not raw.get("mount") or not 0 <= f["scan_age"] <= .75
+                or not any(raw["mm"])):
+            f["scan_issue"] = "G6 单圈数据不可用或过期"
             return
+        if (f["scan_age"] > .38 or not turns or turns[-1][1] != raw["seq"]
+                or not turns[-1][3]):
+            f["scan_issue"] = SCAN_WAIT
+            if busy:
+                f["trial_hold"] = SCAN_WAIT
+            return
+        f["ray_count"] = len(turns[-1][3])
         f["scan_issue"] = ""
         blocked = [False, False]
         sectors = [0, 0]
         f["front_clear"], f["rear_clear"] = corridors(turns, raw["mount"], f["odom"], blocked, sectors)
         f["front_sectors"], f["rear_sectors"] = (bin(mask).count("1") for mask in sectors)
+        f["front_mask"], f["rear_mask"] = sectors
         f["front_obstacle"], f["rear_obstacle"] = blocked
 
 
@@ -141,13 +152,14 @@ def tracking(frame, reverse=False):
 
 
 def corridors(turns, mount, pose, blocked=None, sectors=None):
-    # Keep the eight bins for diagnostics only. Test for returns straddling
-    # the direction of travel, not a completely filled scan. TEB and the
-    # obstacle layer still receive the original G6 ranges, including holes.
+    # Report the original 60 cm cross-section for comparison with old logs.
+    # Test actual rays crossing the near-obstacle boundary separately. A
+    # persistent G6 hole may place every useful return on the same side.
     mx, my, mt = mount
     x, y, heading = pose
     ca, sa = math.cos(heading), math.sin(heading)
     seen = [0, 0]
+    crossings = [0, 0]
     if blocked is None:
         blocked = [False, False]
     for _, _, (ox, oy, theta), rays in turns:
@@ -160,14 +172,22 @@ def corridors(turns, mount, pose, blocked=None, sectors=None):
             dx, dy = c*px - s*py, s*px + c*py
             end, side = sx + dx, sy + dy
             back = end < 0
-            if abs(end) < .46 and abs(side) < .18:
-                blocked[back] = True
-            if abs(end) < .60 or abs(dx) < .01:
+            if abs(end) < .46:
+                if abs(side) < .18:
+                    blocked[back] = True
+                continue
+            if abs(dx) < .01:
+                continue
+            t = ((-.46 if back else .46) - sx) / dx
+            if 0 <= t <= 1 and abs(sy + t * dy) < .16:
+                crossings[back] += 1
+            if abs(end) < .60:
                 continue
             lat = sy + ((-.60 if back else .60) - sx) * dy / dx
             if -.16 <= lat < .16:
                 seen[back] |= 1 << min(7, int((lat + .16) / .04))
     if sectors is not None:
         sectors[:] = seen
-    return tuple(bool(bits & 0x0F and bits & 0xF0) and not obstacle
-                 for bits, obstacle in zip(seen, blocked))
+    # A lone outlier cannot establish directional visibility. Any close
+    # hit in that direction still wins, regardless of scan density.
+    return tuple(count >= 2 and not obstacle for count, obstacle in zip(crossings, blocked))

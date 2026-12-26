@@ -4,7 +4,7 @@ import time
 from types import SimpleNamespace as Obj
 from unittest import TestCase
 
-from telemetry.trial import corridors, TrialScans, PARTIAL_REASON, epoch, trial_graph, PLANNER_INPUT
+from telemetry.trial import corridors, TrialScans, PARTIAL_REASON, SCAN_WAIT, epoch, trial_graph, PLANNER_INPUT
 from telemetry.onboard import operation, IDLE
 from telemetry.runtime import VehicleLoop
 from telemetry.gate import VelocityGate
@@ -33,7 +33,13 @@ class TrialChecks(TestCase):
         sectors = []
         self.assertTrue(corridors([(0,1,base,rays[:-1])], base, base, sectors=sectors)[0])
         self.assertEqual(sectors, [0x7f, 0])
-        self.assertFalse(corridors([(0,1,base,rays[:4])], base, base)[0])
+        for group, mask in ((rays[:4], 0x0f), (rays[4:], 0xf0)):
+            self.assertTrue(corridors([(0,1,base,group)], base, base, sectors=sectors)[0])
+            self.assertEqual(sectors, [mask, 0])
+            self.assertFalse(corridors([(0,1,base,group+[(.4,-.12)])], base, base)[0])
+        self.assertTrue(corridors([(0,1,base,[(.53,.02),(.53,.05)])], base, base)[0])
+        self.assertFalse(corridors([(0,1,base,[(.5,.40),(.7,.58)])], base, base)[0])
+        self.assertFalse(corridors([(0,1,base,rays[:1])], base, base)[0])
         self.assertFalse(corridors([(0,1,base,[])], base, base)[0])
         self.assertFalse(corridors(turns+[(.2,3,base,[(.38,.16)])], base, base)[0])
         self.assertTrue(corridors([(0,1,base,[(-x,y) for x,y in rays])],base,base)[1])
@@ -60,6 +66,34 @@ class TrialChecks(TestCase):
         t.qualify(f,1.1,False)
         self.assertTrue(f["scan_issue"])
         self.assertFalse(f["front_clear"])
+
+    def test_short_turn_and_delayed_fusion_scan_report_use_real_current_ranges(self):
+        t = TrialScans()
+        scan = dict(mm=[1800 if i % 8 == 0 else 0 for i in range(1818)],
+                    angle=-math.pi, step=math.tau/1817, seq=10,
+                    issue=g6_issue(.1,0,1818), mount=[-.042,0,0])
+        fusion = dict(counts=dict(imu=2, encoder=2, wheel=2), continuity=True,
+                      scan_issue="无新鲜扫描", ready=True)
+        data = dict(scan=scan, scan_issue=scan["issue"], odom=[0,0,0], fusion=fusion,
+                    odom_age=.05, scan_age=.14, amcl_issue="")
+        t.confirmed = epoch(fusion)
+        t.push(1., scan, (Obj(stamp=Obj(to_sec=lambda:1.)),0,data["odom"]))
+        f = data.copy()
+        t.qualify(f, 1.14, True)
+        self.assertLess(f["ray_count"], 300)
+        self.assertTrue(f["front_clear"] and f["rear_clear"])
+        self.assertEqual(f["scan_issue"], "")
+        f = dict(data, scan_age=.45)
+        t.qualify(f, 1.45, True)
+        self.assertEqual(f["trial_hold"], SCAN_WAIT)
+        self.assertFalse(f["front_clear"])
+        for bad in (dict(scan_age=.8), dict(odom_age=.5), dict(fusion=dict(fusion,ready=False)),
+                    dict(scan=dict(scan,mm=[0]*1818)), dict(scan=dict(scan,issue="invalid"))):
+            f = dict(data, **bad)
+            t.qualify(f, 1.14, True)
+            self.assertTrue(f["scan_issue"])
+            self.assertNotIn("trial_hold", f)
+            self.assertFalse(f["front_clear"])
 
     def test_only_trial_graph_with_one_arbiter(self):
         ros=Obj(get_name=lambda:"/team",get_param=lambda key,default:key!="/amcl/tf_broadcast")

@@ -169,7 +169,11 @@ class Relocation:
                     stamp = None
         issue = self.window.observe(now, stamp, score)
         frame["match_score"] = self.window.score if stamp == self.window.stamp else None
-        if issue:
+        # Missing historical TF is a lack of evidence, not a bad score.
+        # The trial can wait on a fresh current TF; measured mismatches and
+        # a missing map anchor still invalidate the goal immediately.
+        if issue and (not trial or self.window.misses or frame.get("method") != "TF"
+                      or not frame.get("anchor_stamp", 0) > 0):
             frame["localization_issue"] = issue
             return
         if trial:
@@ -177,11 +181,14 @@ class Relocation:
             # geometric match of the EKF pose is independent evidence even
             # when AMCL has not published an acceptable correction recently.
             last = self.window.last_good
-            frame["map_verified"] = last is not None and 0 <= now - last <= .30
+            frame["map_verified"] = not issue and last is not None and 0 <= now - last <= .30
             if self.refresh_error:
                 frame["amcl_refresh_warning"] = self.refresh_error
             m = run.mission
             tracking(frame, bool(m and m.leg.speed < 0))
+            if issue and not frame.get("trial_hold"):
+                frame["localization_issue"] = issue
+                return
         if not stopped(frame) or frame["odom_age"] > 0.25:
             self.still_since = None
             return

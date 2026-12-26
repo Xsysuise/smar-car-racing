@@ -26,9 +26,11 @@
     connected = false, armFrame = 0,
     manualTimer, linkTimer, driveTimer, controlFrame, controlAt,
     requestOrder = 0, statusOrder = 0, neutralOrder = 0, acknowledged = 0,
-    paused = false, neutralAt = 0, releasePointer = null;
+    paused = false, pauseReason = "", neutralAt = 0, releasePointer = null;
   const releaseKeys = new Set();
   const LINK_LIMIT = 350, COMMAND_LIMIT = 210, FIRST_KEY_LIMIT = 400;
+  // Allow a fresh pulse after one lost receipt inside the same 210 ms deadline.
+  const PULSE_MS = 60;
   const controls = all("[data-key]"),
     bays = all("[data-bay]");
   const mint = "#51ebca",
@@ -47,12 +49,13 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(request),
       keepalive,
+      priority: ["drive", "manual_status", "disarm", "stop"].includes(action) ? "high" : "auto",
       signal: keepalive ? undefined : AbortSignal.timeout(
         action === "drive" || action === "manual_status" ? COMMAND_LIMIT :
         action === "watch" ? 500 : action === "map" ? 9000 : 1500),
     });
     const ans = await resp.json();
-    if (!resp.ok) throw Error(ans.error || "操作失败");
+    if (!resp.ok) throw Object.assign(Error(ans.error || "操作失败"), { rejected: true });
     return ans;
   }
   function ask(title, description, label) {
@@ -804,13 +807,15 @@
     text("arm", waiting ? "等待停车" : auto ? "停止任务，切回手动" : pendingClaim ? "正在交接" :
       token ? "解除手动接管" : unconfirmed ? "核实停车并接管" : "确认手动接管");
     text("route", state.profile === "shared" ? "共享遥控 · " + (token ? "已确认交接" : "需确认交接") : "本组遥控 · 独立 ROS");
-    text("hint", paused ? "已清除方向键，等待底盘确认停车" : releaseRequired() ? "请松开方向键后重新按下" :
+    text("hint", paused ? (pauseReason ? "手动暂停 · " + pauseReason : "已清除方向键，等待底盘确认停车") : releaseRequired() ? "请松开方向键后重新按下" :
       unknown ? "连接中断，请现场核实车辆及停车状态" : waiting ? "等待车端撤销导航目标并停稳" : auto ? (state.task.trial ? "路线试车 · 发车页须在线，可随时停车接管" : "切回手动将结束任务，保留地图和感知") :
       unconfirmed ? (state.blocked || "请在现场核实车辆已停稳") : state.blocked || (connected ?
       "按住 WASD 或方向键行驶，松开停车" : pendingClaim || token ? "等待底盘连接，超时请松开重按" :
       other ? "请先在控制页面解除手动接管" : "在下方确认手动接管后可使用方向键"));
     const enabled = canInput();
-    controls.forEach((b) => b.disabled = !enabled);
+    controls.forEach((b) => {
+      if (b.disabled !== !enabled) b.disabled = !enabled;
+    });
   }
   function clearInput() {
     clearInterval(timer);
@@ -835,6 +840,7 @@
     clearInterval(manualTimer);
     clearTimeout(linkTimer);
     paused = false;
+    pauseReason = "";
     releasePointer = null;
     releaseKeys.clear();
     clearInput();
@@ -915,7 +921,7 @@
   function acceptFrame(frame, start) {
     if (Number.isSafeInteger(frame) && frame > controlFrame) {
       controlFrame = frame;
-      controlAt = start;
+      controlAt = Math.max(controlAt, start);
     }
   }
   // Control acknowledgements have their own clock. Watching the map cannot
@@ -935,6 +941,7 @@
       }
       resetLink(start);
       acceptFrame(answer.frame, start);
+      pauseReason = answer.paused && typeof answer.pauseReason === "string" ? answer.pauseReason.trim() : "";
       if (answer.paused) {
         connected = !!answer.connected;
         return pauseInput();
@@ -955,8 +962,8 @@
             if (held) startPulses();
           }
         }
+        renderManual();
       }
-      renderManual();
     } catch {
       // The independent link and command deadlines remain in force.
     }
@@ -1007,13 +1014,18 @@
         clearTimeout(driveTimer);
         driveTimer = undefined;
         paused = false;
+        pauseReason = "";
         renderManual();
       } else if (key && held && !paused) {
         clearTimeout(driveTimer);
         driveTimer = setTimeout(pauseInput, COMMAND_LIMIT - (performance.now() - start));
       }
-    } catch {
-      if (session === token && id === claim && n === serial && !paused) pauseInput();
+    } catch (error) {
+      // A transport error on one nonzero pulse is not a refusal. Never
+      // replay it or renew either deadline. The next physical hold pulse
+      // must earn a fresh receipt before the existing timer expires.
+      if (session === token && id === claim && n === serial && !paused &&
+          (!key || error.rejected)) pauseInput();
     }
   }
   function pulse() {
@@ -1022,8 +1034,9 @@
     sendKey(held);
   }
   function startPulses() {
+    clearInterval(timer);
     pulse();
-    if (held) timer = setInterval(pulse, 85);
+    if (held) timer = setInterval(pulse, PULSE_MS);
   }
   function move(key) {
     if (!canInput()) return pauseInput();
@@ -1104,7 +1117,11 @@
     }
     if (!directions.has(e.code)) return;
     if (e.type === "keydown") {
-      if (e.repeat || !canInput()) return;
+      if (e.repeat) {
+        if (keys.has(e.code) || releaseKeys.has(e.code)) e.preventDefault();
+        return;
+      }
+      if (!canInput()) return;
       if (e.target.type === "range" && e.code.startsWith("Arrow")) return;
       keys.add(e.code);
     } else if (!keys.delete(e.code)) return;

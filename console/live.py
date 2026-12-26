@@ -2,11 +2,13 @@
 
 import ipaddress
 import json
+import logging
 import secrets
 import select
 import subprocess
 import threading
 import time
+from collections import deque
 
 from competition.mission import TERMINAL
 from competition.observer import Observer, reference
@@ -77,6 +79,9 @@ class Live:
 
     def release(self):
         self.independent_manual = self.paused = False
+        self.pause_reason = ""
+        self.neutral_ack = False
+        self.manual_frames = deque(maxlen=16)
         self.paused_since = None
         self.linear, self.angular = speeds()
         self.token = None
@@ -86,8 +91,26 @@ class Live:
         self.number = -1
         self.until = self.pressed = 0
 
-    def pause_manual(self, now):
+    def manual_event(self, now, reason):
+        logging.getLogger(__name__).warning(
+            "manual-stop reason=%s key_age_ms=%s reply_age_ms=%d odom_age=%s",
+            reason, round((now - self.pressed) * 1000) if self.direction else "-",
+            round((now - self.received) * 1000), (self.frame or {}).get("odom_age"))
+
+    def valid_manual_frame(self, frame, now):
+        # Sampling rate changes with RPC latency. Use this session's actual
+        # receipt times, independent of browser, RViz and scan clocks.
+        return type(frame) is int and any(
+            frame == number and 0 <= now - received <= .25
+            for number, received in reversed(self.manual_frames)
+        )
+
+    def pause_manual(self, now, reason):
         """Discard motion, retaining only this page's ability to send a new key."""
+        if self.token and not self.paused:
+            self.manual_event(now, reason)
+            self.pause_reason = reason
+        self.neutral_ack = False
         if not self.token or not self.independent_manual:
             self.release()
             return
@@ -218,13 +241,15 @@ class Live:
                 return dict(manual=False, key="", mission=request)
         if self.token:
             f = self.frame or {}
+            reason = self.reason(now)
             if (now >= self.until or self.task.mode != "manual" or self.device_busy
                     or not f or now - self.received >= 1.2
                     or (f.get("conflict") and not self.ack_stop) or not f.get("bridge")
                     or (f.get("unconfirmed") and self.ack_stop != f["unconfirmed"])):
+                self.manual_event(now, reason or "手动授权到期或任务切换")
                 self.release()
-            elif self.reason(now) or (self.direction and now - self.pressed > 0.24):
-                self.pause_manual(now)
+            elif reason or (self.direction and now - self.pressed > 0.24):
+                self.pause_manual(now, reason or "网页按键超时")
             elif self.paused_since is not None and now - self.paused_since >= 1.2:
                 self.release()
         control = dict(manual=bool(self.token), key=self.direction)
@@ -351,6 +376,7 @@ class Live:
                 return dict(owned=owned, armed=bool(self.token), connected=owned and self.connected,
                             frame=self.count, blocked="" if owned and self.paused else self.reason(now),
                             mode=self.task.mode,
+                            pauseReason=self.pause_reason if owned and self.paused else "",
                             paused=owned and self.paused)
             if action == "watch":
                 self.watched = now
@@ -404,11 +430,11 @@ class Live:
                 if key and (self.paused or
                     self.reason(now)
                     or not self.connected
-                    or type(p.get("frame")) != int
-                    or not 0 <= self.count - p["frame"] <= 3
+                    or not self.valid_manual_frame(p.get("frame"), now)
                 ):
                     if self.independent_manual:
-                        self.pause_manual(now)
+                        self.pause_manual(now, self.reason(now) or (
+                            "车端尚未接管" if not self.connected else "按键引用的回执已失效"))
                         self.number = n
                         return dict(ok=False, paused=True, frame=self.count)
                     self.release()
@@ -422,9 +448,11 @@ class Live:
                     raise
                 self.number, self.direction, self.pressed = n, key, now
                 self.until = now + 15
-                if not key and self.paused and self.connected and not self.reason(now):
+                if not key and self.paused and self.neutral_ack and self.connected and not self.reason(now):
                     self.paused = False
                     self.paused_since = None
+                    self.neutral_ack = False
+                    self.pause_reason = ""
                 return dict(ok=True, frame=self.count, paused=self.paused)
             if self.profile == "team" and self.frame is None and action in ("task_start", "task_reset", "task_launch"):
                 raise ValueError("请等待车端上线")
@@ -673,7 +701,7 @@ class Live:
                 display=display,
             )
 
-    def accept(self, f, now, *, current_session=True):
+    def accept(self, f, now, *, current_session=True, neutral=False):
         self.error = ""
         self.count += 1
         if self.onboard and self.task.preparing:
@@ -688,7 +716,7 @@ class Live:
                 self.revision += 1
         if now - self.received > 0.28:
             if self.token:
-                self.pause_manual(now)
+                self.pause_manual(now, "车端回执间隔过长")
             self.still_since = None
         self.received = now
         self.frame = f
@@ -791,12 +819,17 @@ class Live:
         if self.token and current_session:
             self.ack_stop = None
             if f.get("manualPaused") is True:
-                self.pause_manual(now)
+                self.pause_manual(now, f.get("intervention") or "车端暂停手动输入")
             if f.get("connected"):
                 self.connected = True
+                self.manual_frames.append((self.count, now))
+                # A browser POST only updates the mailbox. Wait for the
+                # vehicle's neutral reply before accepting another press.
+                if self.paused and neutral and not f.get("manualPaused") and not self.reason(now):
+                    self.neutral_ack = True
             elif self.connected:
                 self.connected = False
-                self.pause_manual(now)
+                self.pause_manual(now, f.get("conflict_reason") or "车端遥控连接中断")
         self.control(now)
         scan = f["scan"]
         if (
@@ -865,10 +898,10 @@ class Live:
         first = True
         try:
             while self.active() and self.profile == profile:
-                sent = self.clock()
                 with self.lock:
                     if self.profile != profile or self.link_epoch != epoch:
                         break
+                    sent = self.clock()
                     cmd = (
                         dict(manual=False, key="")
                         if first and profile == "team"
@@ -895,21 +928,24 @@ class Live:
                         if self.link_epoch != epoch:
                             break
                         if session and session == self.token:
-                            self.pause_manual(self.clock())
+                            self.pause_manual(self.clock(), "车端指令往返超时")
                     continue
                 first = False
                 with self.lock:
                     if self.profile != profile or self.link_epoch != epoch:
                         break
-                    self.accept(f, now, current_session=session == self.token)
+                    self.accept(f, now, current_session=session == self.token,
+                                neutral=cmd.get("manual") is True and cmd.get("key") == "")
                 self.shutdown.wait(
                     max(
-                        0.0, (0.075 if cmd["manual"] else 0.105) - (self.clock() - sent)
+                        0.0, (0.060 if cmd["manual"] else 0.105) - (self.clock() - sent)
                     )
                 )
         finally:
             with self.lock:
                 if self.profile == profile and self.link_epoch == epoch:
+                    if self.token:
+                        self.manual_event(self.clock(), "车端控制通道关闭")
                     self.reset(keep_view=True)
             close_child(proc)
 

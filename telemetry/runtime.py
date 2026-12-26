@@ -54,6 +54,7 @@ class VehicleLoop:
             and now >= getattr(self.controls.reader, "conflict_until", 0)
             and 0 <= now - self.controls.last < self.MANUAL_COMMAND
             and 0 <= now - self.last_watch < 0.22
+            and self.controls.manual_fresh(now)
         )
 
     def authorized(self, key):
@@ -79,7 +80,7 @@ class VehicleLoop:
             and 0 <= time.monotonic() - received < 0.45
         )
 
-    def interrupt(self):
+    def interrupt(self, reason=""):
         """Invalidate pending writes before waiting on any worker or ROS RPC."""
         with self.guard:
             self.grant = None
@@ -92,7 +93,10 @@ class VehicleLoop:
         # waiting on the FSM lock here, especially during a planner RPC.
         if self.controls.gate:
             self.controls.gate.watchdog()
+        moving = self.controls.drive.active
         self.controls.drive.update()
+        if reason and moving:
+            self.controls.manual_fault(reason)
 
     def exchange(self, cmd, received=None):
         """One reply per packet. A busy mailbox cannot queue a second launch."""
@@ -121,7 +125,7 @@ class VehicleLoop:
             result = reply.get(timeout=0.8)
         except queue.Empty as exc:
             if self.autonomous:
-                self.interrupt()
+                self.interrupt("车端控制循环超时")
             else:
                 self.closed.set()
             raise RuntimeError("车端控制循环超时") from exc
@@ -213,7 +217,7 @@ class VehicleLoop:
                      (cmd.get("key") and (c.drive.paused or received - c.last >= self.MANUAL_COMMAND)))):
             # Preserve only the operator's claim. Do not extend either timer
             # with rejected motion, even if a browser keeps sending a held key.
-            return c.pause_manual()
+            return c.pause_manual(cmd.get("_pauseReason", "手动输入已超时"))
         if cmd.get("manual") is True and (
             cmd.get("_pause") or not fresh or "key" not in cmd or not isinstance(cmd["key"], str)
         ):
@@ -223,7 +227,8 @@ class VehicleLoop:
         # Idle may release an existing manual publisher but never drives an
         # active mission. A held key alone cannot acknowledge a failed stop.
         frame = c.step(cmd if cmd.get("manual") is True else {}, received)
-        frame["intervention"] = ""
+        if not frame.get("manualPaused"):
+            frame["intervention"] = ""
         return frame
 
     def loop(self):
@@ -254,6 +259,7 @@ class VehicleLoop:
                     due += self.PERIOD
                     if due <= time.monotonic():
                         due = time.monotonic() + self.PERIOD
+                self.controls.flush_stops()
         finally:
             self.closed.set()
             # Stop both output paths before an RPC to restore planner settings.
@@ -261,6 +267,7 @@ class VehicleLoop:
                 if self.controls.gate:
                     self.controls.gate.close()
                 self.controls.release()
+                self.controls.flush_stops()
             finally:
                 self.run.close()
 

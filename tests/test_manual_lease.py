@@ -2,15 +2,16 @@
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 import time
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from telemetry.navigation import Run
 from telemetry.onboard import IDLE, STOP, Station, operation
 from telemetry.runtime import VehicleLoop
-from telemetry.view import Controller
+from telemetry.view import Controller, Reader, Topology
 from test_vehicle_runtime import observations
 
 
@@ -60,7 +61,9 @@ class ManualLease(TestCase):
         self.assertIsNone(self.station.manual_owner)
 
     def test_delayed_input_and_poll_require_neutral_before_resuming(self):
-        self.assertTrue(self.send(HELD, gap=.36)["manualPaused"])
+        delayed = self.send(HELD, gap=.36)
+        self.assertTrue(delayed["manualPaused"])
+        self.assertEqual(delayed["manualStop"]["reason"], "手动请求间隔过长")
         self.assertFalse(self.send(HELD)["driving"])
         self.send(NEUTRAL)
         self.assertTrue(self.send(HELD)["driving"])
@@ -80,6 +83,9 @@ class ManualLease(TestCase):
             operation(dict(NEUTRAL, _pause=True))
 
     def test_conflict_disconnect_and_stop_still_revoke(self):
+        foreign = dict(IDLE, trial_continue=0, run_id="expired")
+        self.assertTrue(self.send(foreign, session=2)["conflict"])
+        self.assertTrue(self.car.drive.active)
         self.car.reader.conflict_until = time.monotonic() + 1
         self.car.drive.watchdog()
         self.assertFalse(self.car.drive.active)
@@ -100,3 +106,99 @@ class ManualLease(TestCase):
         self.send(STOP, session=2)
         self.assertFalse(self.car.drive.active)
         self.assertIsNone(self.station.manual_owner)
+
+
+class ManualGraph(TestCase):
+    """Real Reader and controller, with a local clock and in-memory ROS data."""
+
+    def setUp(self):
+        self.now = 100.
+        timer = patch("telemetry.view.time.monotonic", side_effect=lambda: self.now)
+        self.clock = timer.start()
+        self.addCleanup(timer.stop)
+        self.reader = Reader(SimpleNamespace(get_time=self.clock), None)
+        self.reader.conflict_until = 0
+        self.reader.transform = Mock(return_value=(None, 0))
+        self.reader.odom = (SimpleNamespace(stamp=SimpleNamespace(to_sec=lambda: 100.)),
+                            100., [0., 0., 0.], 0., 0.)
+        self.pub = Mock()
+        self.car = Controller(self.reader, True, lambda *a, **kw: self.pub,
+                              lambda: SimpleNamespace(linear=SimpleNamespace(), angular=SimpleNamespace()))
+        self.car.drive.clock = self.clock
+        self.loop = VehicleLoop(self.car, autonomous=True)
+        with patch("telemetry.view.topology", return_value=Topology(bridge=True)):
+            self.assertTrue(self.send(NEUTRAL)["connected"])
+        self.assertTrue(self.send(HELD)["driving"])
+
+    def send(self, cmd):
+        self.loop.last_watch = self.now
+        return self.loop.resident_step(cmd, self.now, self.loop.epoch)
+
+    def test_stalled_master_does_not_block_input_and_conflict_still_stops(self):
+        entered, release = Event(), Event()
+
+        def master(*args):
+            entered.set()
+            release.wait(.7)
+            return Topology(bridge=True, problem="另一个发布者")
+
+        try:
+            with patch("telemetry.view.topology", side_effect=master) as call:
+                self.now += .2
+                self.assertTrue(self.send(HELD)["driving"])
+                self.assertTrue(entered.wait(.4))
+                result = self.car.manual_query[-1]
+                self.assertFalse(result.done())
+                self.reader.transform.reset_mock()
+                self.car.poll()
+                self.reader.transform.assert_not_called()
+                self.now += .1
+                self.assertTrue(self.send(HELD)["driving"])
+                call.assert_called_once()
+                release.set()
+                result.result(.4)
+                self.assertFalse(self.send(HELD)["driving"])
+                self.assertEqual(self.car.last_manual_stop["reason"], "另一个发布者")
+                self.assertEqual(self.pub.publish.call_args.args[0].linear.x, 0.)
+        finally:
+            release.set()
+
+    def test_expired_graph_stops_even_with_recent_command(self):
+        self.car.refresh = self.now - .01
+        self.car.drive.watchdog()
+        self.assertFalse(self.car.drive.active)
+        self.assertIn("节点图", self.car.last_manual_stop["reason"])
+        self.assertFalse(self.send(HELD)["connected"])
+
+    def test_stale_filter_output_stops_before_the_next_poll(self):
+        self.now += .2
+        self.assertTrue(self.send(HELD)["driving"])
+        self.now += .21
+        self.car.drive.watchdog()
+        self.assertFalse(self.car.drive.active)
+        self.assertIn("里程计", self.car.last_manual_stop["reason"])
+        self.assertAlmostEqual(self.car.last_manual_stop["odom_age"], .41)
+
+    def test_observe_does_not_refresh_running_velocity_permission(self):
+        self.car.release()
+        self.reader.run.pending = object()
+        frame = observations()
+        self.car.assessment = self.now, frame
+        self.now += .13
+        with patch.object(self.car, "sample", side_effect=AssertionError("observer sampled sensors")):
+            for _ in range(2):
+                observed = self.car.observe()
+                self.assertAlmostEqual(observed["odom_age"], frame["odom_age"] + .13)
+        self.assertNotIn("intervention", frame)
+        self.assertEqual(self.car.assessment[0], 100.)
+        self.assertIs(self.car.assessment[1], frame)
+
+    def test_wrong_scan_source_never_looks_like_a_recoverable_trial_gap(self):
+        self.reader.trial = True
+        scan = SimpleNamespace(header=SimpleNamespace(frame_id="laser_frame"),
+                               _connection_header={"callerid": "/wrong_node"},
+                               ranges=[0., 1.] * 909, angle_min=-3.14159265,
+                               angle_increment=6.2831853/1817, range_min=.1,
+                               range_max=8., scan_time=.1, time_increment=0.)
+        self.reader.scan(scan)
+        self.assertIn("来源或时序不符", self.reader.last_scan[2]["issue"])

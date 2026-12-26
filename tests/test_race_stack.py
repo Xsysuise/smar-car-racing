@@ -140,10 +140,12 @@ class RaceStack(unittest.TestCase):
         p = Planner.__new__(Planner)
         p.local = Mock()
         p.global_planner = Mock()
+        p.grid_planner = Mock()
         p.original = {}
         for client, defaults in (
             (p.local, params("teb")),
             (p.global_planner, params("move_base")["GlobalPlanner"]),
+            (p.grid_planner, params("move_base")["GlobalPlannerGrid"]),
         ):
             client.get_configuration.return_value = defaults
             client.update_configuration.side_effect = lambda config: dict(config)
@@ -151,6 +153,8 @@ class RaceStack(unittest.TestCase):
             self.assertTrue(
                 p.apply(move_base.profile(leg), move_base.global_profile(leg))
             )
+            self.assertEqual(p.grid_planner.update_configuration.call_args,
+                             p.global_planner.update_configuration.call_args)
             reverse = leg.speed < 0
             preserve_heading = reverse or leg.key == "exit"
             local = p.local.update_configuration.call_args.args[0]
@@ -171,6 +175,9 @@ class RaceStack(unittest.TestCase):
                 },
             )
         p.close()
+        p.grid_planner.update_configuration.assert_called_with(
+            {"orientation_mode": 1, "cost_factor": 3.0}
+        )
         p.global_planner.update_configuration.assert_called_with(
             {"orientation_mode": 1, "cost_factor": 3.0}
         )

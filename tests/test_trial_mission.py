@@ -76,7 +76,13 @@ class TrialMission(TestCase):
             self.assertEqual([legs[e["index"]].key for e in m.events if e["state"] == "AWAITING"],
                              ["entry", "align"])
             for i, (leg, actual) in enumerate(zip(legs, m.legs)):
-                self.assertLessEqual(abs(actual.speed), .08 if leg.speed > 0 else .05)
+                if leg.key == "cross":
+                    self.assertEqual(actual.speed, .14)
+                    self.assertGreaterEqual(actual.timeout, 42)
+                    self.assertEqual(profile(actual)["acc_lim_x"], .45)
+                else:
+                    self.assertLessEqual(abs(actual.speed), .08 if leg.speed > 0 else .05)
+                    self.assertEqual(profile(actual)["acc_lim_x"], .35)
                 self.assertEqual(profile(actual)["max_vel_x" if leg.speed > 0 else "max_vel_x_backwards"],
                                  abs(actual.speed))
                 self.assertGreaterEqual(actual.timeout, leg.timeout)
@@ -178,11 +184,22 @@ class TrialMission(TestCase):
             self.assertEqual(self.tick(front_clear=True, front_obstacle=False)["state"], "AWAITING")
             self.assertEqual(self.car.calls, ["load", "entry"])
 
+    def test_ramp_boost_restricted_to_exact_axis_and_speed(self):
+        from competition.move_base import MoveBase
+        nav = MoveBase(Mock(), Mock(), Mock())
+        nav.trial = True
+        entry, cross = course.course("A")[1:3]
+        for leg in (entry, replace(cross, speed=.141), replace(cross, axis_limit=0),
+                    replace(cross, target=entry.target), replace(cross, via=entry.via)):
+            with self.assertRaisesRegex(RuntimeError, "速度超限"):
+                nav.send(leg)
+
     def test_trial_limits_survive_future_bay_and_dwell_changes(self):
         self.assertEqual(self.pause()["state"],"AWAITING")
         self.assertTrue(self.run.change_bay("first","A")[0])
         self.assertIn("已将", self.run.change_dwell("first",dict(leg="park",seconds=9)))
         self.assertEqual(self.run.mission.legs[10].dwell,9)
-        self.assertTrue(all(-.05 <= l.speed <= .08 for l in self.run.mission.legs))
+        self.assertEqual(self.run.mission.legs[2].speed, .14)
+        self.assertTrue(all(-.05 <= l.speed <= .08 for l in self.run.mission.legs if l.key != "cross"))
         self.run.continue_trial("first",1)
         self.assertFalse(self.run.change_bay("first","B")[0])

@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 from math import ceil, cos, isfinite, sin
 from typing import Optional, Protocol
 
-from .course import START, Pose, course
+from .course import START, Pose, course, trial_speed
 
 LIMIT = 300
 TRIAL_LIMIT = 600  # The low-speed route needs about 385 s before operator pauses.
@@ -24,8 +24,10 @@ def route(bay, *, trial=False):
         return legs
     limited = []
     for leg in legs:
-        speed = max(-0.05, min(0.08, leg.speed))
-        limited.append(replace(leg, speed=speed, timeout=ceil(leg.timeout * abs(leg.speed / speed))))
+        # Keep the original low-speed deadline even if climbing under load.
+        budget_speed = max(-0.05, min(0.08, leg.speed))
+        timeout = ceil(leg.timeout * abs(leg.speed / budget_speed))
+        limited.append(replace(leg, speed=trial_speed(leg), timeout=timeout))
     return tuple(limited)
 
 

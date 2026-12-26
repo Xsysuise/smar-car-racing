@@ -54,6 +54,19 @@ RAMP_HEADING_LIMIT = 0.050
 STAGES = ("装货", "过坡", "卸货", "绕障", "倒库", "出库", "返程")
 
 
+def crossing(leg):
+    # Entry is a bend in the same stage. Only the straight after its checkpoint
+    # may request the nominal ramp speed.
+    return (leg.key == "cross" and leg.axis_limit == RAMP_LATERAL_LIMIT
+            and leg.start == Pose(REFERENCE[5].x, RAMP_Y, radians(180))
+            and leg.target == Pose(REFERENCE[6].x, RAMP_Y, radians(180))
+            and not leg.via)
+
+
+def trial_speed(leg):
+    return max(-0.05, min(0.14 if crossing(leg) else 0.08, leg.speed))
+
+
 def course(bay):
     if bay not in ("A", "B"):
         raise ValueError("请指定 A 库或 B 库")

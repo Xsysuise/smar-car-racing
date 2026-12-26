@@ -97,7 +97,9 @@ def main():
     action = actionlib.SimpleActionClient("/move_base", MoveBaseAction)
     assert action.wait_for_server(rospy.Duration(8)), "move_base unavailable"
     cfg = profile(leg)
-    for name, settings in ((teb, cfg), ("/move_base/GlobalPlanner", global_profile(leg))):
+    for name, settings in ((teb, cfg),
+                           ("/move_base/GlobalPlanner", global_profile(leg)),
+                           ("/move_base/GlobalPlannerGrid", global_profile(leg))):
         actual = Client(name, timeout=2).update_configuration(settings.copy())
         assert all(actual[k] == v for k, v in settings.items()), settings
     assert cfg["include_costmap_obstacles"] and cfg["via_points_ordered"]

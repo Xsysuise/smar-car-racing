@@ -19,6 +19,7 @@ from .agent import master_pid
 from .handover import speeds
 from .matching import RaceMatcher
 from .navigation import blockers
+from .plan_archive import PlanArchive
 from .relocalize import Amcl, Relocation
 from .runtime import VehicleLoop
 from .view import KEYS, open_ros, ready
@@ -377,6 +378,9 @@ def attach(server, closing, matcher):
     location = Relocation(reader, Amcl(reader), matcher)
     reader.localization_guard = location.guard
     station = Station(loop, location, RUNTIME)
+    archive = PlanArchive(RUNTIME)
+    subs.extend(archive.subscribe(rospy))
+    reader.run.plan_archive = archive
     loop.start()
     server.station = station
     try:
@@ -394,6 +398,7 @@ def attach(server, closing, matcher):
         location.cancel()
         loop.close()
         rospy.signal_shutdown("onboard stopped")
+        archive.close()
         del listener, subs
 
 

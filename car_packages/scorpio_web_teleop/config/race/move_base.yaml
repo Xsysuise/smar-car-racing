@@ -1,4 +1,4 @@
-base_global_planner: global_planner/GlobalPlanner
+base_global_planner: scorpio_web_teleop/GlobalPlanner
 base_local_planner: teb_local_planner/TebLocalPlannerROS
 controller_frequency: 10.0
 planner_frequency: 1.0
@@ -13,7 +13,7 @@ make_plan_clear_costmap: false
 make_plan_add_unreachable_goal: false
 shutdown_costmaps: false
 
-GlobalPlanner:
+GlobalPlanner: &global_defaults
   allow_unknown: false
   default_tolerance: 0.0
   use_dijkstra: true
@@ -22,6 +22,8 @@ GlobalPlanner:
   cost_factor: 3.0
   neutral_cost: 50
   orientation_mode: 1
+
+GlobalPlannerGrid: *global_defaults
 
 global_costmap:
   global_frame: map

@@ -42,7 +42,7 @@ class VehicleControl(TestCase):
             WEB + "/command_timeout": 0.5,
             WEB + "/port": 8080,
             WEB + "/bind_host": "127.0.0.1",
-            PLANNER + "/base_global_planner": "global_planner/GlobalPlanner",
+            PLANNER + "/base_global_planner": "scorpio_web_teleop/GlobalPlanner",
             PLANNER + "/base_local_planner": "teb_local_planner/TebLocalPlannerROS",
         }
         self.ros.get_param.side_effect = self.params.get
@@ -55,6 +55,7 @@ class VehicleControl(TestCase):
                 {
                     TEB + "/set_parameters": [PLANNER],
                     GLOBAL + "/set_parameters": [PLANNER],
+                    GLOBAL + "Grid/set_parameters": [PLANNER],
                 },
             ),
         )

@@ -13,6 +13,7 @@ echo '1d5ac2dd56a63d30ce9104d70fb1f1a8f5fa6afdcb2059898426971dc23878f6  manifest
 while read -r digest package; do
     echo "$digest  ${package##*/}" | sha256sum --quiet -c -
 done < manifest
+source "$root/scripts/offline_planner.bash"
 
 probe() {
     docker run --rm -i --network none --pull=never --read-only --user "$(id -u):$(id -g)" \
@@ -20,7 +21,7 @@ probe() {
         -e HOME=/tmp -e ROS_HOME=/tmp/.ros -e ROS_LOG_DIR=/tmp/log -e ROS_HOSTNAME=127.0.0.1 \
         -e ROS_MASTER_URI=http://127.0.0.1:11321 -e "RACE_PROBE=$1" \
         --mount "type=bind,src=$cache,dst=/pkgs,readonly" \
-        --mount "type=bind,src=$root/scripts/probe_teb.py,dst=/probe_teb.py,readonly" \
+        -v "$planner_build:/planner:ro" --mount "type=bind,src=$root/scripts/probe_teb.py,dst=/probe_teb.py,readonly" \
         --mount "type=bind,src=$root/scripts/probe_via.py,dst=/probe_via.py,readonly" \
         --mount "type=bind,src=$root/competition,dst=/competition,readonly" \
         --mount "type=bind,src=$root/car_packages/scorpio_web_teleop,dst=/ws/scorpio_web_teleop,readonly" \
@@ -33,6 +34,7 @@ while read -r digest package; do
     dpkg-deb -x "/pkgs/${package##*/}" overlay
 done < /pkgs/manifest
 r=/tmp/overlay/opt/ros/noetic
+cp /planner/libscorpio_dual_planner.so "$r/lib/"
 touch "$r/.catkin"
 export CMAKE_PREFIX_PATH="$r:$CMAKE_PREFIX_PATH" ROS_PACKAGE_PATH="/ws:$r/share:$ROS_PACKAGE_PATH"
 export LD_LIBRARY_PATH="$r/lib:$LD_LIBRARY_PATH" PYTHONPATH="$r/lib/python3/dist-packages:$PYTHONPATH"

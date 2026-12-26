@@ -117,7 +117,9 @@ def main():
     timer = rospy.Timer(rospy.Duration(0.08), publish)
     action = actionlib.SimpleActionClient("/move_base", MoveBaseAction)
     assert action.wait_for_server(rospy.Duration(8)), "move_base unavailable"
-    for name, settings in ((teb, profile), ("/move_base/GlobalPlanner", global_profile)):
+    for name, settings in ((teb, profile),
+                           ("/move_base/GlobalPlanner", global_profile),
+                           ("/move_base/GlobalPlannerGrid", global_profile)):
         client = Client(name, timeout=2)
         actual = client.update_configuration(settings.copy())
         assert all(actual[k] == v for k, v in settings.items()), settings

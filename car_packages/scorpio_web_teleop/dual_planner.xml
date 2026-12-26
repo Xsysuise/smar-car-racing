@@ -1,0 +1,6 @@
+<library path="lib/libscorpio_dual_planner">
+  <class name="scorpio_web_teleop/GlobalPlanner" type="scorpio_web_teleop::GlobalPlanner"
+         base_class_type="nav_core::BaseGlobalPlanner">
+    <description>Gradient planner with a same-map grid traceback retry.</description>
+  </class>
+</library>

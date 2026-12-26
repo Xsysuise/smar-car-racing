@@ -18,7 +18,7 @@ from .gate import PLANNER_INPUT, VelocityGate
 from .handover import SERVICE_ERRORS, Handover, speeds
 from .lidar import g6_issue
 from .matching import partial_g6
-from .navigation import (GLOBAL, TEB, Planner, Run, blockers, course, scan_lapse,
+from .navigation import (GLOBAL, GRID_PLANNER, TEB, Planner, Run, blockers, course, scan_lapse,
                          segment_issue, stopped, trial_scan_gap)
 from .quality import corridor_clear, map_issue, planar_covariance
 from .runtime import VehicleLoop
@@ -495,8 +495,9 @@ def topology(ros, shared, local_publisher=False, manual_only=False):
     global_planner = (
         not manual_only and planner
         and GLOBAL + "/set_parameters" in services
+        and GRID_PLANNER + "/set_parameters" in services
         and ros.get_param("/move_base/base_global_planner", "")
-        == "global_planner/GlobalPlanner"
+        == "scorpio_web_teleop/GlobalPlanner"
     )
     preview_topic = "/xsysuise_racing/preview/cmd_vel"
     preview = PLANNER in pubs.get(preview_topic, ())

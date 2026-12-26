@@ -58,6 +58,7 @@ def profile(leg):
         weight = 2.0
     return dict(
         max_vel_x=0.04 if reverse else leg.speed,
+        acc_lim_x=0.45 if course.crossing(leg) else 0.35,
         max_vel_x_backwards=abs(leg.speed) if reverse else 0.04,
         global_plan_viapoint_sep=-0.1,  # Disable competing automatic extraction.
         via_points_ordered=True,
@@ -101,7 +102,7 @@ class MoveBase:
     def send(self, leg):
         self.failure = ""
         if self.trial:
-            if not -0.05 <= leg.speed <= 0.08 or not leg.speed:
+            if not leg.speed or leg.speed != course.trial_speed(leg):
                 raise RuntimeError("分段试车速度超限")
         elif not course.CALIBRATED:
             raise RuntimeError("静态版坐标尚未标定，禁止发送实车目标")

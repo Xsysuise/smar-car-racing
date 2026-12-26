@@ -58,6 +58,7 @@ while read -r digest path; do
     fetch "${path##*/}" "$path"
     echo "$digest  ${path##*/}" | sha256sum --quiet -c -
 done < manifest
+source "$root/scripts/offline_planner.bash"
 
 # Use both live course definitions, including updates to the start or parking pose.
 routes=$(cd "$root" && python3 -B - <<'PY'
@@ -73,7 +74,7 @@ PY
 run_check() {
 "${runtime[@]}" -i -e ROS_HOSTNAME=127.0.0.1 -e ROS_MASTER_URI=http://127.0.0.1:11321 \
     -e "RACE_MODE=$online" -e "RACE_ROUTES=$routes" -e "RACE_PROBE=${1:-}" \
-    --mount "type=bind,src=$root/scripts/probe_teb.py,dst=/probe_teb.py,readonly" \
+    -v "$planner_build:/planner:ro" --mount "type=bind,src=$root/scripts/probe_teb.py,dst=/probe_teb.py,readonly" \
     --mount "type=bind,src=$root/car_packages/scorpio_web_teleop,dst=/ws/scorpio_web_teleop,readonly" \
     --mount "type=bind,src=$root/competition/map,dst=/map,readonly" \
     --mount "type=bind,src=$PWD,dst=/pkgs,readonly" "$image" -se <<'OFFLINE'
@@ -85,6 +86,7 @@ while read -r digest path; do
     dpkg-deb -x "/pkgs/${path##*/}" /tmp/overlay
 done </pkgs/manifest
 r=/tmp/overlay/opt/ros/noetic
+cp /planner/libscorpio_dual_planner.so "$r/lib/"
 touch "$r/.catkin"
 export CMAKE_PREFIX_PATH="$r:$CMAKE_PREFIX_PATH" ROS_PACKAGE_PATH="/ws:$r/share:$ROS_PACKAGE_PATH"
 export LD_LIBRARY_PATH="$r/lib:$LD_LIBRARY_PATH" PYTHONPATH="$r/lib/python3/dist-packages:$PYTHONPATH"
@@ -170,12 +172,17 @@ assert not rospy.get_param("/move_base/make_plan_add_unreachable_goal")
 rospy.wait_for_service("/move_base/make_plan", timeout=2)
 make_plan = rospy.ServiceProxy("/move_base/make_plan", GetPlan)
 planner = Client("/move_base/GlobalPlanner", timeout=2)
+grid_planner = Client("/move_base/GlobalPlannerGrid", timeout=2)
+assert not rospy.get_param("/move_base/GlobalPlanner/use_grid_path")
+assert rospy.get_param("/move_base/GlobalPlannerGrid/use_grid_path")
 original = {"cost_factor": 3.0, "orientation_mode": 1}
 initial = planner.get_configuration(timeout=2)
 assert all(initial[k] == v for k,v in original.items())
 
 def query(start, goal, settings):
     actual = planner.update_configuration(settings.copy())
+    grid = grid_planner.update_configuration(settings.copy())
+    assert all(grid[k] == v for k,v in settings.items())
     assert all(actual[k] == v for k,v in settings.items()), (actual, settings)
     path = make_plan(pose(start), pose(goal), 0.0).plan.poses
     assert all(p.header.frame_id == "map" for p in path)

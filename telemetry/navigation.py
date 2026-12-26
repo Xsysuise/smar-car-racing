@@ -20,6 +20,7 @@ from .trial import SCAN_WAIT
 GRID = "7a9d66baec89a928064c71ec849630146915b070a9d495dfda43e83d91f91144"
 TEB = "/move_base/TebLocalPlannerROS"
 GLOBAL = "/move_base/GlobalPlanner"
+GRID_PLANNER = GLOBAL + "Grid"
 DWELL_LEGS = ("unload", "park")
 EDITABLE = ("NAVIGATING", "VERIFY", "RETRY", "SCAN_HOLD", "AWAITING")
 
@@ -187,42 +188,9 @@ class Planner:
             raise RuntimeError("move_base 连接超时")
         self.local = Client(TEB, timeout=0.5)
         self.global_planner = Client(GLOBAL, timeout=0.5)
+        self.grid_planner = Client(GRID_PLANNER, timeout=0.5)
         self.original = {}
-        self.recording = None
         self.nav = MoveBase(self.client, self.apply, via=RosViaPoints(tf))
-
-    def record_grid(self, context):
-        """Save only the latest post-failure grid, outside the control loop."""
-        if self.recording and self.recording.is_alive():
-            return
-
-        def record():
-            try:
-                import gzip
-                import os
-                from pathlib import Path
-                from tempfile import NamedTemporaryFile
-                import rospy
-                from nav_msgs.msg import OccupancyGrid
-                topic = "/move_base/global_costmap/costmap"
-                msg = rospy.wait_for_message(topic, OccupancyGrid, timeout=1.6)
-                if (msg._connection_header.get("callerid") != "/move_base"
-                        or msg.header.frame_id != "map" or len(msg.data) != 384 * 384):
-                    return
-                folder = Path.home() / "xsysuise_racing/run/onboard"
-                data = dict(context, stamp=msg.header.stamp.to_sec(), width=msg.info.width,
-                            height=msg.info.height, resolution=msg.info.resolution,
-                            origin=[msg.info.origin.position.x, msg.info.origin.position.y],
-                            cells=list(msg.data))
-                raw = gzip.compress(json.dumps(data, allow_nan=False).encode(), compresslevel=1)
-                with NamedTemporaryFile(dir=folder, delete=False) as temp:
-                    temp.write(raw)
-                os.replace(temp.name, folder / "last-no-plan.json.gz")
-            except Exception as exc:
-                print("race-plan-grid", type(exc).__name__, file=sys.stderr, flush=True)
-
-        self.recording = threading.Thread(target=record, name="race-plan-grid", daemon=True)
-        self.recording.start()
 
     def configure(self, client, values):
         previous = client.get_configuration(timeout=0.35)
@@ -238,7 +206,7 @@ class Planner:
         # Full TEB obstacle handling stays active on every leg, including axes.
         return self.configure(self.local, local_values) and self.configure(
             self.global_planner, global_values
-        )
+        ) and self.configure(self.grid_planner, global_values)
 
     def close(self):
         # A failed service must not prevent restoration of the other planner.
@@ -297,6 +265,7 @@ class Run:
         self.background = False
         self.resident = False
         self.last_trace = None
+        self.plan_archive = None
         self.continuation = None
         self.trial_waiting = False
         self.pending = None
@@ -519,9 +488,8 @@ class Run:
         failure = getattr(self.mission.nav, "failure", "")
         if isinstance(failure, str) and failure:
             values["move_base_reason"] = failure
-        if (s["state"] in ("RETRY", "PLAN_HOLD") and getattr(self.mission.nav, "no_global_plan", False) is True
-                and isinstance(self.planner, Planner)):
-            self.planner.record_grid(dict(values, **s))
+        if self.plan_archive is not None:
+            self.plan_archive.transition(dict(values, **s))
         try:
             print("race-transition", json.dumps(dict(values, **s), ensure_ascii=False),
                   file=sys.stderr, flush=True)
@@ -718,6 +686,8 @@ class Run:
                     and frame.get(side + "_clear") is True and key == self.key):
                 r = replace(r, path_ready=self.path_available(m, now, r.pose))
             if new:
+                if self.plan_archive is not None:
+                    self.plan_archive.context = dict(id=self.key, bay=m.bay, state="STARTING", index=0)
                 m.start(now, r)
             else:
                 m.tick(now, r, abort=key != self.key or not allowed, continue_trial=advance,

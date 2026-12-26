@@ -106,6 +106,8 @@ class Mission:
         self.last_pose = None
         self.active = False
         self.trial_reached = False
+        self.sample_hold = ""
+        self.sample_since = self.direction_clean = None
         self.hold_id = 0
         self.hold_issue = ""
         self.recheck_until = 0.
@@ -122,6 +124,8 @@ class Mission:
 
     def transition(self, state, message):
         self.state, self.since = state, None
+        self.sample_hold = ""
+        self.sample_since = self.direction_clean = None
         self.events.append(
             dict(
                 t=round(self.elapsed, 2),
@@ -328,6 +332,17 @@ class Mission:
             self.since = self.last
         return self.last - self.since >= duration - 1e-8
 
+    def pose_pending(self, message):
+        # Only parked or completed goals may wait for a transient pose error.
+        # Restart dwell timing and discard any click made during the mismatch.
+        if not self.trial or self.leg.axis_limit:
+            return False
+        if not self.sample_hold:
+            self.sample_since = self.last
+            self.sample_hold = message
+        self.since = None
+        return self.last - self.sample_since < .4 - 1e-8
+
     def retry(self, why):
         if self.attempt > self.leg.retries:
             return self.fail(why + "，无可用重试")
@@ -390,13 +405,34 @@ class Mission:
             if cross > leg.axis_limit or p.error(target) > leg.heading:
                 return self.fail("偏离坡道或库位轴线")
         obstacle = retained or (self.trial and r.blocked and self.state in ("NAVIGATING", "RETRY", "VERIFY"))
+        wrong = r.velocity > .015 if leg.speed < 0 else r.velocity < -.015
+        # Reject the first contrary velocity at the gate. Only an isolated
+        # non-axis trial sample can recover, after fresh stationary readings.
+        if (self.trial and self.state == "NAVIGATING" and not leg.axis_limit
+                and not obstacle and (self.sample_hold or leg.speed > 0 or r.rear_clear)):
+            if wrong and not self.sample_hold:
+                self.sample_hold = "实测方向异常，等待停稳复核"
+                self.sample_since = now
+                return
+            if self.sample_hold and not wrong:
+                if now - self.sample_since > .5:
+                    return self.fail("实测方向异常后未能确认停稳")
+                if not r.stopped() or trial_hold or (leg.speed < 0 and not r.rear_clear):
+                    self.direction_clean = None
+                    return
+                if self.direction_clean is None:
+                    self.direction_clean = now - r.odom_age
+                if now - r.odom_age - self.direction_clean < .05 - 1e-8:
+                    return
+                self.sample_hold = ""
+                self.sample_since = self.direction_clean = None
         if leg.speed < 0:
-            if (not r.rear_clear and not trial_hold and not waiting and not obstacle) or r.velocity > 0.015:
+            if (not r.rear_clear and not trial_hold and not waiting and not obstacle) or wrong:
                 return self.fail("倒车方向或后向净空异常")
             if leg.key == "park":
                 # Only the final straight counts towards the parking minimum.
                 self.reverse = self.origin - r.travel
-        elif r.velocity < -0.015:
+        elif wrong:
             return self.fail("前进段出现反向运动")
         if obstacle:
             return self.retained_stop(r, continue_trial is True, trial_hold)
@@ -404,7 +440,13 @@ class Mission:
             return self.fail("通道被占用")
         if waiting:
             if issue or not r.stopped() or not self.arrived(leg, r):
+                if not issue and r.stopped() and self.pose_pending("等待确认点位姿恢复"):
+                    return
                 return self.fail(issue or "等待确认期间车辆移动或偏离停车点")
+            if self.sample_hold:
+                self.sample_hold = ""
+                self.sample_since = None
+                return
             if continue_trial is True and not trial_hold:
                 self.index += 1
                 self.attempt = 0
@@ -454,7 +496,11 @@ class Mission:
             self.trial_reached = False
             self.transition("VERIFY", "核实位姿与停稳")
         if not self.arrived(leg, r):
+            if self.pose_pending("复核到点误差"):
+                return
             return self.retry("到点误差超限")
+        self.sample_hold = ""
+        self.sample_since = None
         if leg.key == "park" and self.reverse < 1.10:
             return self.fail("倒车里程不足")
         following = self.legs[self.index + 1] if self.index + 1 < len(self.legs) else None

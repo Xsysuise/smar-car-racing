@@ -203,3 +203,45 @@ class TrialMission(TestCase):
         self.assertTrue(all(-.05 <= l.speed <= .08 for l in self.run.mission.legs if l.key != "cross"))
         self.run.continue_trial("first",1)
         self.assertFalse(self.run.change_bay("first","B")[0])
+
+    def test_reverse_sample_denies_motion_then_recovers_only_when_stopped(self):
+        self.tick()
+        self.assertTrue(self.tick(v=-.022)["trial_hold"])
+        self.assertFalse(self.run.permitted())
+        self.assertTrue(self.tick(v=0., w=0., odom_age=.01)["trial_hold"])
+        self.assertTrue(self.tick(v=0., w=0., odom_age=.11)["trial_hold"])
+        self.assertNotIn("trial_hold", self.tick(v=0., w=0., odom_age=.01))
+        self.assertEqual(self.car.calls, ["load"])
+        self.assertTrue(self.tick(v=-.022)["trial_hold"])
+        self.assertEqual(self.tick(v=-.022)["state"], "STOPPING")
+
+    def test_checkpoint_mismatch_discards_click_and_requires_new_confirmation(self):
+        self.assertEqual(self.pause()["index"], 1)
+        p = self.car.pose
+        off = [p.x+.05, p.y, p.yaw]
+        self.assertIn("已接受", self.run.continue_trial("first", 1))
+        self.assertTrue(self.tick(mapped=off)["confirmation_issue"])
+        self.assertEqual(self.tick()["state"], "AWAITING")
+        self.assertEqual(self.car.calls, ["load", "entry"])
+        for _ in range(5):
+            status = self.tick(mapped=off)
+        self.assertEqual(status["state"], "STOPPING")
+
+    def test_one_bad_arrival_does_not_consume_retry(self):
+        nav = Mock()
+        nav.result.return_value = "SUCCEEDED"
+        m = Mission("A", nav, trial=True)
+        m.state, m.attempt, m.active, m.deadline = "NAVIGATING", 1, True, 50
+        p = m.last_pose = m.leg.target
+        good = replace(self.car.observe(), pose=p)
+        off = replace(good, pose=replace(p, x=p.x+.12))
+        m.tick(.1, off)
+        self.assertEqual(m.state, "VERIFY")
+        self.assertTrue(m.sample_hold)
+        m.tick(.2, good)
+        self.assertFalse(m.sample_hold)
+        self.assertEqual(m.attempt, 1)
+        for t in (.3, .4, .5, .6, .7):
+            m.tick(t, off)
+        self.assertEqual(m.state, "RETRY")
+        nav.send.assert_not_called()

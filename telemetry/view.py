@@ -612,6 +612,8 @@ class Controller:
         if not self.assessment:
             return deny("尚无控制采样")
         sampled, frame = self.assessment
+        if getattr(m, "sample_hold", ""):
+            return deny(m.sample_hold)
         if trial != (frame.get("trial") is True) or (trial and run.trial_waiting):
             return deny(frame.get("trial_hold") or "等待试车条件恢复")
         lag = now - sampled
@@ -972,11 +974,16 @@ class Controller:
             # and the velocity gate still reject the original scan fault.
             hold = local and odometry_ready(frame) and (
                 (r.run.mission is not None and scan_lapse(frame)) or trial_scan_gap(frame))
+            # A resident trial owns its grant independently of the latest
+            # sensor sample. Run diagnoses a bad sample without dispatching.
+            trial = local and getattr(r.run.mission, "trial", False) is True
+            available = hold or ready(frame, running=r.run.mission is not None)
             r.run.step(
                 self.request, frame, r.travel,
                 self.enabled and bool(self.request)
                 and (local if self.autonomous else now - self.last < 0.45)
-                and (hold or ready(frame, running=r.run.mission is not None)),
+                and (trial or available),
+                sample_ready=available if trial else None,
                 received=now if local else self.last,
             )
             self.reconcile()

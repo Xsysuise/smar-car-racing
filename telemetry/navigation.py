@@ -96,6 +96,44 @@ def trial_gap(frame):
     return ""
 
 
+def trial_sample_fault(frame, available):
+    """Return a diagnostic and whether the stopped trial can wait a few ticks."""
+    if frame.get("conflict") or not frame.get("exclusive") or frame.get("via_conflict"):
+        return frame.get("conflict_reason") or "导航控制权丢失", False
+    if frame.get("grid") != GRID or not all(frame.get(k) for k in ("planner", "global_planner", "teb")):
+        return "赛道地图或规划器不可用", False
+    scan = frame.get("scan")
+    issue = frame.get("localization_issue")
+    if issue and issue != frame.get("amcl_issue") and issue not in (
+        "缺少融合地图变换", "融合地图变换或起点锚点不可用", "本轮定位后轮速或 IMU 融合中断"
+    ) and not trial_gap(frame):
+        return issue, False
+    # A changed fusion epoch requires a new fix even if reports resume.
+    if issue == "本轮定位后轮速或 IMU 融合中断" and frame.get("fusion"):
+        return issue, False
+    if not available:
+        if not scan or not scan.get("mount") or not any(scan.get("mm", ())):
+            return "激光数据或安装变换无效", False
+        if scan.get("issue") and not partial_g6(scan):
+            return scan["issue"], False
+        if frame.get("scan_age", 99) >= 1.5:
+            return "激光断流超时", False
+        if not frame.get("odom") or not 0 <= frame.get("odom_age", 99) <= .5:
+            return "里程计中断", False
+        problem = frame.get("scan_issue")
+        if not problem and .4 < frame["odom_age"] <= .5:
+            return "里程计更新延迟", True
+        if not partial_g6(scan) or problem not in (
+                "分段试车等待新鲜的编码器、IMU 与 G6 单圈回执", "G6 单圈数据不可用或过期"):
+            return problem or "里程计或激光数据无效", False
+        return problem, True
+    if not frame.get("costmap"):
+        return "避障地图过期", .75 < frame.get("costmap_age", 99) < 1.5
+    if not frame.get("mapped") or issue in ("缺少融合地图变换", "融合地图变换或起点锚点不可用"):
+        return issue or "缺少融合地图变换", True
+    return "", False
+
+
 def hold_detail(reason, reverse=False):
     direction = "后向扫描" if reverse else "前向扫描"
     if reason in ("前方缺少有效观测", "后方缺少有效观测"):
@@ -496,7 +534,7 @@ class Run:
         except (OSError, TypeError, ValueError):
             pass
 
-    def step(self, request, frame, travel, allowed, *, received=None):
+    def step(self, request, frame, travel, allowed, *, received=None, sample_ready=None):
         with self.lock:
             if self.unconfirmed:
                 return self.status
@@ -613,6 +651,24 @@ class Run:
             confirmed, self.continuation = self.continuation, None
             if self.revoked and self.revoke_reason:
                 m.fail(self.revoke_reason, abort=True)
+            elif key == self.key and not allowed and self.resident and m.trial:
+                m.fail(frame.get("conflict_reason") or "车端控制授权失效", abort=True)
+            if (not new and m.trial and self.resident and allowed and key == self.key
+                    and sample_ready is not None and m.state in TRIAL_HOLD_STATES):
+                fault, transient = trial_sample_fault(frame, sample_ready)
+                if fault:
+                    # Never construct Reading from partial data or consume an
+                    # operator confirmation, dwell or goal result while blind.
+                    # Time since last FSM tick bounds consecutive mixed faults.
+                    if (transient and 0 <= now - m.last <= .5
+                            and not frame.get("front_obstacle") and not frame.get("rear_obstacle")):
+                        self.trial_waiting = True
+                        m.since = None
+                        self.status = dict(self.status, trial_hold=fault,
+                                           detail="保持停车，等待恢复 · " + fault)
+                        self.trace(frame)
+                        return self.status
+                    m.fail(("观测恢复超时 · " if transient else "") + fault)
             gap = ""
             side = "rear" if m.leg.speed < 0 else "front"
             blocked = False
@@ -729,6 +785,12 @@ class Run:
                     if checkpoint_issue and not gap:
                         self.status["confirmation_issue"] = checkpoint_issue
                         self.status["detail"] = checkpoint_issue + "，保持停车，恢复后请重新确认"
+                if m.state in TRIAL_HOLD_STATES and getattr(m, "sample_hold", ""):
+                    self.trial_waiting = True
+                    self.status["trial_hold"] = m.sample_hold
+                    self.status["detail"] = "保持停车，复核观测 · " + m.sample_hold
+                    if m.state in RESUME_STATES or m.state == "AWAITING":
+                        self.status["confirmation_issue"] = m.sample_hold
             self.trace(frame)
             if m.state in TERMINAL:
                 try:

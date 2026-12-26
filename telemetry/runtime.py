@@ -1,5 +1,6 @@
 """Vehicle scheduler with separate SSH leases and opt-in resident mission ownership."""
 
+from concurrent.futures import Future, TimeoutError as ReplyTimeout
 import math
 import queue
 import threading
@@ -9,6 +10,7 @@ import time
 class VehicleLoop:
     """Single-writer controller with immediate key handling and independent supervision."""
 
+    REPLY_TIMEOUT = 0.8
     PERIOD = 0.1
     WATCH = 0.025
     MANUAL_COMMAND = 0.28
@@ -113,25 +115,33 @@ class VehicleLoop:
             cmd.get("manual") is True and (self.run.busy or self.grant is not None)
         )):
             self.interrupt()
-        reply = queue.Queue(maxsize=1)
+        reply = Future()
+        expires = time.monotonic() + self.REPLY_TIMEOUT
         with self.guard:
             if not self.autonomous:
                 self.latest = (received, cmd)
             try:
-                self.inbox.put_nowait((received, cmd, reply, self.epoch))
+                self.inbox.put_nowait((received, cmd, reply, self.epoch, expires))
             except queue.Full as exc:
                 raise RuntimeError("车端控制队列忙，未接受指令") from exc
         try:
-            result = reply.get(timeout=0.8)
-        except queue.Empty as exc:
-            if self.autonomous:
-                self.interrupt("车端控制循环超时")
-            else:
-                self.closed.set()
-            raise RuntimeError("车端控制循环超时") from exc
+            result = reply.result(timeout=max(0., expires - time.monotonic()))
+        except ReplyTimeout as exc:
+            # Cancel atomically against worker admission. A missing observer
+            # reply is not loss of the resident controller's local heartbeat.
+            if not reply.cancel() and not reply.done():
+                self.request_failed(cmd, "控制请求执行超时")
+            raise RuntimeError("车端请求回执超时") from exc
         if isinstance(result, Exception):
             raise result
         return result
+
+    def request_failed(self, cmd, reason):
+        # Read-only polls of an active resident mission must not revoke it.
+        # An in-flight write may have partially applied; invalidate it first.
+        if self.autonomous and self.run.busy and cmd == {"manual": False, "key": ""}:
+            return
+        self.interrupt(reason)
 
     def display(self):
         """Read live display data without queueing a control packet or touching a lease."""
@@ -252,14 +262,19 @@ class VehicleLoop:
                 if self.closed.is_set():
                     break
                 if packet is not None:
-                    received, cmd, reply, epoch = packet
-                    try:
-                        frame = (self.resident_step(cmd, received, epoch) if self.autonomous
-                                 else self.controls.step(cmd, received))
-                        reply.put_nowait(frame)
-                    except Exception as exc:
-                        reply.put_nowait(exc)
-                        return
+                    received, cmd, reply, epoch, expires = packet
+                    if reply.set_running_or_notify_cancel():
+                        if time.monotonic() >= expires:
+                            reply.set_result(RuntimeError("车端排队请求过期"))
+                        else:
+                            try:
+                                frame = (self.resident_step(cmd, received, epoch) if self.autonomous
+                                         else self.controls.step(cmd, received))
+                            except Exception as exc:
+                                self.request_failed(cmd, "控制请求处理失败")
+                                reply.set_result(exc)
+                            else:
+                                reply.set_result(frame)
                 if time.monotonic() >= due and not self.closed.is_set():
                     self.controls.poll()
                     self.last_poll = time.monotonic()

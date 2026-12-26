@@ -52,6 +52,8 @@ class Live:
         self.clock = clock
         self.lock = threading.RLock()
         self.shutdown = threading.Event()
+        self.link_epoch = 0
+        self.device_busy = False
         self.digest, _ = reference()
         self.observer = Observer(self.digest)
         self.renderer = Renderer(desktop)
@@ -105,6 +107,8 @@ class Live:
         self.revision += 1
 
     def reason(self, now, *, acknowledging=False):
+        if self.device_busy:
+            return "正在切换设备，请等待操作完成"
         f = self.frame
         if not self.manual:
             return "未配置实车接管地址"
@@ -321,6 +325,8 @@ class Live:
             # cannot race a valid key-up or interrupt steering.
             if action != "drive" and p.get("revision") != self.revision:
                 raise ValueError("观测来源已更新，请重试")
+            if self.device_busy and action not in ("camera", "relocate_stop"):
+                raise ValueError("正在切换设备，请等待操作完成")
             if action in ("record_start", "record_stop", "record_status"):
                 if action == "record_start" and not self.manual:
                     raise ValueError("未配置实车控制地址")
@@ -743,6 +749,8 @@ class Live:
         )
 
     def stream(self, profile):
+        with self.lock:
+            epoch, address = self.link_epoch, self.ip
         remote = (
             "cd ~/xsysuise_racing/repo && source /opt/ros/noetic/setup.bash && "
             "exec python3 -Bu -m "
@@ -770,7 +778,7 @@ class Live:
                 "ServerAliveInterval=2",
                 "-o",
                 "ServerAliveCountMax=2",
-                "scorpio@" + self.ip,
+                "scorpio@" + address,
                 remote,
             ],
             stdin=subprocess.PIPE,
@@ -782,7 +790,7 @@ class Live:
             while self.active() and self.profile == profile:
                 sent = self.clock()
                 with self.lock:
-                    if self.profile != profile:
+                    if self.profile != profile or self.link_epoch != epoch:
                         break
                     cmd = (
                         dict(manual=False, key="")
@@ -807,11 +815,13 @@ class Live:
                 if not first and now - sent > 0.28:
                     # A slow reply invalidates motion, not the entire SSH session.
                     with self.lock:
+                        if self.link_epoch != epoch:
+                            break
                         self.release()
                     continue
                 first = False
                 with self.lock:
-                    if self.profile != profile:
+                    if self.profile != profile or self.link_epoch != epoch:
                         break
                     self.accept(f, now, current_session=session == self.token)
                 self.shutdown.wait(
@@ -821,7 +831,7 @@ class Live:
                 )
         finally:
             with self.lock:
-                if self.profile == profile:
+                if self.profile == profile and self.link_epoch == epoch:
                     self.reset(keep_view=True)
             close_child(proc)
 

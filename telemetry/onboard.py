@@ -1,6 +1,7 @@
 """Resident team controller. SSH connects to a private socket, never owns the mission."""
 
 import argparse
+from contextlib import contextmanager, nullcontext
 import fcntl
 import json
 import os
@@ -73,12 +74,27 @@ def operation(cmd):
 
 def waiting(detail="车端常驻待命，等待本组 ROS 11321"):
     return dict(
-        service="waiting", route="team", autonomous=True, connected=False, driving=False,
+        service="waiting", route="team", autonomous=True, maintenanceGuard=True,
+        connected=False, driving=False,
         odom=None, v=None, w=None, odom_age=99, mapped=None, pose_age=99, grid=None,
         scan=None, scan_age=99, hz=0, method=None, bridge=False, exclusive=False,
         conflict=True, conflict_reason=detail, preflight=[detail], mission={},
         relocation=dict(state="IDLE", detail=detail), can_change_bay=False,
     )
+
+
+@contextmanager
+def session_guard(directory, *, exclusive=False):
+    """Serialize shutdown against a new manual lease or launch on any SSH connection."""
+    fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("车端控制或硬件运维进行中，请稍后重新确认") from exc
+        yield
+    finally:
+        os.close(fd)
 
 
 class Station:
@@ -121,7 +137,8 @@ class Station:
     def frame(self, raw, note=""):
         f = raw.copy()
         state = f.get("mission") or {}
-        f.update(autonomous=True, service="ready", relocation=self.location.status(),
+        f.update(autonomous=True, service="ready", maintenanceGuard=True,
+                 relocation=self.location.status(),
                  can_change_bay=(self.loop.run.busy and not self.loop.run.revoked
                      and state.get("state") in ("STARTING", "NAVIGATING", "VERIFY", "RETRY", "SCAN_HOLD")
                      and state.get("index", 0) < BRANCH))
@@ -151,7 +168,9 @@ class Station:
             # The writer could be inside a planner call. Revoke before waiting on its lock.
             self.loop.interrupt()
             self.location.cancel()
-        with self.lock:
+        # Monitoring and emergency interruption stay available during shutdown.
+        guard = nullcontext() if op in ("idle", "interrupt") else session_guard(self.mark.parent)
+        with self.lock, guard:
             run = self.loop.run
             now = time.monotonic()
             self.reconcile()

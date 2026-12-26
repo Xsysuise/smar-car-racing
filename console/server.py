@@ -30,11 +30,11 @@ from urllib.parse import parse_qs, quote, urlparse
 ROOT = Path(__file__).resolve().parent.parent
 if __package__ in (None, ""):
     sys.path.insert(0, str(ROOT))
-from console import race, exchange, live
+from console import race, exchange, live, devices
 from telemetry.storage import PC_LIMIT, valid_id
 
 DESK = race.Desk()
-EXCHANGE = LIVE = None
+EXCHANGE = LIVE = DEVICES = None
 CONSOLE = Path(__file__).resolve().parent
 STATIC = CONSOLE / "static"
 JOBS = CONSOLE / "jobs"
@@ -180,7 +180,7 @@ def local_status():
 
 
 def choose_car():
-    address = os.environ.get("SCORPIO_IP") or parse_env_file(CONFIG_FILE).get("SCORPIO_IP")
+    address = (LIVE.ip if LIVE else None) or os.environ.get("SCORPIO_IP") or parse_env_file(CONFIG_FILE).get("SCORPIO_IP")
     if not address:
         return {}, [], None
     ip = str(ipaddress.IPv4Address(address))
@@ -395,7 +395,7 @@ def make_checks(car, local, ros, web, rates, exp):
         checks.append({"id": cid, "level": level, "title": title, "detail": detail, "action": action if action in ACTION_LABELS else None})
 
     if not car:
-        add("car", "error", "车端不可达", "没有在候选地址上发现 SSH 22 端口。让小车接入校园网/有线并配置 SCORPIO_IP；不要用本机直连车端热点。", "connect_auto")
+        add("car", "error", "车端不可达", "请在赛道操作台选择有线或热点，确认地址后重新自检。", "connect_auto")
     else:
         if car.get("ssh_ok", False):
             add("car", "ok", "车端可达", "%s（SSH 登录正常）" % car["ip"])
@@ -986,7 +986,7 @@ class Handler(BaseHTTPRequestHandler):
                 or self.headers.get_content_type() != "application/json"):
             return self._json({"error": "expected local JSON request"}, 403)
         parsed = urlparse(self.path)
-        if parsed.path not in ("/api/live", "/api/telemetry", "/api/race", "/api/action", "/api/teleop/cmd", "/api/teleop/stop", "/api/teleop/save_map"):
+        if parsed.path not in ("/api/device", "/api/live", "/api/telemetry", "/api/race", "/api/action", "/api/teleop/cmd", "/api/teleop/stop", "/api/teleop/save_map"):
             return self._json({"error": "not found"}, 404)
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -996,13 +996,18 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(body or "{}")
             if not isinstance(payload, dict):
                 raise ValueError("body must be object")
-            if parsed.path == "/api/live":
+            if parsed.path in ("/api/device", "/api/live"):
                 if self.headers.get("Origin") != "http://" + expected:
                     return self._json({"error":"需要本机操作台来源"}, 403)
+                if parsed.path == "/api/device":
+                    return self._json(DEVICES.command(payload))
                 return self._send(200,json.dumps(LIVE.command(payload),ensure_ascii=False,
                                                  allow_nan=False,separators=(",",":")))
             if parsed.path == "/api/telemetry":
-                EXCHANGE.command(payload)
+                with DEVICES.lock:
+                    if LIVE.device_busy and payload.get("action") != "stop":
+                        raise ValueError("正在切换设备，请等待操作完成")
+                    EXCHANGE.command(payload)
                 return self._json(EXCHANGE.status(), 202)
             if parsed.path == "/api/race":
                 return self._json(DESK.command(payload))
@@ -1021,7 +1026,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global EXCHANGE, LIVE
+    global EXCHANGE, LIVE, DEVICES
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8091)
@@ -1061,6 +1066,8 @@ def main():
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     live_thread.start()
     EXCHANGE = exchange.Exchange(ROOT/"run"/"telemetry", log_ip, ssh_run)
+    DEVICES = devices.Devices(LIVE, EXCHANGE, CONFIG_FILE)
+    DEVICES.command({"action": "check"})
     threading.Thread(target=EXCHANGE.loop, daemon=True, name="log-exchange").start()
     url = "http://%s:%d/" % (args.host, args.port)
     print("Scorpio console: %s" % url)

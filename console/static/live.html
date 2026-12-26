@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>Scorpio · 赛道操作台</title>
     <link rel="stylesheet" href="/static/live.css" />
+    <script defer src="/static/device.js"></script>
     <script defer src="/static/live.js"></script>
     <script defer src="/static/log-link.js"></script>
   </head>
@@ -30,6 +31,36 @@
       </div>
     </header>
     <main class="shell">
+      <section class="device" aria-label="小车连接与服务">
+        <div class="deviceRow">
+          <button id="wiredConnect" aria-haspopup="dialog" disabled>
+            <svg viewBox="0 0 24 24"><path d="M3 5h18v12h-6v3H9v-3H3zM8 5v5m4-5v5m4-5v5"/></svg>有线连接
+          </button>
+          <button id="wifiConnect" aria-haspopup="dialog" disabled>
+            <svg viewBox="0 0 24 24"><path d="M2 8q10-9 20 0M5 12q7-7 14 0M8 16q4-4 8 0"/><circle cx="12" cy="19" r="1"/></svg>热点连接
+          </button>
+          <span id="deviceIP" title="当前小车目标地址">—</span>
+          <span id="deviceMessage" role="status">正在读取设备状态</span>
+          <button id="deviceDetails" aria-controls="deviceReport" aria-expanded="false">
+            <span id="checkCount">检查详情</span><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <button id="deviceCheck" title="重新检查连接和车端 ROS">
+            <svg viewBox="0 0 24 24"><path d="m8 12 3 3 6-6"/><circle cx="12" cy="12" r="9"/></svg>自检
+          </button>
+          <button id="deviceRecover" aria-haspopup="dialog" title="恢复观测链路和车端常驻服务" disabled>
+            <svg viewBox="0 0 24 24"><path d="M3 5v6h6M3.5 11a8.5 8.5 0 1 1 2 7"/></svg>恢复
+          </button>
+          <button id="rosSwitch" aria-haspopup="dialog" disabled>启动整套 ROS</button>
+        </div>
+        <section id="deviceReport" class="panel" aria-label="设备自检结果" hidden>
+          <div class="reportHeader">
+            <h2>设备自检</h2><span id="deviceUpdated"></span>
+            <button id="closeReport" type="button">收起</button>
+          </div>
+          <p id="deviceResult"></p>
+          <div id="checkList"></div>
+        </section>
+      </section>
       <section class="flow panel">
         <div class="summary"><small id="phaseLabel">赛道阶段估计</small><strong id="task">等待定位</strong></div>
         <ol id="stages" aria-label="任务阶段"></ol>
@@ -182,6 +213,23 @@
       </section>
       <footer><span id="info">等待车端数据</span><span>空格停止本组任务或遥控 · 不影响其他控制器</span></footer>
     </main>
+    <dialog id="deviceDialog" aria-labelledby="deviceTitle" aria-describedby="deviceInfo">
+      <h2 id="deviceTitle"></h2>
+      <p id="deviceInfo"></p>
+      <div id="connectionFields" hidden>
+        <label>本机网卡<select id="deviceInterface"></select></label>
+        <label>网络配置<select id="deviceProfile"></select></label>
+        <label id="ssidLabel" hidden>热点名称<input id="deviceSSID" maxlength="32" autocomplete="off" spellcheck="false" placeholder="输入小车热点 SSID"></label>
+        <label id="passwordLabel" hidden>热点密码<input id="devicePassword" type="password" autocomplete="new-password" maxlength="64" placeholder="开放热点可留空"></label>
+        <label>小车 IPv4<input id="deviceAddress" autocomplete="off" spellcheck="false" maxlength="15" placeholder="留空自动探测"></label>
+        <small id="networkHint"></small>
+      </div>
+      <p id="deviceWarning" class="warn"></p>
+      <div class="buttons">
+        <button autofocus id="deviceCancel">取消</button>
+        <button id="deviceApply" class="primary" disabled>确认</button>
+      </div>
+    </dialog>
     <dialog id="dwellDialog" aria-labelledby="dwellTitle">
       <form method="dialog">
         <h2 id="dwellTitle">调整本轮停留时间</h2>

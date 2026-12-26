@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local operator only. Explicit hardware handover powers the chassis even in preview.
+# Explicit hardware handover powers the chassis even in preview.
 set -eo pipefail
 umask 077
 cd "$(dirname "$0")/.."
@@ -17,11 +17,14 @@ systemctl --user is-active --quiet xsysuise-onboard.service
 # hang up a sensor or a planner that the local supervisor still needs.
 if [[ -z "$INVOCATION_ID" || "$SCORPIO_TRACK_SESSION" != local ]]; then
     exec systemd-run --user --collect --unit=xsysuise-track --setenv=SCORPIO_TRACK_SESSION=local \
-        --property=Restart=no --property=KillSignal=SIGINT --property=TimeoutStopSec=18 \
+        --property=Restart=no --property=KillMode=control-group --property=KillSignal=SIGINT --property=TimeoutStopSec=18 \
         /bin/bash "$PWD/scripts/track_session.sh" --hardware-handover "$mode"
 fi
 exec 8>"$TEAM_ROOT/run/hardware.lock"
 flock -n 8 || exit 1
+degraded="$TEAM_ROOT/run/navigation-degraded"
+retry="$TEAM_ROOT/run/retry-navigation"
+rm -f -- "$degraded" "$retry"
 python3 -B - "$mode" <<'PY'
 import os, socket, sys
 from pathlib import Path
@@ -37,7 +40,9 @@ if sys.argv[1] == "--onboard" and not CALIBRATED:
     raise SystemExit("实车标定尚未放行")
 if (ROOT / "run/onboard/active-run").exists():
     raise SystemExit("上轮停车未确认，禁止重新上电")
-RaceMatcher(ROOT / "run/maps/competition")
+preview = sys.argv[1] == "--preview"
+if not preview:
+    RaceMatcher(ROOT / "run/maps/competition")
 encoder = ROOT / "run/build-encoder/scorpio_base_encoder_node"
 if encoder.is_symlink() or not encoder.is_file() or not os.access(encoder, os.X_OK):
     raise SystemExit("缺少本组编码器底盘程序，请先完成构建")
@@ -74,27 +79,31 @@ for port in (11311, 11321, 11342, 8180):
         if s.connect_ex(("127.0.0.1", port)) == 0:
             raise SystemExit(f"端口 {port} 正在使用，请先核实设备交接")
 for dev in ("/dev/ydlidar", "/dev/CanBase", "/dev/ttyS0"):
+    if preview and dev == "/dev/ydlidar" and not Path(dev).exists():
+        print("未接入 G6，仅保留手动与诊断")
+        continue
     if not os.access(dev, os.R_OK | os.W_OK):
         raise SystemExit("设备不可用 " + dev)
     check(MASTER, Path(dev))
 for dev in Path("/dev").glob("video[0-9]*"):
     check(MASTER, dev)
 PY
-# The driver launch owns its local master. Stopping either half stops the
-# session. No automatic restart or automatic retry of a failed preflight.
+# The driver launch owns its local master. Navigation is optional only in
+# isolated preview. Never respawn a driver or retry a failed launch here.
 roslaunch -p 11321 scorpio_web_teleop driver_fusion.launch &
 drivers=$!
 nav=
 cleanup() {
     trap - EXIT INT TERM
+    rm -f -- "$degraded" "$retry"
     if [[ -n "$nav" ]]; then kill -TERM "$nav" 2>/dev/null || true; fi
     kill -TERM "$drivers" 2>/dev/null || true
     wait || true
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM
-timeout 28s python3 -B - <<'PYREADY'
-import time
+timeout 28s python3 -B - "$mode" <<'PYREADY'
+import sys, time
 import rosgraph
 from fusion.live import OWNERS
 
@@ -102,12 +111,13 @@ master = rosgraph.Master("/team_launch_check")
 expected = {**OWNERS, "/scan": "/ydlidar_lidar_publisher",
             "/odom_rf2o": "/rf2o_laser_odometry",
             "/ackermann_cmd": "/cmd_vel_to_ackermann_cmd_node"}
+optional = {"/scan", "/odom_rf2o"} if sys.argv[1] == "--preview" else set()
 while True:
     try:
         pubs, subs, _ = map(dict, master.getSystemState())
         if pubs.get("/cmd_vel") or any(set(pubs.get(t, ())) - {n} for t, n in expected.items()):
             raise SystemExit("硬件启动时发现额外控制源或传感器发布者")
-        if (all(pubs.get(t) == [n] for t, n in expected.items())
+        if (all(pubs.get(t) == [n] for t, n in expected.items() if t not in optional)
                 and "/scorpio_base_driver" in subs.get("/ackermann_cmd", ())
                 and "/cmd_vel_to_ackermann_cmd_node" in subs.get("/cmd_vel", ())):
             break
@@ -115,6 +125,28 @@ while True:
         pass
     time.sleep(0.4)
 PYREADY
-bash scripts/race_stack.sh "$mode" &
-nav=$!
-wait -n "$nav" "$drivers"
+attempt=0
+while kill -0 "$drivers" 2>/dev/null; do
+    bash scripts/race_stack.sh "$mode" &
+    nav=$!
+    status=0
+    wait -n "$nav" "$drivers" || status=$?
+    if [[ "$mode" != --preview || "$status" == 65 ]] || ! kill -0 "$drivers" 2>/dev/null; then
+        exit "$status"
+    fi
+    nav=
+    echo "导航已退出，保留本组底盘、融合与手动诊断。故障码 $status" >&2
+    attempt=$((attempt + 1))
+    token="$INVOCATION_ID:$attempt"
+    printf '%s\n' "$token" > "$degraded"
+    # One explicit operator request per failed attempt. The driver tree is
+    # deliberately outside this loop and cannot be respawned by recovery.
+    while kill -0 "$drivers" 2>/dev/null; do
+        if [[ -f "$retry" ]] && read -r request < "$retry" && [[ "$request" == "$token" ]]; then
+            rm -f -- "$degraded" "$retry"
+            break
+        fi
+        sleep .25
+    done
+done
+exit 1

@@ -1073,3 +1073,55 @@ body:has(#onboardBar:not([hidden])) .scene {min-height:clamp(300px,calc(100dvh -
 }
 
 #relocate.matching { background:#fff1df; border-color:#dd9254; color:#863b08 }
+
+/* Network and ROS actions stay separate from the emergency stop. */
+.deviceRow, .reportHeader, .checkItem {display:flex; align-items:center}
+.deviceRow {gap:8px; padding:10px 0; border-bottom:1px solid var(--border)}
+.deviceRow button, .reportHeader button {height:31px; font-size:13px; padding:0 11px}
+.deviceRow svg {width:16px!important}
+.deviceRow button:not(#rosSwitch) {background:#111d2b; color:#c4d8ec}
+#deviceIP {font:13px var(--mono); margin:0 6px; color:var(--blue)}
+#deviceMessage {flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+  color:var(--mute); font-size:13px}
+#deviceDetails {border:0; background:transparent; color:var(--blue)}
+#deviceDetails[aria-expanded=true] svg {transform:rotate(180deg)}
+#rosSwitch {background:#143b3d;border-color:#32756f;color:var(--mint);font-weight:600}
+#rosSwitch.running {background:#2b2230; color:var(--red);border-color:#694352}
+#deviceReport {margin-top:10px; padding:12px 16px}
+.reportHeader {gap:14px}
+.reportHeader h2 {font-size:15px}
+.reportHeader span {font-size:12px;color:var(--mute)}
+.reportHeader button {margin-left:auto; height:26px}
+#deviceResult {color:#c5d6e9; font-size:13px; margin:5px 0; overflow-wrap:anywhere}
+#checkList {display:grid;grid-template-columns:repeat(auto-fit,minmax(390px,1fr));
+  gap:0 22px;max-height:31vh;overflow:auto}
+.checkItem {gap:10px; border-top:1px solid var(--border); padding:7px 0;font-size:13px}
+.checkItem strong {flex-shrink:0; max-width:45%; font-weight:500}
+.checkItem span {font-size:12px; color:var(--mute); overflow-wrap:anywhere}
+.checkItem.error strong {color:var(--red)}
+.checkItem.ok strong {color:var(--mint)}
+#deviceDialog {width:460px;max-width:90vw;max-height:90vh;overflow-y:auto}
+#deviceDialog p {font-size:13px; margin:13px 0 17px;line-height:1.7;overflow-wrap:anywhere}
+#deviceDialog #deviceWarning {padding:10px 12px;background:#292520;border-radius:7px}
+#connectionFields {display:grid; gap:12px}
+#connectionFields label {display:grid; align-items:center; grid-template-columns:86px minmax(0,1fr);
+  gap:8px; font-size:13px; color:#b7c9dd}
+#connectionFields input, #connectionFields select {min-width:0; color:var(--text); height:36px}
+#connectionFields input {background:#0b1420; font:inherit; padding:0 12px;
+  border:1px solid #31465a; border-radius:7px}
+#networkHint {letter-spacing:0; line-height:1.6}
+@media (min-width:981px) {
+  .device + .flow {margin:8px 0; padding-block:6px}
+  .deviceRow {padding:8px 0}
+  body:has(#onboardBar:not([hidden])) .main:not(.expanded):not(:fullscreen) .scene {
+    min-height:clamp(250px,calc(100dvh - 610px),700px)}
+}
+@media (max-height:860px) {
+  .deviceRow {padding:6px 0}
+  .deviceRow button {height:28px}
+}
+@media (max-width:1150px) {
+  .deviceRow {gap:5px}
+  .deviceRow button {font-size:12px; padding:0 8px}
+  #deviceIP {font-size:12px; margin:0 3px}
+}

@@ -16,7 +16,7 @@ from .agent import master_pid
 from .gate import PLANNER_INPUT, VelocityGate
 from .handover import SERVICE_ERRORS, Handover, speeds
 from .lidar import g6_issue
-from .navigation import GLOBAL, TEB, Planner, Run, blockers, course, segment_issue, stopped
+from .navigation import GLOBAL, TEB, Planner, Run, blockers, course, scan_lapse, segment_issue, stopped
 from .quality import corridor_clear, map_issue, planar_covariance
 from .runtime import VehicleLoop
 from .signals import orientation
@@ -496,6 +496,14 @@ class Controller:
             return None
         sampled, frame = self.assessment
         lag = now - sampled
+        # A fusion callback may have revoked the scan since the 10 Hz sample.
+        # Recheck its receipt and source timestamps on every write/watchdog,
+        # using only local data (no master lookup or transform resolution).
+        if getattr(reader, "require_fusion", False):
+            latest = {"scan_issue": ""}
+            reader.check_fusion(latest, now, reader.ros.get_time())
+            if latest["scan_issue"] or latest.get("localization_issue"):
+                return None
         if (
             not 0 <= lag <= 0.22 or blockers(frame, False)
             or not ready(frame) or segment_issue(frame, m.leg)
@@ -521,9 +529,10 @@ class Controller:
         if not self.gate or self.publisher is not None or not self.gate.connect():
             return False
         frame = self.sample(True)
-        first = self.reader.run.mission.state == "CHECK"
+        state = self.reader.run.mission.state
         return bool(
-            ready(frame) and not blockers(frame, first)
+            ready(frame) and not blockers(frame, state == "CHECK")
+            and (state != "SCAN_HOLD" or (frame["odom_age"] <= 0.25 and stopped(frame)))
             and frame.get("pose_age", 99) <= 0.5
             and not segment_issue(frame, leg)
         )
@@ -647,11 +656,14 @@ class Controller:
             # Only the resident local timer can extend a running autonomous
             # grant. SSH observations never extend it or refresh manual keys.
             local = self.autonomous and r.run.authorized(r.run.key)
+            # Permission to process a cancellation only. ready(), goal checks
+            # and the velocity gate still reject the original scan fault.
+            hold = local and r.run.mission is not None and odometry_ready(frame) and scan_lapse(frame)
             r.run.step(
                 self.request, frame, r.travel,
                 self.enabled and bool(self.request)
                 and (local if self.autonomous else now - self.last < 0.45)
-                and ready(frame, running=r.run.mission is not None),
+                and (hold or ready(frame, running=r.run.mission is not None)),
                 received=now if local else self.last,
             )
             self.reconcile()

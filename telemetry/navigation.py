@@ -37,7 +37,28 @@ def stopped(frame):
     )
 
 
-def blockers(frame, starting=True):
+def scan_lapse(frame):
+    """A timing or angular gap can request a stopped hold, never a drive grant."""
+    fusion, scan = frame.get("fusion") or {}, frame.get("scan") or {}
+    issue = frame.get("scan_issue")
+    coverage = fusion.get("coverage")
+    angular = (
+        issue in ("扫描覆盖不足", "扫描存在局部方向缺口", "上一帧扫描质量不合格",
+                  "相邻扫描重叠不足或存在局部缺口")
+        and type(coverage) in (int, float) and 0 < coverage <= 1
+        and frame.get("front_clear") is True
+    )
+    return bool(
+        (angular or issue in ("无新鲜扫描", "扫描帧间隔异常"))
+        and fusion.get("scan_issue") == frame["scan_issue"]
+        and fusion.get("ready") is True and fusion.get("continuity") is True
+        and not scan.get("issue") and scan.get("mount") and any(scan.get("mm", ()))
+        and type(scan.get("seq")) is int and scan["seq"] > 0
+        and 0 <= frame.get("scan_age", 99) < 3.0
+    )
+
+
+def blockers(frame, starting=True, *, holding=False):
     errors = []
     if not course.CALIBRATED or not frame.get("calibrated"):
         errors.append("赛道标定待实车复核")
@@ -47,7 +68,7 @@ def blockers(frame, starting=True):
         errors.append("全局规划参数服务未就绪")
     elif not frame.get("teb"):
         errors.append("TEB 未就绪")
-    elif not frame.get("costmap"):
+    elif not frame.get("costmap") and not holding:
         errors.append("避障地图过期")
     if frame.get("scan_issue"):
         errors.append(frame["scan_issue"])
@@ -63,7 +84,7 @@ def blockers(frame, starting=True):
         errors.append("共享 ROS 仅允许手动交接，自动驾驶需本组 11321")
     elif not frame.get("exclusive"):
         errors.append("导航未独占底盘")
-    if frame.get("grid") != GRID or not frame.get("mapped"):
+    if frame.get("grid") != GRID or (not frame.get("mapped") and not holding):
         errors.append("车端未在期末图定位")
     elif starting and not at_start(frame["mapped"]):
         errors.append("车端偏离起点")
@@ -191,6 +212,7 @@ class Run:
             and time.monotonic() < self.deadline and self.check_sensors(m.leg)
             and not self.revoked and self.authorized(self.key)
             and time.monotonic() < self.deadline
+            and (m.state != "SCAN_HOLD" or time.monotonic() < m.stop_deadline)
         )
 
     def owns(self, goal=None):
@@ -398,7 +420,11 @@ class Run:
             if key == self.key and not self.revoked:
                 self.deadline = received + 0.45
             allowed = allowed and not self.revoked and self.authorized(self.key)
+            lapse = self.resident and not new and scan_lapse(frame)
             issue = frame.get("localization_issue") or segment_issue(frame, m.leg)
+            if not issue and not lapse:
+                issue = ("激光断流超时" if frame.get("scan_age", 99) >= 3.0
+                         else frame.get("scan_issue"))
             if issue and not new and m.state not in TERMINAL:
                 m.fail(issue)
             # A missing velocity cannot count as zero during cancellation.
@@ -409,19 +435,27 @@ class Run:
                 and frame.get("w") is not None
                 else 99.0
             )
+            # The raw frame still blocks the velocity gate and every goal check.
+            # For a running resident mission only, let the FSM cancel and wait
+            # instead of classifying this one timing fault as a lost grant.
+            checks = dict(frame, scan_issue="") if lapse else frame
+            # Only an existing stopped-hold can wait for dependent TF/costmap
+            # data. The speed gate and goal dispatch use the strict defaults.
+            holding = self.resident and m.state == "SCAN_HOLD"
             r = Reading(
                 course.Pose(*(frame.get("mapped") or [0.0, 0.0, 0.0])),
                 frame.get("v") or 0.0,
                 frame.get("w") or 0.0,
                 travel,
-                frame.get("pose_age", 99),
+                frame.get("pose_age", 99) if frame.get("mapped") else 99,
                 frame["scan_age"],
                 odom_age,
-                allowed and not blockers(frame, False),
+                allowed and not blockers(checks, False, holding=holding),
                 frame["grid"] == GRID,
                 frame["costmap"],
                 frame["rear_clear"] if "rear_clear" in frame else rear_clear(frame["scan"]),
                 scan_seq=(frame.get("scan") or {}).get("seq"),
+                scan_lapse=lapse,
             )
             if new:
                 m.start(now, r)

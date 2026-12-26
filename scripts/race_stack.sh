@@ -67,7 +67,14 @@ from std_msgs.msg import String
 expected = {**OWNERS, "/scan": "/ydlidar_lidar_publisher",
             "/odom_rf2o": "/rf2o_laser_odometry", "/ackermann_cmd": CONVERTER}
 automatic = sys.argv[1] == "--onboard"
+preview_only = sys.argv[1] == "--preview"
 last_fusion = -float("inf")
+
+def observation_ready(frame):
+    # Preview can display degraded raw data. It still needs a real recent scan,
+    # a valid mount, fresh odometry, and the checks below. No frame is changed
+    # or forwarded to /fusion/scan, and no drive gate is relaxed.
+    return ready(dict(frame, scan_issue="")) if preview_only else ready(frame)
 
 def fusion_status(msg):
     global last_fusion
@@ -85,9 +92,11 @@ def fusion_status(msg):
 def inspect_graph():
     code, _, actual = rospy.get_master().getUri()
     if code != 1 or actual not in (uri, uri + "/"):
-        raise SystemExit("当前 master 并非本组 11321")
+        print("当前 master 并非本组 11321")
+        raise SystemExit(65)
     if master_pid(uri) != pid or rospy.get_param("/use_sim_time", False):
-        raise SystemExit("本组 master 已改变或正在使用仿真时钟")
+        print("本组 master 已改变或正在使用仿真时钟")
+        raise SystemExit(65)
     code, _, graph = rospy.get_master().getSystemState()
     if code != 1:
         raise SystemExit("无法检查本组 ROS 图")
@@ -104,12 +113,15 @@ def inspect_graph():
     clashes.update(sub.get(preview, ()))
     clashes.update(srv.get("/static_map", ()))
     if clashes:
-        raise SystemExit("本组地图、导航或控制链存在冲突 " + ", ".join(sorted(clashes)))
+        print("本组地图、导航或控制链存在冲突 " + ", ".join(sorted(clashes)))
+        raise SystemExit(65)
     for topic, node in expected.items():
         if pub.get(topic) != [node]:
-            raise SystemExit(topic + " 需要唯一发布者 " + node)
+            print(topic + " 需要唯一发布者 " + node)
+            raise SystemExit(65 if pub.get(topic) or topic not in ("/scan", "/odom_rf2o") else 1)
     if CONVERTER not in sub.get("/cmd_vel", ()) or DRIVER not in sub.get("/ackermann_cmd", ()):
-        raise SystemExit("底盘转向控制链不完整")
+        print("底盘转向控制链不完整")
+        raise SystemExit(65)
 
 rospy.init_node("race_preview_check", anonymous=True, disable_rosout=True)
 inspect_graph()
@@ -126,7 +138,7 @@ while time.monotonic() < deadline:
     if tf.can_transform("map", "odom", rospy.Time(0)):
         raise SystemExit("已存在 map 到 odom 的变换")
     frame = reader.snapshot()
-    if not (reader.seq >= 2 and ready(frame) and stopped(frame)
+    if not (reader.seq >= 2 and observation_ready(frame) and stopped(frame)
             and time.monotonic() - last_fusion <= 0.4):
         continue
     body, stamp = reader.transform("odom", "base_footprint")
@@ -136,7 +148,9 @@ while time.monotonic() < deadline:
             and stamp_age(stamp, now) <= 0.4
             and (mount_stamp == 0 or stamp_age(mount_stamp, now) <= 0.4)):
         inspect_graph()
-        print("本组地图、扫描、编码器与 IMU 融合、停车、TF 和控制源检查通过")
+        if frame.get("scan_issue"):
+            print("仅隔离预览，原始扫描质量告警", frame["scan_issue"])
+        print("本组地图、扫描输入、编码器与 IMU 融合、停车、TF 和控制源检查通过")
         break
 else:
     raise SystemExit("预检未通过，请检查 /scan、/fusion/status、/odometry/filtered、停稳状态和 TF")

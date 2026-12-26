@@ -215,6 +215,144 @@ class VehicleControl(TestCase):
         self.observations["scan_age"] = 1
         self.assertEqual(self.step(heartbeat)["mission"]["state"], "STOPPING")
 
+    def start_resident(self):
+        self.navigation()
+        self.reader.run.resident = self.controls.autonomous = True
+        self.observations["scan"]["seq"] = 1
+        self.planner.nav.result.return_value = "ACTIVE"
+        self.assertEqual(self.step(self.auto)["mission"]["state"], "NAVIGATING")
+
+    def fusion_tick(self, seq, age, issue="", **quality):
+        self.now += 0.1
+        self.reader.last_status = self.now
+        self.observations["scan"]["seq"] = seq
+        self.observations.update(scan_age=age, scan_issue=issue,
+                                 fusion=dict(scan_issue=issue, ready=True, continuity=True, **quality))
+        self.controls.poll()
+        return self.reader.run.status["state"]
+
+    @patch.object(course, "CALIBRATED", True)
+    def test_fused_scan_gap_holds_without_treating_bad_pairs_as_evidence(self):
+        self.start_resident()
+        self.assertEqual(self.fusion_tick(1, .30, "无新鲜扫描"), "SCAN_HOLD")
+        self.planner.nav.cancel.assert_called_once()
+        self.assertFalse(ready(self.controls.assessment[1]))
+        self.assertFalse(self.controls.permission(self.now))
+        self.planner.nav.result.return_value = "CANCELLED"
+        for i in range(2, 10):
+            self.assertEqual(self.fusion_tick(i, .02, "扫描帧间隔异常"), "SCAN_HOLD")
+        self.assertEqual(self.fusion_tick(10, .02), "SCAN_HOLD")
+        self.assertEqual(self.fusion_tick(10, .02), "SCAN_HOLD")
+        self.planner.nav.send.assert_called_once()
+        self.assertEqual(self.fusion_tick(11, .02), "NAVIGATING")
+        self.assertEqual(self.planner.nav.send.call_count, 2)
+
+    @patch.object(course, "CALIBRATED", True)
+    def test_scan_hold_requires_tf_costmap_and_two_new_good_frames(self):
+        self.start_resident()
+        pose = self.observations["mapped"]
+        self.assertEqual(self.fusion_tick(1, .30, "无新鲜扫描"), "SCAN_HOLD")
+        self.planner.nav.result.return_value = "CANCELLED"
+        deadline = self.reader.run.mission.stop_deadline
+        for i in range(4, 17):
+            if i == 8:
+                self.observations.update(mapped=None, pose_age=99.0, costmap=False)
+            self.assertEqual(self.fusion_tick(1, i / 10, "无新鲜扫描"), "SCAN_HOLD")
+        for seq in range(2, 6):
+            self.assertEqual(self.fusion_tick(seq, .02), "SCAN_HOLD")
+            self.assertFalse(self.controls.permission(self.now))
+        self.observations.update(mapped=pose, pose_age=.02)
+        self.assertEqual(self.fusion_tick(6, .02), "SCAN_HOLD")
+        self.assertEqual(self.fusion_tick(7, .02), "SCAN_HOLD")
+        self.observations.update(costmap=True)
+        self.assertEqual(self.fusion_tick(8, .02), "SCAN_HOLD")
+        self.assertEqual(self.fusion_tick(8, .02), "SCAN_HOLD")
+        self.assertEqual(self.reader.run.mission.stop_deadline, deadline)
+        self.planner.nav.send.assert_called_once()
+        self.assertEqual(self.fusion_tick(9, .02), "NAVIGATING")
+        self.assertEqual(self.planner.nav.send.call_count, 2)
+
+    @patch.object(course, "CALIBRATED", True)
+    def test_expired_tf_cannot_reacquire_at_a_different_position(self):
+        self.start_resident()
+        self.assertEqual(self.fusion_tick(1, .30, "无新鲜扫描"), "SCAN_HOLD")
+        self.planner.nav.result.return_value = "CANCELLED"
+        self.observations.update(mapped=None, pose_age=99.0)
+        for seq in range(2, 12):
+            self.assertEqual(self.fusion_tick(seq, .02), "SCAN_HOLD")
+        self.observations.update(mapped=[0, 0, 0], pose_age=.02)
+        self.assertEqual(self.fusion_tick(12, .02), "STOPPING")
+        self.assertIn("定位跳变", self.reader.run.status["detail"])
+        self.planner.nav.send.assert_called_once()
+
+    @patch.object(course, "CALIBRATED", True)
+    def test_replan_checks_rest_and_deadline_again_after_sensor_rpc(self):
+        self.start_resident()
+        m = self.reader.run.mission
+        m.state = "SCAN_HOLD"
+        m.stop_deadline = self.now + .04
+        self.observations["v"] = .1
+        self.assertFalse(self.planner.nav.permitted())
+        self.observations["v"] = 0
+        self.assertTrue(self.planner.nav.permitted())
+
+        def late(leg):
+            self.now += .06
+            return True
+
+        self.reader.run.check_sensors = late
+        self.assertFalse(self.planner.nav.permitted())
+
+    @patch.object(course, "CALIBRATED", True)
+    def test_hold_expires_even_if_scans_return_but_costmap_never_recovers(self):
+        self.start_resident()
+        self.assertEqual(self.fusion_tick(1, .30, "无新鲜扫描"), "SCAN_HOLD")
+        self.planner.nav.result.return_value = "CANCELLED"
+        self.observations.update(costmap=False)
+        for seq in range(2, 40):
+            self.fusion_tick(seq, .02)
+        self.assertEqual(self.reader.run.status["state"], "FAILED")
+        self.planner.nav.send.assert_called_once()
+
+    @patch.object(course, "CALIBRATED", True)
+    def test_long_gap_fails_and_manual_remains_available(self):
+        self.start_resident()
+        self.assertEqual(self.fusion_tick(1, .30, "无新鲜扫描"), "SCAN_HOLD")
+        self.planner.nav.result.return_value = "CANCELLED"
+        for i in range(4, 37):
+            self.fusion_tick(1, i / 10, "无新鲜扫描")
+        self.assertEqual(self.reader.run.status["state"], "FAILED")
+        self.planner.nav.send.assert_called_once()
+        self.planner.nav.cancel.assert_called_once()
+        self.assertTrue(self.step(dict(manual=True, key=""))["connected"])
+
+    @patch.object(course, "CALIBRATED", True)
+    def test_angular_gaps_wait_for_healthy_pairs_before_retry(self):
+        self.start_resident()
+        self.observations["front_clear"] = True
+        for seq, reason in enumerate(("扫描存在局部方向缺口", "扫描覆盖不足",
+                                      "相邻扫描重叠不足或存在局部缺口", "上一帧扫描质量不合格"), 2):
+            self.assertEqual(self.fusion_tick(seq, .02, reason, coverage=.53), "SCAN_HOLD")
+            self.planner.nav.result.return_value = "CANCELLED"
+            self.assertFalse(self.controls.permission(self.now))
+        self.planner.nav.cancel.assert_called_once()
+        for seq in range(6, 11):
+            if self.fusion_tick(seq, .02) == "NAVIGATING":
+                break
+        self.assertEqual(self.reader.run.status["state"], "NAVIGATING")
+        self.assertEqual(self.planner.nav.send.call_count, 2)
+
+    @patch.object(course, "CALIBRATED", True)
+    def test_fusion_coverage_fault_without_clearance_never_resumes(self):
+        self.start_resident()
+        self.assertEqual(self.fusion_tick(1, .30, "无新鲜扫描"), "SCAN_HOLD")
+        self.planner.nav.result.return_value = "CANCELLED"
+        self.assertEqual(self.fusion_tick(2, .02, "扫描覆盖不足"), "STOPPING")
+        for seq in range(3, 16):
+            self.fusion_tick(seq, .02)
+        self.planner.nav.send.assert_called_once()
+        self.assertEqual(self.reader.run.status["state"], "FAILED")
+
     @patch.object(course, "CALIBRATED", True)
     def test_multiturn_scan_blocks_only_autonomy(self):
         self.navigation()
@@ -423,6 +561,24 @@ class VehicleControl(TestCase):
             status_list=[Obj(status=1, goal_id=Obj(id="owned"))],
         ))
         return self.controls.gate, self.make_publisher.return_value.publish
+
+    @patch.object(course, "CALIBRATED", True)
+    def test_live_fusion_alarm_brakes_before_the_next_control_sample(self):
+        gate, publish = self.prepare_gate()
+        self.reader.require_fusion = True
+        self.ros.get_time.return_value = self.now
+        healthy = dict(stamp=self.now, ready=True, continuity=True, scan_issue="")
+        self.reader.fusion = (self.now, healthy)
+        gate.receive(message(PLANNER, 0.05))
+        self.assertEqual(publish.call_args[0][0].linear.x, 0.05)
+        self.reader.fusion = (self.now, dict(healthy, scan_issue="无新鲜扫描"))
+        gate.watchdog()
+        self.assertEqual(publish.call_args[0][0].linear.x, 0.0)
+        gate.receive(message(PLANNER, 0.05))
+        for change in (dict(stamp=self.now - 1), dict(continuity=False), dict(ready=False)):
+            self.reader.fusion = (self.now, dict(healthy, **change))
+            gate.receive(message(PLANNER, 0.05))
+        self.assertEqual(publish.call_count, 2)
 
     @patch.object(course, "CALIBRATED", True)
     def test_invalid_first_twist_is_never_forwarded(self):

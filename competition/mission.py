@@ -34,8 +34,9 @@ class Reading:
     rear_clear: bool
     blocked: bool = False
     scan_seq: Optional[int] = None
+    scan_lapse: bool = False  # Fusion lost a timely pair before the raw scan expired.
 
-    def issue(self):
+    def issue(self, *, holding=False):
         if not all(
             isfinite(x)
             for x in (
@@ -53,13 +54,13 @@ class Reading:
             return "无效观测"
         if not self.owns_control:
             return "控制权丢失"
-        if not self.map_matches or not self.avoidance_ready:
+        if not self.map_matches or (not self.avoidance_ready and not holding):
             return "地图或避障预检失败"
-        if not 0 <= self.pose_age <= 0.5 or not 0 <= self.odom_age <= 0.5:
+        if self.pose_age < 0 or (self.pose_age > 0.5 and not holding) or not 0 <= self.odom_age <= 0.5:
             return "定位或里程计过期"
         if self.scan_age < 0:
             return "激光时间无效"
-        if self.scan_age > 0.75:
+        if self.scan_lapse or self.scan_age > 0.75:
             return STALE_SCAN
         return ""
 
@@ -198,7 +199,7 @@ class Mission:
             self.scan_seq = r.scan_seq
             self.good_scans = 0
             self.stop_deadline = self.last + SCAN_HOLD_SECONDS
-            self.transition("SCAN_HOLD", "激光过期，撤销目标并停车等待新扫描")
+            self.transition("SCAN_HOLD", "扫描中断，撤销目标并停车等待新扫描")
             return self.cancel_goal()
         if self.last >= self.stop_deadline or r.scan_seq < self.scan_seq:
             return self.fail("等待扫描超时或帧序回退")
@@ -214,7 +215,8 @@ class Mission:
                 return self.fail("未收到本轮目标取消回执")
             self.active = False
         stopped = self.stationary(r, 0.6)
-        if r.scan_age > 0.75 or not r.stopped():
+        # No evidence accumulates until the full observation is healthy again.
+        if r.issue() or not r.stopped():
             self.good_scans = 0
         elif r.scan_seq > self.scan_seq:
             self.good_scans += 1
@@ -268,10 +270,13 @@ class Mission:
             return self.fail("分段超时")
         if dt > 0.75:
             return self.fail("监测中断")
-        issue = r.issue()
+        holding = self.state == "SCAN_HOLD"
+        issue = r.issue(holding=holding)
         if issue and issue != STALE_SCAN:
             return self.fail(issue)
-        p = r.pose
+        # After cancellation AMCL may lose its TF until qualified scans return.
+        # Preserve the last valid pose for the jump check at reacquisition.
+        p = self.last_pose if holding and r.pose_age > 0.5 else r.pose
         if p.distance(self.last_pose) > 0.16 + 0.4 * dt or p.error(self.last_pose) > 0.38 + dt:
             return self.fail("定位跳变")
         self.last_pose = p

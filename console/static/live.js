@@ -365,6 +365,10 @@
       console.error(error);
     }
     operations();
+    devices?.updateLocks();
+    if (devices?.changing() && !state.task.active && !state.armed && !token) {
+      for (const id of ["arm","begin","record","survey","vehicleRelocate","profile"]) $(id).disabled = true;
+    }
   }
   const details = (id, value) => {
     if ($(id).textContent !== value) text(id, value);
@@ -699,7 +703,8 @@
       state.mode !== "manual" || (state.armed && !token);
   }
   function canInput() {
-    return (token || pendingClaim) && !transitioning && !$("dialog").open && !$("preflightDialog").open && focused() && fresh() &&
+    return (token || pendingClaim) && !transitioning && !$("dialog").open && !$("preflightDialog").open &&
+      !$("deviceDialog").open && focused() && fresh() &&
       (state.mode === "manual" || (!connected && state.mode === "unconfirmed"));
   }
   function renderManual() {
@@ -886,6 +891,12 @@
     move(direction ? direction + turn : "");
   }
   function keyboard(e) {
+    // Editable Wi-Fi fields must not steer the car or interpret a space as
+    // a stop request. Retain emergency stop if control changed in another tab.
+    if ($("deviceDialog").open) {
+      if (!state?.armed && !state?.task.active && !token && !pendingClaim) return;
+      $("deviceDialog").close();
+    }
     if (e.code === "Space" && (state?.armed || state?.task.active || token || pendingClaim || transitioning ||
       (state?.autonomous && !$("dialog").open))) {
       e.preventDefault();
@@ -1100,5 +1111,11 @@
     }
     setTimeout(watch, document.hidden ? 600 : 100);
   }
+  const devices = window.attachDeviceBar?.(() => Boolean(
+    state && !token && !pendingClaim && !stopping && !transitioning && !state.armed &&
+    !state.intervening && !state.task.active && !state.sample?.driving &&
+    ["manual","unknown"].includes(state.mode) && state.survey.state !== "mapping" &&
+    ["idle","saved","error"].includes(state.recording.state)
+  ));
   watch();
 })();

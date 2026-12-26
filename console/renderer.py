@@ -261,6 +261,7 @@ class Renderer:
     def session(self, live, profile):
         if profile not in PROFILES:
             raise ValueError
+        epoch, address = live.link_epoch, live.ip
         stop = threading.Event()
         proc = client = None
         self.source = profile
@@ -272,6 +273,7 @@ class Renderer:
                 not live.shutdown.is_set()
                 and not stop.is_set()
                 and live.profile == profile
+                and live.link_epoch == epoch
             )
 
         try:
@@ -311,7 +313,7 @@ class Renderer:
                             "ServerAliveInterval=2",
                             "-o",
                             "ServerAliveCountMax=2",
-                            "scorpio@" + live.ip,
+                            "scorpio@" + address,
                             command,
                         ],
                         stdin=script,

@@ -64,6 +64,16 @@ class ConsoleRecovery(TestCase):
         self.app.accept(waiting(), self.now)
         self.assertEqual(self.call("watch")["mode"], "unknown")
 
+    def test_waiting_can_preview_without_scheduling_a_vehicle_command(self):
+        self.app.accept(waiting(), self.now)
+        with patch("console.live.maps.selection", return_value=dict(mode="race", seed=[1, 2, 0])):
+            self.call("map", mode="race")
+        self.assertTrue(self.app.renderer.selected["preview"])
+        self.assertEqual(self.app.outgoing(self.now), IDLE)
+        self.feed(relocation={})
+        self.assertEqual(self.app.outgoing(self.now), IDLE)
+        self.assertFalse(self.app.task.preparing)
+
     def test_expired_start_does_not_resubmit(self):
         self.feed()
         stale = self.app.revision

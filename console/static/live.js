@@ -220,7 +220,8 @@
     const pose = live ? (frame === "map" ? state.sample?.mapped : state.sample?.odom) : m.pose;
     text("pose", pose && m.state !== "pick" ? "X " + fmt(pose[0]) + "  Y " + fmt(pose[1]) + " m  " + fmt(pose[2] * 180 / Math.PI, 0) + "°"
       : frame ? frame + " · 等待位姿" : "等待 TF");
-    const labels = {done:"定位完成 · 里程计推算",timeout:"定位超时 · 已停止",cancelled:"定位已停止 · 里程计推算",
+    const labels = {preview:waiting || lost ? "起点初值 · 等待扫描" : "起点初值 · 可点本机重定位",
+      done:"定位完成 · 里程计推算",timeout:"定位超时 · 已停止",cancelled:"定位已停止 · 里程计推算",
       failed:"定位失败 · 请重试",interrupted:"上次定位已中断",mapping:"GMapping 建图",loading:"加载中",live:frame === "map" ? "车端定位" : "里程计",
       matched:m.purpose==="tracking" ? "AMCL 跟踪中" : "起点已匹配 · 等待确认",
       weak:"匹配不足", pick:"请指定位姿", odom:"相对里程计", seeding:"定位中"};
@@ -237,7 +238,7 @@
     lastNote = m.note || "";
     $("mapChoice").value = m.mode;
     const locked = setupLocked() && !(state.autonomous && state.mode === "auto");
-    $("mapChoice").disabled = locked;
+    $("mapChoice").disabled = locked && !previewAvailable();
     text("customName", m.name || "自选地图");
     $("mapChoice").title = m.name || "加载地图";
     $("fitMap").hidden = !m.extent;
@@ -245,7 +246,9 @@
     $("resetStart").disabled = locked || !seen;
     $("pick").disabled = locked || !seen || !m.basis;
     const matching = m.running && m.purpose !== "tracking";
-    $("relocate").disabled = locked || (!matching && (!seen || m.state === "pick" || (live && !state.sample?.grid)));
+    $("relocate").disabled = (locked && !(matching && previewAvailable())) ||
+      (!matching && (!seen || m.state === "pick" || (live && !state.sample?.grid) ||
+        (m.state === "preview" && (waiting || lost))));
     $("relocate").classList.toggle("matching", !!matching);
     $("relocate").title = matching ? "结束本机 AMCL，保留当前地图和里程计观察" :
       m.mode === "blank" ? "以当前位置为里程计原点" :
@@ -303,7 +306,7 @@
     const target = leg?.world, mapped = f?.mapped;
     text("distance", fmt(state.task.active ? (target && mapped ?
       Math.hypot(target[0] - mapped[0], target[1] - mapped[1]) : null) : loc?.distance));
-    text("task", state.mode === "unknown" ? "状态未知" : state.task.preparing ?
+    text("task", state.mode === "unknown" ? (f?.service === "waiting" ? "等待 ROS" : "状态未知") : state.task.preparing ?
       (vehicleReady() ? "起点已匹配" : "起点定位") : leg?.name || (loc?.pose ? loc.info : race ? "等待匹配" : different ? "未对齐赛道" : "等待赛道定位"));
     all("#stages li").forEach((li) => {
       li.classList.toggle("current", li.dataset.stage === leg?.stage);
@@ -333,7 +336,8 @@
     );
     text("align", dr ? "清除对齐" : loc?.canAlign && !different ? "起点对齐" : "加载期末图");
     $("align").hidden = race || (!!xy && !dr);
-    $("align").disabled = setupLocked() || (state.armed && (dr || (loc?.canAlign && !different)));
+    $("align").disabled = (setupLocked() && !(previewAvailable() && !dr && !loc?.canAlign)) ||
+      (state.armed && (dr || (loc?.canAlign && !different)));
     text(
       "info",
       state.message ||
@@ -623,7 +627,8 @@
   }
   async function choose(action, extra = {}) {
     const intervention = ["change_bay","change_dwell","vehicle_relocate"].includes(action);
-    const localView = state.autonomous && state.mode === "auto" && ["map","relocate","relocate_stop"].includes(action);
+    const localView = (state.autonomous && state.mode === "auto" && ["map","relocate","relocate_stop"].includes(action)) ||
+      (previewAvailable() && ["map","relocate_stop"].includes(action));
     const setup = !action.startsWith("record_") && !intervention && !localView &&
       !(action === "profile" && state.mode === "unknown"), before = stopped;
     if (setup && setupLocked()) return notify("请先停车并等待手动控制就绪");
@@ -685,6 +690,10 @@
   };
   const focused = () => !document.hidden && document.hasFocus();
   const fresh = () => !!state?.sample && !state.blocked && performance.now() - latest <= WATCH_LIMIT;
+  function previewAvailable() {
+    return state.autonomous && state.mode === "unknown" && !state.armed && !pendingClaim &&
+      !transitioning && !stopping && !state.intervening && state.survey.state !== "mapping";
+  }
   function setupLocked() {
     return transitioning || !!held || !!pendingClaim || stopping ||
       state.mode !== "manual" || (state.armed && !token);

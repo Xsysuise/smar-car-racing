@@ -451,6 +451,13 @@ class Live:
                 self.task = Task()
             if action in ("map", "relocate"):
                 if action == "map":
+                    # The local grid remains useful while the team ROS master
+                    # is down. Never queue localization for a future connection.
+                    if (config["mode"] == "race" and self.profile == "team"
+                            and (self.onboard or self.frame is None)
+                            and not self.vehicle_online(now)
+                            and not self.renderer.fresh(self.profile, now)):
+                        config = dict(config, preview=True)
                     self.renderer.load_map(
                         dict(config, task=True) if self.task.preparing and not self.onboard else config
                     )

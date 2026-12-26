@@ -160,11 +160,12 @@ class Localization:
                     empty.header.frame_id = "odom"
                     self.display.publish(empty)
                 return
-            self.prepare(make_grid(cfg), cfg.get("seed"), cfg.get("resume", False))
+            self.prepare(make_grid(cfg), cfg.get("seed"), cfg.get("resume", False),
+                         preview=cfg.get("preview", False))
             if self.mode == "mapping":
                 self.survey = Survey(self, cfg["session"])
 
-    def prepare(self, grid, seed, resume=False):
+    def prepare(self, grid, seed, resume=False, *, preview=False):
         self.grid = grid
         grid.header.frame_id = "local_map"
         grid.header.stamp = rospy.Time.now()
@@ -199,9 +200,9 @@ class Localization:
             ]
             self.reset(seed, waiting=True)
         else:
-            self.reset(seed, resume=resume)
+            self.reset(seed, resume=resume, preview=preview)
 
-    def reset(self, seed, waiting=False, resume=False):
+    def reset(self, seed, waiting=False, resume=False, preview=False):
         self.matcher.finish("idle")
         self.verified = False
         self.attempt += 1
@@ -217,7 +218,9 @@ class Localization:
         self.seed_sent = False
         if self.mode in ("blank", "mapping") or waiting:
             return
-        if resume:
+        if preview:
+            self.matcher.finish("preview")
+        elif resume:
             self.matcher.finish("interrupted")
         elif not self.free(seed):
             self.note = "occupied"

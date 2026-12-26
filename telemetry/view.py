@@ -21,7 +21,7 @@ from .quality import corridor_clear, map_issue, planar_covariance
 from .runtime import VehicleLoop
 from .signals import orientation
 from .storage import PROFILES
-from .trial import TrialScans, trial_graph, fusion_ok, epoch
+from .trial import CORRECTION, TrialScans, trial_graph, fusion_ok, epoch
 
 # Ackermann vehicle: change steering only in combination with forward/reverse.
 KEYS = {
@@ -99,6 +99,7 @@ class Reader:
         self.stamps = deque(maxlen=200)
         self.require_fusion = False
         self.trial = False
+        self.correction = None
         self.turns = TrialScans()
         self.fusion = None
         self.shared = None
@@ -206,6 +207,13 @@ class Reader:
                 twist.linear.x,
                 twist.angular.z,
             )
+
+    def corrected(self, msg):
+        if (msg._connection_header.get("callerid") == "/trial_anchor" and msg.frame_id == "map"):
+            stamp = msg.stamp.to_sec()
+            previous = self.correction
+            origin = previous[2:] if previous and stamp == previous[1] else (self.distance, self.turn)
+            self.correction = (time.monotonic(), stamp, *origin)
 
     def localize(self, msg):
         p = msg.pose.pose
@@ -332,6 +340,13 @@ class Reader:
             self.check_fusion(frame, now, wall)
             if self.trial:
                 self.turns.qualify(frame, wall, self.run.busy)
+                c = self.correction
+                frame["correction_age"] = stamp_age(c[1], wall) if c and 0 <= now-c[0] <= .25 else 99.
+                frame["anchor_stamp"] = c[1] if c else 0.
+                frame["uncorrected_distance"] = self.distance - c[2] if c else 99.
+                frame["uncorrected_turn"] = self.turn - c[3] if c else 99.
+                if method != "TF":
+                    frame["localization_issue"] = "缺少融合地图变换"
         guard = getattr(self, "localization_guard", None)
         if guard and self.run.busy:
             guard(frame)
@@ -515,7 +530,7 @@ class Controller:
         ):
             return None
         sampled, frame = self.assessment
-        if trial != (frame.get("trial") is True):
+        if trial != (frame.get("trial") is True) or (trial and getattr(run, "trial_hold_until", None) is not None):
             return None
         lag = now - sampled
         # A fusion callback may have revoked the scan since the 10 Hz sample.
@@ -533,12 +548,12 @@ class Controller:
             elif latest["scan_issue"] or latest.get("localization_issue"):
                 return None
         if (
-            not 0 <= lag <= 0.22 or blockers(frame, False)
+            not 0 <= lag <= 0.22 or frame.get("trial_hold") or blockers(frame, False)
             or not ready(frame) or segment_issue(frame, m.leg)
             or frame["odom_age"] + lag > 0.40
             or frame["scan_age"] + lag > 0.75
             or frame.get("costmap_age", 0) + lag > 0.75
-            or frame.get("amcl_age", 0) + lag > 5.0
+            or frame.get("correction_age" if trial else "amcl_age", 0) + lag > 5.0
             or frame.get("pose_age", 99) + lag > 0.5
         ):
             return None
@@ -561,7 +576,7 @@ class Controller:
             return False
         state = self.reader.run.mission.state
         return bool(
-            ready(frame) and not blockers(frame, state == "CHECK")
+            ready(frame) and not frame.get("trial_hold") and not blockers(frame, state == "CHECK")
             and (state not in ("SCAN_HOLD", "AWAITING") or (frame["odom_age"] <= 0.25 and stopped(frame)))
             and frame.get("pose_age", 99) <= 0.5
             and not segment_issue(frame, leg)
@@ -845,8 +860,9 @@ def open_ros(profile, allow_manual=False):
         )
     ]
     if profile == "team":
-        from std_msgs.msg import String
+        from std_msgs.msg import String, Header
         reader.require_fusion = True
+        subs.append(rospy.Subscriber(CORRECTION, Header, reader.corrected, queue_size=1))
         subs.append(rospy.Subscriber("/fusion/status", String, reader.fusion_status, queue_size=1))
     controls = Controller(reader, allow_manual, rospy.Publisher, Twist)
 

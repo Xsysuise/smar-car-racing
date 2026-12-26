@@ -5,6 +5,7 @@ import math
 
 from .gate import PLANNER_INPUT
 from .matching import partial_g6
+from .anchor import TOPIC as CORRECTION
 
 FLAG = "/move_base/xsysuise_segmented_trial"
 PARTIAL = "/ydlidar_lidar_publisher/partial_scan"
@@ -22,6 +23,8 @@ def trial_graph(ros, pub, sub):
         and pub.get("/scan") == ["/ydlidar_lidar_publisher"]
         and pub.get("/odometry/filtered") == ["/race_fusion"]
         and pub.get("/fusion/status") == ["/race_fusion"]
+        and pub.get(CORRECTION) == ["/trial_anchor"]
+        and ros.get_param("/amcl/tf_broadcast", True) is False
         and "/amcl" in sub.get("/scan", ()) and "/amcl" not in sub.get("/fusion/scan", ())
         and not set(pub.get("/initialpose", ())) - {ros.get_name()}
         and ros.get_param(FLAG, False) is True and ros.get_param(PARTIAL, False) is True
@@ -76,16 +79,45 @@ class TrialScans:
         # Past faults remain recorded. Only an explicit new fix can bind this
         # epoch to a run. Recheck the bound epoch at every velocity write.
         f["localization_issue"] = f["amcl_issue"]
-        turns = [turn for turn in tuple(self.turns) if 0 <= wall - turn[0] <= .52]
+        turns = [turn for turn in tuple(self.turns)
+                 if raw and turn[1] <= raw["seq"] and 0 <= wall - turn[0] <= .52]
         if (not partial_g6(raw) or not raw.get("mount") or not 0 <= f["scan_age"] <= .38
                 or len(turns) < 2 or turns[-1][1] != raw["seq"] or len(turns[-1][3]) < 300):
             f["scan_issue"] = "分段试车等待连续有效单圈扫描"
             return
         f["scan_issue"] = ""
-        f["front_clear"], f["rear_clear"] = corridors(turns, raw["mount"], f["odom"])
+        blocked = [False, False]
+        f["front_clear"], f["rear_clear"] = corridors(turns, raw["mount"], f["odom"], blocked)
+        f["front_obstacle"], f["rear_obstacle"] = blocked
 
 
-def corridors(turns, mount, pose):
+def tracking(frame, reverse=False):
+    """Bound dead reckoning by the actual path driven since the last trusted fix."""
+    side = "rear" if reverse else "front"
+    if frame.get(side + "_obstacle") or frame.get("scan_issue") or frame.get("conflict"):
+        return
+    if (frame.get("method") != "TF" or frame.get("localization_issue") != frame.get("amcl_issue")
+            or not 0 <= frame.get("odom_age", 99) <= .25):
+        return
+    gap = frame.get(side + "_clear") is not True
+    age = frame.get("correction_age", 99)
+    distance, angle = frame.get("uncorrected_distance", 99), frame.get("uncorrected_turn", 99)
+    if not (0 <= age <= 4.5 and 0 <= distance <= .35 and 0 <= angle <= .65):
+        reason = "等待可信地图校正"
+        frame.update(tracking="hold", tracking_detail=reason, trial_hold=reason, localization_issue=reason)
+        return
+    # TF retains the last accepted offset. Do not use the rejected AMCL pose.
+    frame["localization_issue"] = ""
+    if gap:
+        reason = "等待行驶方向扫描补齐"
+        frame.update(tracking="hold", tracking_detail=reason, trial_hold=reason)
+    elif frame["amcl_issue"] or age > .7:
+        frame.update(tracking="ekf", tracking_detail=f"沿用上次地图校正，轮速与 IMU 已推算 {distance:.2f} m")
+    else:
+        frame.update(tracking="corrected", tracking_detail="轮速与 IMU 连续跟踪，AMCL 校正地图坐标")
+
+
+def corridors(turns, mount, pose, blocked=None):
     # Survey a longer section of lane than the original 36 cm bumper slice.
     # Require all eight 4 cm bins ahead, and veto every near obstacle, even
     # if it appeared in only one frame. Never synthesize a missing range.
@@ -93,7 +125,8 @@ def corridors(turns, mount, pose):
     x, y, heading = pose
     ca, sa = math.cos(heading), math.sin(heading)
     seen = [0, 0]
-    blocked = [False, False]
+    if blocked is None:
+        blocked = [False, False]
     for _, _, (ox, oy, theta), rays in turns:
         dh = theta - heading
         c, s = math.cos(dh), math.sin(dh)

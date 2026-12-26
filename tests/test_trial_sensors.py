@@ -56,10 +56,10 @@ class TrialChecks(TestCase):
         self.assertFalse(f["front_clear"])
 
     def test_only_trial_graph_with_one_arbiter(self):
-        ros=Obj(get_name=lambda:"/team",get_param=lambda key,default:True)
+        ros=Obj(get_name=lambda:"/team",get_param=lambda key,default:key!="/amcl/tf_broadcast")
         p={PLANNER_INPUT:["/move_base"],"/map":["/map_server"],"/amcl_pose":["/amcl"],
            "/scan":["/ydlidar_lidar_publisher"],"/odometry/filtered":["/race_fusion"],
-           "/fusion/status":["/race_fusion"]}
+           "/fusion/status":["/race_fusion"],"/xsysuise_racing/map_correction":["/trial_anchor"]}
         s={PLANNER_INPUT:["/team"],"/scan":["/amcl"]}
         self.assertTrue(trial_graph(ros,p,s))
         s[PLANNER_INPUT].append("/other")

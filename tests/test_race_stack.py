@@ -34,8 +34,10 @@ class RaceStack(unittest.TestCase):
         )
         self.assertEqual(
             {node.get("name") for node in launch.findall(".//node")},
-            {"map_server", "amcl", "move_base"},
+            {"map_server", "amcl", "move_base", "trial_anchor"},
         )
+        self.assertEqual(group.find("node[@name='trial_anchor']").get("if"), "$(arg segmented)")
+        self.assertEqual(group.find("node[@name='amcl']/param[@name='tf_broadcast']").get("value"), "false")
         self.assertFalse(launch.findall(".//include"))
         amcl = group.find("node[@name='amcl']")
         rules = {r.get("to"): r for r in amcl.findall("remap[@from='scan']")}

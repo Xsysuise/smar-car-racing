@@ -6,7 +6,7 @@ import time
 
 from competition import course
 from .matching import partial_g6
-from .trial import trial_graph, epoch
+from .trial import trial_graph, epoch, tracking
 from .navigation import GRID, at_start, stopped
 from .quality import MATCH_MIN, MatchWindow
 from .view import pose, ready
@@ -35,7 +35,7 @@ class Amcl:
         trial = team and getattr(self.reader, "trial", False) is True
         raw = observing or trial
         if (code != 1 or set(pubs.get("/initialpose", ())) - {self.ros.get_name()}
-                or set(subs.get("/initialpose", ())) != {"/amcl"}
+                or set(subs.get("/initialpose", ())) != ({"/amcl", "/trial_anchor"} if trial else {"/amcl"})
                 or set(pubs.get("/amcl_pose", ())) != {"/amcl"}
                 or set(services.get("/request_nomotion_update", ())) != {"/amcl"}
                 or set(pubs.get("/map", ())) != {"/map_server"}
@@ -61,10 +61,11 @@ class Amcl:
         pub = self.ros.Publisher("/initialpose", self.message, queue_size=1, latch=False)
         try:
             until = time.monotonic() + 0.6
-            while pub.get_num_connections() != 1 and time.monotonic() < until:
+            expected = 2 if getattr(self.reader, "trial", False) is True else 1
+            while pub.get_num_connections() != expected and time.monotonic() < until:
                 time.sleep(0.02)
             self.check(preview=preview)
-            if pub.get_num_connections() != 1:
+            if pub.get_num_connections() != expected:
                 raise ValueError("AMCL 未连接到初始位姿")
             msg = self.message()
             msg.header.frame_id = "map"
@@ -142,15 +143,18 @@ class Relocation:
             self.still_since = None
             self.next_update = 0.0
             self.refresh_error = ""
-        if frame.get("localization_issue"):
+        trial = frame.get("trial") is True
+        if trial:
+            m = run.mission
+            tracking(frame, bool(m and m.leg.speed < 0))
+        if frame.get("localization_issue") and not frame.get("trial_hold"):
             return
         if self.matcher is None or self.refresh_error:
             frame["localization_issue"] = self.refresh_error or "车端地图原件校验失败"
             return
         if not (frame.get("grid") == GRID and ready(frame) and frame.get("mapped")
                 and 0 <= frame.get("pose_age", 99) <= 0.5):
-            # Existing scan hold, odometry and map checks keep their own
-            # thresholds. In particular a partial G6 scan never gets scored.
+            # Stale scans and invalid odometry never advance matching.
             self.still_since = None
             return
         scan, record = frame["scan"], r.last_scan
@@ -174,11 +178,12 @@ class Relocation:
         if self.still_since is None:
             self.still_since = now
         if (
-            now - self.still_since >= 0.30 and frame["amcl_age"] >= 0.85
+            now - self.still_since >= 0.30
+            and (frame["amcl_age"] >= 0.85 or (trial and frame.get("correction_age", 99) > .85))
             and now >= self.next_update and score is not None and score >= MATCH_MIN
             and (not self.refresh_worker or not self.refresh_worker.is_alive())
         ):
-            self.next_update = now + 0.75
+            self.next_update = now + (.25 if trial and frame.get("trial_hold") else .75)
             self.refresh_worker = threading.Thread(
                 target=self._refresh, args=(run.key, self.generation),
                 name="amcl-stationary", daemon=True,
@@ -266,6 +271,8 @@ class Relocation:
             return "导航模式已变化，请重新定位"
         if trial and self.reader.turns.confirmed != epoch(frame.get("fusion") or {}):
             return "定位后融合曾中断，请重新定位"
+        if trial and not 0 <= frame.get("correction_age", 99) <= 2.0:
+            return "等待融合里程计与起点校正同步"
         if (not self._still(frame) or not at_start(frame.get("mapped"))
                 or frame.get("localization_issue") or not 0 <= frame["pose_age"] <= 0.5
                 or not 0 <= frame["amcl_age"] <= 2.0
@@ -334,6 +341,7 @@ class Relocation:
             if r.ros.get_param("/ydlidar_lidar_publisher/partial_scan", False) is not True:
                 raise ValueError("未核实 G6 单圈扫描来源")
         stamp = (self.amcl.seed(seed, commit, preview=True) if preview else self.amcl.seed(seed, commit))
+        seeded = stamp
         hits = 0
         last_seq, last_scan_stamp = -1, stamp
         while self._valid(generation):
@@ -358,6 +366,8 @@ class Relocation:
             if prior_gap and frame["fusion"]["continuity"] is False:
                 issue = frame.get("amcl_issue", issue)
             ok = (not issue and MATCH_MIN <= score <= 1.0
+                  and (not trial or (frame.get("anchor_stamp", 0) > seeded
+                                     and 0 <= frame.get("correction_age", 99) <= .6))
                   and 0 <= frame["pose_age"] <= 0.5 and 0 <= frame["amcl_age"] <= 2.0
                   and estimate.distance(prior) <= 0.55 and estimate.error(prior) <= 0.55
                   and (purpose != "start" or at_start(a[2])))

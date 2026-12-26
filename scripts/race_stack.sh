@@ -136,7 +136,7 @@ def inspect_graph(preview_only=False, trial_requested=False):
     pub, sub, srv = map(dict, graph)
     nodes = {n for group in graph for _, names in group for n in names}
     clashes = {n for n in nodes if "gmapping" in n.lower() or
-               n.rsplit("/", 1)[-1] in ("map_server", "amcl", "move_base", "web_teleop")}
+               n.rsplit("/", 1)[-1] in ("map_server", "amcl", "move_base", "web_teleop", "trial_anchor")}
     preview = "/xsysuise_racing/preview/cmd_vel"
     planned = "/xsysuise_racing/planner/cmd_vel"
     for topic in ("/map", "/amcl_pose", "/initialpose", "/cmd_vel", "/move_base/status",

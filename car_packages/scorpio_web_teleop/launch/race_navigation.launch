@@ -17,12 +17,15 @@
 
     <node pkg="amcl" type="amcl" name="amcl" required="true" output="screen">
       <rosparam command="load" file="$(arg config)/amcl.yaml"/>
+      <param name="tf_broadcast" type="bool" value="false" if="$(arg segmented)"/>
       <!-- Normal autonomous missions always use qualified observations.
            Preview and the separately authorized trial observe raw scans. -->
       <remap from="scan" to="/scan" unless="$(arg enable_drive)"/>
       <remap from="scan" to="/fusion/scan" if="$(arg enable_drive)"/>
     </node>
 
+    <node pkg="scorpio_web_teleop" type="run_trial_anchor.sh" name="trial_anchor"
+          required="true" output="screen" if="$(arg segmented)"/>
     <node pkg="move_base" type="move_base" name="move_base" required="true" output="screen">
       <rosparam command="load" file="$(arg config)/costmap.yaml" ns="global_costmap"/>
       <rosparam command="load" file="$(arg config)/costmap.yaml" ns="local_costmap"/>

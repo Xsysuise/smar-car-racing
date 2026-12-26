@@ -419,11 +419,17 @@
   function trialMode() {
     return state.autonomous && state.sample?.trial === true;
   }
-  const trialNotice = "每段到点停车，逐段确认。前进最高 0.08 m/s，倒车最高 0.05 m/s。雷达扫描存在缺口，仅限封闭空场且有人值守急停。请保持发车页面在线并在前台。";
+  const trialNotice = "仅在上坡前和倒库前停车等待确认，其他路段自动衔接。前进最高 0.08 m/s，倒车最高 0.05 m/s。雷达扫描存在缺口，仅限封闭空场且有人值守急停。请保持发车页面在线并在前台。";
   function awaitingTrial() {
     const t = state.task;
     return trialMode() && state.mode === "auto" && t.state === "AWAITING" && t.trial === true &&
       !!t.id && Number.isInteger(t.index) && t.index >= 0 && !!t.next_name;
+  }
+  function trialCheckpoint(task) {
+    const stage = plan?.routes[state.bay]?.[task.index + 1]?.stage;
+    if (stage === "过坡" || task.next_name.includes("坡")) return "上坡";
+    if (stage === "倒库" || task.next_name.includes("库")) return "倒库";
+    return "继续试车";
   }
   let trialButton, continuing = false;
   function syncTrial() {
@@ -435,12 +441,12 @@
       trialButton = document.createElement("button");
       trialButton.id = "trialContinue";
       trialButton.className = "primary";
-      trialButton.textContent = "继续下一段";
       trialButton.onclick = confirmNext;
       $("begin").after(trialButton);
     }
     trialButton.hidden = false;
-    trialButton.title = owner ? "下一段 · " + state.task.next_name : "仅发车页面可确认";
+    trialButton.textContent = "确认" + trialCheckpoint(state.task);
+    trialButton.title = owner ? state.task.next_name + " · 确认后恢复自动行驶" : "仅发车页面可确认";
     trialButton.disabled = continuing || !owner || !canIntervene() ||
       !!state.sample.conflict || !!state.sample.unconfirmed;
   }
@@ -450,8 +456,9 @@
     continuing = true;
     syncTrial();
     try {
-      if (!(await ask("确认试车下一段", "下一段为「" + task.next_name + "」。请核实已停稳、路线清空。" +
-        trialNotice, "确认继续这一段"))) return;
+      const checkpoint = trialCheckpoint(task);
+      if (!(await ask("确认" + checkpoint, "即将执行「" + task.next_name + "」。请核实车辆已停稳、路线清空。确认后恢复自动行驶。" +
+        trialNotice, "确认" + checkpoint))) return;
       if (!focused() || !awaitingTrial() || !canIntervene() || state.revision !== revision ||
           owner !== operator || !operator || state.task.id !== task.id || state.task.index !== task.index ||
           state.task.next_name !== task.next_name || bay !== state.bay || state.sample.conflict || state.sample.unconfirmed)
@@ -518,9 +525,14 @@
       f?.localization_issue || "未收到连续的轮速与 IMU 融合回执";
     const observed = f?.relocation?.state === "OBSERVED" && f.preview && fresh && fusion.stationary;
     const amclIssue = f?.amcl_issue ?? f?.localization_issue;
-    flag("amclState", observed ? "AMCL 预览完成" : "AMCL " + (known ? fmt(age,1) + " s" : "—"),
+    const tracking = f?.trial === true && (
+      f.tracking === "ekf" ? "轮速与 IMU 推算中" : f.tracking === "corrected" ? "融合校正" :
+      f.tracking === "hold" ? "定位恢复中" : "");
+    flag("amclState", tracking || (observed ? "AMCL 预览完成" : "AMCL " + (known ? fmt(age,1) + " s" : "—")),
+      tracking ? (f.tracking === "hold" ? "warn" : f.tracking === "corrected" ? "good" : "") :
       observed ? "" : amclIssue ? "warn" : known ? "good" : "");
-    $("amclState").title = [observed ? "上次静止匹配已结束，未持续请求定位" : amclIssue, "车端 AMCL 帧龄" + (known ? " " + fmt(age,1) + " s" : ""),
+    $("amclState").title = [tracking ? f.tracking_detail || tracking :
+      observed ? "上次静止匹配已结束，未持续请求定位" : amclIssue, "车端 AMCL 帧龄" + (known ? " " + fmt(age,1) + " s" : ""),
       Number.isFinite(f?.match_score) && "激光吻合率 " + percent(f.match_score)].filter(Boolean).join(" · ");
     flag("scanCoverage", "扫描覆盖 " + percent(fusion?.coverage), issue ? "warn" : "");
     $("scanCoverage").title = [issue, "整圈有效角度占比", "相邻帧共同覆盖 " + percent(fusion?.overlap)]
@@ -538,7 +550,7 @@
     const locating = ["WAITING","MATCHING"].includes(loc?.state);
     const waiting = state.sample?.service === "waiting";
     const mode = !online ? (waiting ? "车端待命" : "车端状态未知") : state.mode === "stopping" ? "停车核验" :
-      state.mode === "unconfirmed" ? "需核实停车" : auto ? (t.trial ? "分段试车" : "车端自主") :
+      state.mode === "unconfirmed" ? "需核实停车" : auto ? (t.trial ? "路线试车" : "车端自主") :
       show ? (loc.purpose === "current" ? "原地定位" : "起点定位") + phase :
       !state.canControl ? "车端只读" : state.armed ? "手动控制" : "手动待命";
     const risk = f?.conflict_reason || f?.scan_issue || f?.localization_issue;
@@ -592,14 +604,14 @@
       (t.preparing && ready && !passed) ? "warn" : t.active ? "good" : "");
     const retry = retryLocalization();
     const loc = state.sample?.relocation;
-    details("taskDetail",awaitingTrial() ? "下一段 · " + t.next_name + (owner ? "" : " · 仅发车页可确认") :
+    details("taskDetail",awaitingTrial() ? trialCheckpoint(t) + "前已停稳 · " + t.next_name + (owner ? "" : " · 仅发车页可确认") :
       previewMatch ? loc.detail : state.autonomous && t.preparing ?
       (state.intervening ? "等待车端起点定位" : retry ? loc?.detail || t.detail : !ready ? "等待车端起点匹配，保持车辆静止" :
       !passed ? state.preflight?.join(" · ") || "等待车端预检" : "车端预检通过，请核对起点和车头方向") :
       t.state==="LOCALIZING" ? (retry ? "定位已结束，请重新定位并核对起点" :
       state.map.state==="matched" ? "已匹配，请核对起点和车头方向" : "正在起点定位，可在 RViz 指定位姿") :
-      t.detail || (trialMode() ? "分段试车 · 到点停车，确认后继续" : "先定位，保持手动。确认自动驾驶后执行 " + state.bay + " 库路线"));
-    text("begin",driving ? "停止任务" : retry ? "重新定位起点" : t.preparing ? (trialMode() ? "确认分段试车" : "确认自动驾驶") : "准备起点定位");
+      t.detail || (trialMode() ? "仅上坡前、倒库前确认，其余自动衔接" : "先定位，保持手动。确认自动驾驶后执行 " + state.bay + " 库路线"));
+    text("begin",driving ? "停止任务" : retry ? "重新定位起点" : t.preparing ? (trialMode() ? "确认路线试车" : "确认自动驾驶") : "准备起点定位");
     $("begin").classList.toggle("launch", !!t.preparing && !retry && !driving);
     $("begin").classList.toggle("interrupt", driving);
     $("begin").disabled = driving ? state.mode === "stopping" : mapping || setupLocked();
@@ -660,7 +672,7 @@
     const trial = trialMode();
     const description = "目标为 " + bay + " 库。请确认起点、车头方向、停车状态和控制权，检查通过后立即发车。" +
       (trial ? trialNotice : state.autonomous ? "断网或关闭页面后车端仍会继续执行，需明确停止任务才会取消。" : "");
-    if (await ask(trial ? "确认期末路线分段试车" : "确认开启期末自动驾驶", description,
+    if (await ask(trial ? "确认期末路线试车" : "确认开启期末自动驾驶", description,
         trial ? "确认试车发车" : "确认自动驾驶")) {
       if (trialMode() !== trial || !focused() || setupLocked() || state.revision !== revision || !state.task.preparing || bay !== state.bay ||
           (state.autonomous && (!canIntervene() || !vehicleReady() || !Array.isArray(state.preflight) ||
@@ -778,7 +790,7 @@
     text("arm", waiting ? "等待停车" : auto ? "停止任务，切回手动" : pendingClaim ? "正在交接" :
       token ? "解除手动接管" : unconfirmed ? "核实停车并接管" : "确认手动接管");
     text("route", state.profile === "shared" ? "共享遥控 · " + (token ? "已确认交接" : "需确认交接") : "本组遥控 · 独立 ROS");
-    text("hint", unknown ? "连接中断，请现场核实车辆及停车状态" : waiting ? "等待车端撤销导航目标并停稳" : auto ? (state.task.trial ? "分段试车 · 发车页须在线，可随时停车接管" : "切回手动将结束任务，保留地图和感知") :
+    text("hint", unknown ? "连接中断，请现场核实车辆及停车状态" : waiting ? "等待车端撤销导航目标并停稳" : auto ? (state.task.trial ? "路线试车 · 发车页须在线，可随时停车接管" : "切回手动将结束任务，保留地图和感知") :
       unconfirmed ? (state.blocked || "请在现场核实车辆已停稳") : state.blocked || (connected ?
       "按住 WASD 或方向键行驶，松开停车" : pendingClaim || token ? "等待底盘连接，超时请松开重按" :
       other ? "请先在控制页面解除手动接管" : "在下方确认手动接管后可使用方向键"));

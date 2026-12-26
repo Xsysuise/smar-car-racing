@@ -8,6 +8,7 @@ from .course import START, Pose, course
 
 LIMIT = 300
 TRIAL_LIMIT = 600  # The low-speed route needs about 385 s before operator pauses.
+TRIAL_CHECKPOINTS = {"entry": "cross", "align": "park"}
 TERMINAL = {"FINISHED", "FAILED", "ABORTED", "UNCONFIRMED"}
 SCAN_HOLD_SECONDS = 3.0
 SCAN_RETRY_LEGS = {"load", "unload", "outer", "island", "inner", "gate", "home"}
@@ -98,6 +99,7 @@ class Mission:
         self.attempt = 0
         self.last_pose = None
         self.active = False
+        self.trial_reached = False
         self.since = None
         self.reverse = 0.0
 
@@ -141,10 +143,23 @@ class Mission:
         else:
             self.dispatch(reading)
 
+    def rolling(self, current, following):
+        """Only ordinary, same-direction trial waypoints can be joined in motion."""
+        return (
+            self.trial and current is not None and following is not None
+            and current.key not in TRIAL_CHECKPOINTS and not current.dwell
+            and not current.axis_limit and not following.axis_limit
+            and current.speed * following.speed > 0
+        )
+
     def dispatch(self, r):
         key = self.leg.key
         reverse = self.leg.speed < 0
         previous = self.legs[self.index - 1] if self.index else None
+        if self.trial and key in TRIAL_CHECKPOINTS.values() and (
+            self.state != "AWAITING" or previous is None or TRIAL_CHECKPOINTS.get(previous.key) != key
+        ):
+            return self.fail("未在指定停车点确认")
         # The first reverse goal starts at the verified turnaround. Replanning
         # later on that leg must not require driving back to the turnaround.
         change_direction = previous is not None and (previous.speed < 0) != reverse
@@ -152,7 +167,8 @@ class Mission:
         if check_start and (not self.arrived(previous, r) or not r.stopped()):
             return self.fail("上一段未停稳对正")
         if reverse:
-            if not r.stopped():
+            rolling = self.state == "REACHED" and self.attempt == 0 and self.rolling(previous, self.leg)
+            if not rolling and not r.stopped():
                 return self.fail("未停稳，禁止倒车")
             if not r.rear_clear:
                 return self.fail("后向净空未确认")
@@ -255,13 +271,14 @@ class Mission:
             return self.fail(why + "，无可用重试")
         self.transition("RETRY", why + "，停车后重新规划")
 
-    def tick(self, now, r, abort=False, *, continue_trial=False):
+    def tick(self, now, r, abort=False, *, continue_trial=False, trial_hold=False):
         if self.state == "IDLE" or self.state in TERMINAL:
             return
         if not isfinite(now) or now < self.last:
             return self.fail("时钟异常")
         dt, self.last = now - self.last, now
         waiting = self.trial and self.state == "AWAITING"
+        trial_hold = self.trial and trial_hold is True and (waiting or self.state == "NAVIGATING")
         if waiting:
             self.paused += dt
             self.deadline += dt
@@ -293,7 +310,7 @@ class Mission:
             return self.fail("监测中断")
         holding = self.state == "SCAN_HOLD"
         issue = r.issue(holding=holding)
-        if issue and issue != STALE_SCAN:
+        if issue and (issue != STALE_SCAN or self.trial):
             return self.fail(issue)
         # After cancellation AMCL may lose its TF until qualified scans return.
         # Preserve the last valid pose for the jump check at reacquisition.
@@ -308,7 +325,7 @@ class Mission:
             if cross > leg.axis_limit or p.error(target) > leg.heading:
                 return self.fail("偏离坡道或库位轴线")
         if leg.speed < 0:
-            if not r.rear_clear or r.velocity > 0.015:
+            if (not r.rear_clear and not trial_hold) or r.velocity > 0.015:
                 return self.fail("倒车方向或后向净空异常")
             if leg.key == "park":
                 # Only the final straight counts towards the parking minimum.
@@ -320,7 +337,7 @@ class Mission:
         if waiting:
             if issue or not r.stopped() or not self.arrived(leg, r):
                 return self.fail(issue or "等待确认期间车辆移动或偏离停车点")
-            if continue_trial is True:
+            if continue_trial is True and not trial_hold:
                 self.index += 1
                 self.attempt = 0
                 self.dispatch(r)
@@ -333,7 +350,9 @@ class Mission:
             return
         if self.state == "NAVIGATING":
             try:
-                result = self.nav.result()
+                # move_base consumes a terminal receipt. Defer its verification
+                # until the next healthy sample without issuing a second goal.
+                result = "SUCCEEDED" if self.trial_reached else self.nav.result()
             except Exception as exc:
                 return self.fail("导航通信异常 " + type(exc).__name__)
             if result == "ACTIVE":
@@ -345,6 +364,12 @@ class Mission:
             if result not in ("SUCCEEDED", "ABORTED", "REJECTED"):
                 return self.fail("未知导航状态")
             self.active = False
+            if trial_hold:
+                if result != "SUCCEEDED":
+                    return self.fail("短暂等待期间导航目标失败")
+                self.trial_reached = True
+                return
+            self.trial_reached = False
             if result != "SUCCEEDED":
                 return self.retry("规划未完成")
             self.transition("VERIFY", "核实位姿与停稳")
@@ -352,14 +377,16 @@ class Mission:
             return self.retry("到点误差超限")
         if leg.key == "park" and self.reverse < 1.10:
             return self.fail("倒车里程不足")
-        if not self.stationary(r, max(0.3, leg.dwell)):
+        following = self.legs[self.index + 1] if self.index + 1 < len(self.legs) else None
+        if not self.rolling(leg, following) and not self.stationary(r, max(0.3, leg.dwell)):
             return
         self.transition("REACHED", leg.name + "完成")
         if self.index == len(self.legs) - 1:
             self.transition("FINISHED", "返程停稳，整圈完成")
             return
-        if self.trial:
-            self.transition("AWAITING", leg.name + "已停稳，等待确认下一段")
+        if self.trial and leg.key in TRIAL_CHECKPOINTS:
+            action = "上坡" if leg.key == "entry" else "倒库"
+            self.transition("AWAITING", leg.name + "已停稳，等待确认" + action)
             return
         self.index += 1
         self.attempt = 0

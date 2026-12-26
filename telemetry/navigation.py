@@ -16,6 +16,7 @@ GRID = "7a9d66baec89a928064c71ec849630146915b070a9d495dfda43e83d91f91144"
 TEB = "/move_base/TebLocalPlannerROS"
 GLOBAL = "/move_base/GlobalPlanner"
 DWELL_LEGS = ("unload", "park")
+TRIAL_HOLD_SECONDS = 2.0
 EDITABLE = ("NAVIGATING", "VERIFY", "RETRY", "SCAN_HOLD", "AWAITING")
 
 
@@ -58,8 +59,23 @@ def scan_lapse(frame):
     )
 
 
-def blockers(frame, starting=True, *, holding=False):
+def trial_gap(frame):
+    """Reader marks only missing evidence, never an observed obstruction."""
+    reason = frame.get("trial_hold")
+    if (frame.get("trial") is True and isinstance(reason, str) and reason.strip()
+            and not frame.get("scan_issue") and 0 <= frame.get("scan_age", 99) <= .75
+            and frame.get("odom") and 0 <= frame.get("odom_age", 99) <= .40
+            and 0 <= frame.get("pose_age", 99) <= .50
+            and (not frame.get("localization_issue") or frame["localization_issue"] == reason)):
+        return reason
+    return ""
+
+
+def blockers(frame, starting=True, *, holding=False, trial_wait=False):
     errors = []
+    # Every velocity and goal check uses the strict default. Only a parked
+    # warmup or a held resident tick can ignore the marked transient.
+    waiting = trial_wait and trial_gap(frame)
     if frame.get("trial") is not True and (not course.CALIBRATED or not frame.get("calibrated")):
         errors.append("赛道标定待实车复核")
     if not frame.get("planner"):
@@ -74,9 +90,11 @@ def blockers(frame, starting=True, *, holding=False):
         errors.append(frame["scan_issue"])
     if frame.get("via_conflict"):
         errors.append("TEB 途经点存在其他发布者")
-    if frame.get("localization_issue"):
+    if frame.get("localization_issue") and not waiting:
         errors.append(frame["localization_issue"])
-    if starting and frame.get("front_clear") is False:
+    elif frame.get("trial") is True and frame.get("trial_hold") and not waiting:
+        errors.append("分段试车等待观测恢复")
+    if starting and (frame.get("front_obstacle") or (frame.get("front_clear") is False and not waiting)):
         errors.append("前向净空或扫描覆盖不足")
     if frame.get("preview"):
         errors.append("当前为隔离导航预览，速度未接底盘")
@@ -196,6 +214,7 @@ class Run:
         self.background = False
         self.resident = False
         self.continuation = None
+        self.trial_hold_until = None
         self.pending = None
         self.revoked = False
         self.emergency = None
@@ -211,7 +230,7 @@ class Run:
         # MoveBase calls this after dynamic_reconfigure, just before send_goal.
         m = self.mission
         return bool(
-            m and m.active and not self.revoked and self.authorized(self.key)
+            m and m.active and self.trial_hold_until is None and not self.revoked and self.authorized(self.key)
             and time.monotonic() < self.deadline and self.check_sensors(m.leg)
             and not self.revoked and self.authorized(self.key)
             and time.monotonic() < self.deadline
@@ -256,6 +275,8 @@ class Run:
                     or type(index) is not int or index != m.index or index + 1 >= len(m.legs)
                     or not self.authorized(run_id) or now >= self.deadline):
                 return "拒绝继续，任务编号、已完成路段或停车授权已变化"
+            if self.trial_hold_until is not None:
+                return "拒绝继续，请在观测恢复后重新确认"
             self.continuation = (run_id, index, now)
             return "已接受本段确认，等待车端复核停稳与下一段安全条件"
 
@@ -373,6 +394,7 @@ class Run:
             if new:
                 self.key = key
                 self.continuation = None
+                self.trial_hold_until = None
                 self.emergency = None
                 self.revoked = False
                 trial = request.get("trial") is True
@@ -400,16 +422,24 @@ class Run:
             if self.pending:
                 p = self.pending
                 trial = p.trial
+                gap = trial_gap(frame) if trial and self.resident else ""
                 if (
                     key != self.key or not allowed or self.revoked
                     or now >= min(p.deadline, self.deadline)
-                    or request.get("bay") != p.bay or blockers(frame)
+                    or request.get("bay") != p.bay or blockers(frame, trial_wait=bool(gap))
                     or trial != (frame.get("trial") is True) or request.get("trial", trial) is not trial
+                    or (trial and not self.resident)
                     or not self.authorized(self.key)
                 ):
                     self.abort_warmup("启动授权过期或车辆状态改变")
                     return self.status
                 self.deadline = received + 0.45
+                if gap:
+                    if p.result.done() and p.result.exception():
+                        self.abort_warmup("规划器连接失败")
+                    else:
+                        self.status = dict(self.status, detail="启动复核等待恢复 · " + gap)
+                    return self.status
                 if trial and not self.prepare_trial():
                     self.status = dict(self.status, detail="等待底盘转向链与观测连接")
                     return self.status
@@ -455,10 +485,22 @@ class Run:
                        and (not m.trial or self.resident)
                        and (request or {}).get("trial", m.trial) is m.trial)
             confirmed, self.continuation = self.continuation, None
-            advance = bool(confirmed and m.trial and m.state == "AWAITING"
+            gap = ""
+            if m.trial and self.resident and m.state in ("NAVIGATING", "AWAITING"):
+                obstacle = "rear_obstacle" if m.leg.speed < 0 else "front_obstacle"
+                if not frame.get(obstacle):
+                    gap = trial_gap(frame)
+                if self.trial_hold_until is not None and now >= self.trial_hold_until:
+                    m.fail("分段试车观测未在 2 秒内恢复")
+                elif gap and self.trial_hold_until is None:
+                    self.trial_hold_until = now + TRIAL_HOLD_SECONDS
+            if not gap:
+                self.trial_hold_until = None
+            advance = bool(confirmed and not gap and m.trial and m.state == "AWAITING"
                            and confirmed[:2] == (key, m.index) and 0 <= now - confirmed[2] < .28)
-            lapse = self.resident and not new and scan_lapse(frame)
-            issue = frame.get("localization_issue") or segment_issue(frame, m.leg)
+            lapse = self.resident and not m.trial and not new and scan_lapse(frame)
+            issue = (axis_issue(frame.get("amcl_covariance"), m.leg) if gap
+                     else frame.get("localization_issue") or segment_issue(frame, m.leg))
             if advance and not issue:
                 next_leg = m.legs[m.index + 1]
                 issue = segment_issue(frame, next_leg)
@@ -493,7 +535,7 @@ class Run:
                 frame.get("pose_age", 99) if frame.get("mapped") else 99,
                 frame["scan_age"],
                 odom_age,
-                allowed and not blockers(checks, False, holding=holding),
+                allowed and not blockers(checks, False, holding=holding, trial_wait=bool(gap)),
                 frame["grid"] == GRID,
                 frame["costmap"],
                 frame["rear_clear"] if "rear_clear" in frame else rear_clear(frame["scan"]),
@@ -503,7 +545,8 @@ class Run:
             if new:
                 m.start(now, r)
             else:
-                m.tick(now, r, abort=key != self.key or not allowed, continue_trial=advance)
+                m.tick(now, r, abort=key != self.key or not allowed, continue_trial=advance,
+                       trial_hold=bool(gap))
             self.status = dict(
                 id=self.key,
                 bay=m.bay,
@@ -515,6 +558,11 @@ class Run:
             )
             if m.trial:
                 self.status["trial"] = True
+                if gap and m.state in ("NAVIGATING", "AWAITING"):
+                    self.status["trial_hold"] = gap
+                    self.status["detail"] = "保持停车，等待恢复 · " + gap
+                    if m.state == "AWAITING":
+                        self.status["detail"] += "，恢复后请重新确认"
                 if m.state == "AWAITING":
                     self.status["next_name"] = m.legs[m.index + 1].name
             if m.state in TERMINAL:

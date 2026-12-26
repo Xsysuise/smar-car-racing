@@ -188,9 +188,13 @@ def _graph(report, frame, mode):
     report("控制链", "error" if wrong or not chain else "ok",
            "检查占用 " + "、".join(wrong) if wrong else "转向链已接通" if chain else "转向链缺失")
     fusion = frame.get("fusion") or {}
-    fresh = fusion.get("ready") and fusion.get("continuity") and frame.get("odom_age", 99) <= .4
-    report("轮速 / IMU / EKF", "ok" if fresh else "error",
-           "融合里程计连续" if fresh else "等待新鲜、连续的融合里程计")
+    fresh = fusion.get("ready") is True and 0 <= frame.get("odom_age", 99) <= .4
+    if mode == "preview" and fresh and fusion.get("continuity") is False:
+        report("轮速 / IMU / EKF", "warn", "融合已恢复，曾有中断。可停稳后预览定位，禁止发车")
+    else:
+        continuous = fresh and fusion.get("continuity") is True
+        report("轮速 / IMU / EKF", "ok" if continuous else "error",
+               "融合里程计连续" if continuous else "等待新鲜、连续的融合里程计")
     issue = frame.get("scan_issue") or fusion.get("scan_issue")
     hz = frame.get("hz") or 0
     scan = frame.get("scan") and frame.get("scan_age", 99) <= .75

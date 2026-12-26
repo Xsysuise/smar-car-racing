@@ -69,7 +69,7 @@ class PreviewLocalization(TestCase):
         self.assertIn("禁止发车", self.loc.launch_issue(observations()))
         self.assertTrue(self.frame["scan"]["issue"])
 
-    def test_only_a_fresh_start_seed_can_ignore_a_past_gap_in_isolation(self):
+    def test_fresh_start_seed_after_a_past_gap_in_isolation(self):
         self.frame["fusion"]["continuity"] = False
         self.frame.update(localization_issue="past gap", amcl_issue="")
         self.assertFalse(self.loc._still(self.frame, preview=True))
@@ -78,6 +78,28 @@ class PreviewLocalization(TestCase):
         self.assertEqual(self.loc.status()["state"], "OBSERVED")
         self.assertTrue(self.loc.launch_issue(self.frame))
         self.assertFalse(self.frame["fusion"]["continuity"])
+        self.loc.cancel()
+        self.assertEqual(self.loc.status()["state"], "IDLE")
+
+    def test_current_after_past_gap_requires_independent_scan_before_seeding(self):
+        self.frame["fusion"]["continuity"] = False
+        self.frame.update(localization_issue="past gap", amcl_issue="")
+        self.matcher.score.return_value = .1
+        with patch("telemetry.relocalize.time.sleep", self.advance):
+            with self.assertRaisesRegex(ValueError, "当前位姿与激光不吻合"):
+                self.loc._match(0, "current")
+            self.amcl.seed.assert_not_called()
+            self.matcher.score.return_value = .8
+            self.loc._match(0, "current")
+        self.assertEqual(self.loc.status()["state"], "OBSERVED")
+        self.assertEqual(self.amcl.seed.call_args.args[0], self.frame["mapped"])
+
+    def test_prior_gap_cannot_hide_a_bad_amcl_covariance(self):
+        self.frame["fusion"]["continuity"] = False
+        self.frame.update(localization_issue="past gap", amcl_issue="invalid covariance")
+        with patch("telemetry.relocalize.time.sleep", self.advance):
+            self.loc._work(0, "start")
+        self.assertEqual(self.loc.status()["state"], "FAILED")
 
     def test_preview_requires_isolation_and_single_scan_source(self):
         self.assertTrue(self.amcl.check(preview=True))

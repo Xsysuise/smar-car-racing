@@ -178,7 +178,9 @@ class Relocation:
     def cancel(self, reason="已取消车端定位"):
         with self.lock:
             self.generation += 1
-            if self.result["state"] in ("WAITING", "MATCHING", "READY", "OBSERVED"):
+            if self.result["state"] == "OBSERVED":
+                self.result = dict(state="IDLE", detail="预览已结束")
+            elif self.result["state"] in ("WAITING", "MATCHING", "READY"):
                 self.result = dict(self.result, state="FAILED", detail=reason)
 
     def consume(self):
@@ -214,7 +216,7 @@ class Relocation:
     def _valid(self, generation):
         return generation == self.generation and self.clock() < self.deadline
 
-    def _still(self, frame, *, preview=False, new_origin=False):
+    def _still(self, frame, *, preview=False, prior_gap=False):
         r = self.reader
         idle = r.planner_idle and 0 <= self.clock() - r.last_status <= 0.5
         if preview:
@@ -225,7 +227,7 @@ class Relocation:
             if (frame.get("preview", True) is not True or fusion.get("ready") is not True
                     or fusion.get("stationary") is not True
                     or (fusion.get("continuity") is not True and
-                        not (new_origin and fusion.get("continuity") is False))):
+                        not (prior_gap and fusion.get("continuity") is False))):
                 return False
             scan = frame.get("scan")
             if frame.get("scan_issue"):
@@ -267,11 +269,12 @@ class Relocation:
         r = self.reader
         preview = (getattr(r, "require_fusion", False) is True
                    and self.amcl.check(preview=None) is True)
-        # An operator-confirmed start seed in isolation uses no past odometry.
-        # Still require current stationary EKF, fresh scans, TF and AMCL covariance.
-        new_origin = preview and purpose == "start"
+        # A gap latched before the request cannot invalidate a fresh isolated
+        # fix. A new loss, motion or stale sensor still invalidates the request.
+        prior_gap = preview and (r.snapshot().get("fusion") or {}).get("continuity") is False
+
         def still(frame):
-            return self._still(frame, preview=preview, new_origin=new_origin)
+            return self._still(frame, preview=preview, prior_gap=prior_gap)
 
         if preview:
             with self.lock:
@@ -297,6 +300,8 @@ class Relocation:
             seed = frame["mapped"]
             if not seed or frame["pose_age"] > 0.5:
                 raise ValueError("当前位置不可用，未写入起点")
+            if prior_gap and not MATCH_MIN <= self.matcher.score(seed, frame["scan"], preview=True) <= 1.0:
+                raise ValueError("里程计曾中断，当前位姿与激光不吻合。请核对位置后再定位")
 
         def commit(publish):
             with self.lock:
@@ -330,7 +335,7 @@ class Relocation:
             score = (self.matcher.score(a[2], frame["scan"], preview=True) if preview
                      else self.matcher.score(a[2], frame["scan"]))
             issue = frame["localization_issue"]
-            if new_origin and frame["fusion"]["continuity"] is False:
+            if prior_gap and frame["fusion"]["continuity"] is False:
                 issue = frame.get("amcl_issue", issue)
             ok = (not issue and MATCH_MIN <= score <= 1.0
                   and 0 <= frame["pose_age"] <= 0.5 and 0 <= frame["amcl_age"] <= 2.0

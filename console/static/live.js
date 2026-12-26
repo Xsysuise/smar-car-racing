@@ -462,16 +462,19 @@
   const percent = value => Number.isFinite(value) ? fmt(value * 100, 0) + "%" : "—";
   function sensorStatus(f) {
     const fusion = f?.fusion;
-    const fused = fusion?.ready === true && fusion.continuity === true;
+    const fresh = fusion?.ready === true && f.odom_age >= 0 && f.odom_age <= .4;
+    const fused = fresh && fusion.continuity === true;
     const issue = f?.scan_issue || fusion?.scan_issue;
     const age = f?.amcl_age, known = Number.isFinite(age) && age >= 0 && age < 99;
-    flag("fusionState", fused ? "EKF 连续" : fusion ? "EKF 中断" : "EKF —",
+    flag("fusionState", fused ? "EKF 连续" : fresh && fusion.continuity === false ? "EKF 曾中断" : fusion ? "EKF 中断" : "EKF —",
       fused ? "good" : fusion || f?.localization_issue ? "warn" : "");
     $("fusionState").title = fused ? "轮速与 IMU 融合连续" :
       f?.localization_issue || "未收到连续的轮速与 IMU 融合回执";
-    flag("amclState", "AMCL " + (known ? fmt(age,1) + " s" : "—"),
-      f?.localization_issue ? "warn" : known ? "good" : "");
-    $("amclState").title = [f?.localization_issue, "车端 AMCL 帧龄",
+    const observed = f?.relocation?.state === "OBSERVED" && f.preview && fresh && fusion.stationary;
+    const amclIssue = f?.amcl_issue ?? f?.localization_issue;
+    flag("amclState", observed ? "AMCL 预览完成" : "AMCL " + (known ? fmt(age,1) + " s" : "—"),
+      observed ? "" : amclIssue ? "warn" : known ? "good" : "");
+    $("amclState").title = [observed ? "上次静止匹配已结束，未持续请求定位" : amclIssue, "车端 AMCL 帧龄" + (known ? " " + fmt(age,1) + " s" : ""),
       Number.isFinite(f?.match_score) && "激光吻合率 " + percent(f.match_score)].filter(Boolean).join(" · ");
     flag("scanCoverage", "扫描覆盖 " + percent(fusion?.coverage), issue ? "warn" : "");
     $("scanCoverage").title = [issue, "整圈有效角度占比", "相邻帧共同覆盖 " + percent(fusion?.overlap)]

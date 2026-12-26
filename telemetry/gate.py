@@ -32,6 +32,14 @@ class VelocityGate:
                 time.sleep(0.01)
         return bool(self.publisher.get_num_connections())
 
+    def prepare_trial(self):
+        # Called only while an explicitly confirmed resident launch is pending.
+        # Let TCPROS negotiate without blocking the independent control loop.
+        # The observer itself subscribes to /cmd_vel, so one link isn't enough.
+        if self.publisher is None:
+            self.publisher = self.make_publisher("/cmd_vel", self.twist, queue_size=1)
+        return self.publisher.get_num_connections() >= 2
+
     def write(self, v=0.0, w=0.0):
         out = self.twist()
         out.linear.x, out.angular.z = v, w

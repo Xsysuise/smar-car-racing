@@ -490,6 +490,8 @@ class Controller:
             VelocityGate(make_publisher, twist, self.permission, self.revoke)
             if enabled and not self.shared else None
         )
+        if self.gate:
+            reader.run.prepare_trial = self.gate.prepare_trial
 
     def revoke(self, reason):
         self.reader.conflict_reason = reason
@@ -524,7 +526,8 @@ class Controller:
             reader.check_fusion(latest, now, reader.ros.get_time())
             if trial:
                 fusion = latest.get("fusion")
-                if (not fusion_ok(fusion) or reader.turns.confirmed != epoch(fusion)
+                if (self.gate.publisher.get_num_connections() < 2 or not fusion_ok(fusion)
+                        or reader.turns.confirmed != epoch(fusion)
                         or frame.get("scan_age", 99) + lag > .46):
                     return None
             elif latest["scan_issue"] or latest.get("localization_issue"):
@@ -554,6 +557,8 @@ class Controller:
         if not self.gate or self.publisher is not None or not self.gate.connect():
             return False
         frame = self.sample(True)
+        if frame.get("trial") and self.gate.publisher.get_num_connections() < 2:
+            return False
         state = self.reader.run.mission.state
         return bool(
             ready(frame) and not blockers(frame, state == "CHECK")

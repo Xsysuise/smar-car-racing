@@ -7,10 +7,22 @@ from unittest import TestCase
 from telemetry.trial import corridors, TrialScans, PARTIAL_REASON, epoch, trial_graph, PLANNER_INPUT
 from telemetry.onboard import operation, IDLE
 from telemetry.runtime import VehicleLoop
+from telemetry.gate import VelocityGate
 from telemetry.lidar import g6_issue
 
 
 class TrialChecks(TestCase):
+    def test_output_handshake_never_writes_or_relies_on_self_subscription(self):
+        from unittest.mock import Mock
+        factory = Mock()
+        factory.return_value.get_num_connections.side_effect = [0, 1, 2]
+        gate = VelocityGate(factory, Mock(), Mock(), Mock())
+        self.assertFalse(gate.prepare_trial())
+        self.assertFalse(gate.prepare_trial())
+        self.assertTrue(gate.prepare_trial())
+        factory.assert_called_once()
+        factory.return_value.publish.assert_not_called()
+
     def test_observed_free_space_obstacles_and_blind_sectors(self):
         base = [0, 0, 0]
         rays = [(1.2, .08*i+.04) for i in range(-4,4)]

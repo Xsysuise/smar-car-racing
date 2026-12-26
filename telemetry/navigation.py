@@ -201,6 +201,7 @@ class Run:
         self.emergency = None
         self.authorized = lambda key: True
         self.check_sensors = lambda leg: True
+        self.prepare_trial = lambda: False
 
     @property
     def busy(self):
@@ -392,6 +393,8 @@ class Run:
                     self.status["trial"] = True
                 if self.background:
                     self.pending = Warmup(self.factory, request["bay"], now + 2.0, trial=trial)
+                    if trial:
+                        self.prepare_trial()
                     self.status = dict(self.status, state="STARTING", detail="连接规划器并复核起点")
                     return self.status
             if self.pending:
@@ -407,6 +410,9 @@ class Run:
                     self.abort_warmup("启动授权过期或车辆状态改变")
                     return self.status
                 self.deadline = received + 0.45
+                if trial and not self.prepare_trial():
+                    self.status = dict(self.status, detail="等待底盘转向链与观测连接")
+                    return self.status
                 if not p.result.done():
                     return self.status
                 new = True

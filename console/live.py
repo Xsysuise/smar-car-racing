@@ -1,19 +1,15 @@
-"""One bounded SSH stream and one disposable, network-isolated RViz per local desk."""
+"""Live telemetry and a separate read-only RViz mirror per local console."""
 
-from collections import deque
 import ipaddress
 import json
-import os
-from pathlib import Path
-import queue
 import secrets
 import select
 import subprocess
 import threading
 import time
 
-from console.desktop import Desktop
-from competition.observer import Observer, reference, projection
+from console.renderer import Renderer
+from competition.observer import Observer, reference
 from telemetry.storage import PROFILES
 from telemetry.view import KEYS, ready
 
@@ -37,111 +33,6 @@ def close_child(proc):
     proc.stdout.close()
 
 
-class Renderer:
-    def __init__(self, desktop):
-        self.desktop = Desktop(desktop)
-        self.recent = deque(maxlen=6)
-        self.images = queue.Queue(maxsize=1)
-        self.picture = None
-        self.message = "正在启动 RViz"
-
-    def submit(self, item):
-        try:
-            self.images.get_nowait()
-        except queue.Empty:
-            pass
-        self.images.put_nowait(item)
-
-    def jpeg(self, seq, revision):
-        # A new frame may be ready between the status request and the JPEG fetch.
-        return next(
-            (p[1] for p in self.recent.copy() if str(p[0]) == seq and p[3] == revision),
-            None,
-        )
-
-    def run(self, shutdown):
-        folder = Path(__file__).resolve().parent / "rviz"
-        cmd = [
-            "docker",
-            "run",
-            "--pull=never",
-            "--rm",
-            "-i",
-            "--network",
-            "none",
-            "--cap-drop=ALL",
-            "--security-opt=no-new-privileges",
-            "--user",
-            f"{os.getuid()}:{os.getgid()}",
-            "-e",
-            "HOME=/tmp",
-            "-v",
-            str(folder) + ":/renderer:ro",
-        ]
-        while not shutdown.is_set():
-            proc = None
-            try:
-                proc = subprocess.Popen(
-                    cmd
-                    + self.desktop.start()
-                    + [
-                        "--entrypoint",
-                        "/bin/bash",
-                        "ros-noetic-course:latest",
-                        "/renderer/run.sh",
-                    ],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=None,
-                )
-                self.message = "正在启动 RViz"
-                while not shutdown.is_set():
-                    try:
-                        item = self.images.get(timeout=0.4)
-                    except queue.Empty:
-                        if proc.poll() is not None:
-                            raise OSError
-                        continue
-                    proc.stdin.write(
-                        (
-                            json.dumps(item, allow_nan=False, separators=(",", ":"))
-                            + "\n"
-                        ).encode()
-                    )
-                    proc.stdin.flush()
-                    # Consume the matching render, skipping earlier queued pictures.
-                    while True:
-                        if not select.select([proc.stdout], [], [], 10)[0]:
-                            raise OSError
-                        seq, size = map(int, proc.stdout.readline(80).split())
-                        if not 1 < size <= 1000000:
-                            raise ValueError
-                        jpg = proc.stdout.read(size)
-                        if len(jpg) != size or not jpg.startswith(b"\xff\xd8"):
-                            raise ValueError
-                        if seq == item["id"]:
-                            picture = (
-                                seq,
-                                jpg,
-                                item["time"],
-                                item["revision"],
-                                item["source"],
-                            )
-                            self.recent.append(picture)
-                            self.picture = picture
-                            self.message = ""
-                            break
-            except (OSError, ValueError):
-                # A missing image or unavailable Docker must not repeatedly open windows.
-                self.desktop.enabled = False
-                self.message = "RViz 不可用，使用网页扫描图"
-                self.picture = None
-            finally:
-                close_child(proc)
-                self.desktop.close()
-            shutdown.wait(4)
-
-
 class Live:
     def __init__(
         self, ip, key, driver=None, profile="team", clock=time.monotonic, desktop=False
@@ -155,7 +46,7 @@ class Live:
         self.clock = clock
         self.lock = threading.RLock()
         self.shutdown = threading.Event()
-        self.digest, self.walls = reference()
+        self.digest, _ = reference()
         self.observer = Observer(self.digest)
         self.renderer = Renderer(desktop)
         self.view = None
@@ -186,6 +77,8 @@ class Live:
             return "未配置实车接管地址"
         if not f or now - self.received > 0.28:
             return "等待实时数据"
+        if not self.renderer.fresh(self.profile, now):
+            return "等待 RViz 实时扫描"
         if not f["bridge"]:
             return "未发现底盘转向节点"
         if f["conflict"]:
@@ -220,6 +113,9 @@ class Live:
                 return {"ok": True}
             if p.get("revision") != self.revision:
                 raise ValueError("观测来源已更新，请重试")
+            if action == "camera":
+                self.renderer.camera(self.profile, p)
+                return {"ok": True}
             if action == "drive":
                 key = p.get("key")
                 if not self.token or p.get("token") != self.token:
@@ -288,8 +184,7 @@ class Live:
                 else None
             )
             pos = self.location if f else None
-            # Display continuity never grants control. Only the original frame and
-            # its actual ROS age feed ready(), reason() and the manual lease.
+            # Continuity for the status feed never extends the manual lease.
             view = self.view
             pic = self.renderer.picture
             image = None
@@ -311,17 +206,10 @@ class Live:
                         scan=view["scan"] if not scan else None,
                         pose=view["pose"],
                     )
-                    if (
-                        pic
-                        and pic[3] == self.revision
-                        and pic[4] == view["source"]
-                        and pic[0] <= view["id"]
-                        and (
-                            view["time"] - pic[2] < 1.8 or now - view["received"] < 0.4
-                        )
-                    ):
-                        image = pic[0]
-                        display["imageAge"] = round(max(0.0, now - pic[2]), 3)
+            # The viewport has its own sequence and clock. A scan gap never
+            # switches the page to a different renderer or clears the map.
+            if pic and pic.profile == self.profile and now - pic.received < 2:
+                image = pic.seq
             return dict(
                 profile=self.profile,
                 bay=self.observer.bay,
@@ -335,8 +223,14 @@ class Live:
                 else None,
                 location=pos,
                 image=image,
-                renderer=self.renderer.message or self.renderer.desktop.message,
-                desktop=self.renderer.desktop.running(),
+                renderer=self.renderer.message,
+                desktop=self.renderer.visible,
+                gpu=self.renderer.gpu if image else "",
+                fixedFrame=pic.frame if image else None,
+                beams=pic.beams if image else 0,
+                scanAge=round(now - pic.scanned, 3)
+                if image and pic.scanned is not None
+                else None,
                 display=display,
             )
 
@@ -355,7 +249,6 @@ class Live:
             and any(scan["mm"])
             and (scan["seq"], self.revision, self.location["source"]) != self.last_scan
         ):
-            p = self.observer.previous
             self.last_scan = scan["seq"], self.revision, self.location["source"]
             self.view = dict(
                 id=self.count,
@@ -365,24 +258,12 @@ class Live:
                 pose=self.location["pose"],
                 source=self.location["source"],
             )
-            self.renderer.submit(
-                dict(
-                    id=self.count,
-                    profile=self.profile,
-                    time=now - f["scan_age"],
-                    revision=self.revision,
-                    source=self.location["source"],
-                    scan=scan,
-                    walls=projection(p, self.walls) if p else [],
-                    trail=projection(p, self.observer.trail) if p else [],
-                )
-            )
 
     def active(self):
         return bool(
             self.ip
             and not self.shutdown.is_set()
-            and (self.renderer.desktop.running() or self.clock() - self.watched < 12)
+            and (self.renderer.visible or self.clock() - self.watched < 12)
         )
 
     def stream(self, profile):
@@ -454,7 +335,7 @@ class Live:
         # Warm up RViz immediately. Closing the desktop never tears down the web feed.
         worker = threading.Thread(
             target=self.renderer.run,
-            args=(self.shutdown,),
+            args=(self,),
             daemon=True,
             name="race-rviz",
         )
@@ -471,4 +352,3 @@ class Live:
         finally:
             self.shutdown.set()
             worker.join(timeout=5)
-            self.renderer.desktop.close()

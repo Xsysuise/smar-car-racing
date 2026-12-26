@@ -1,52 +1,116 @@
-Panels: []
+Panels:
+  - Class: rviz/Displays
+    Name: Displays
+    Property Tree Widget:
+      Expanded: ~
+      Splitter Ratio: 0.56
+  - Class: rviz/Time
+    Name: Time
+    SyncMode: 0
+    SyncSource: LaserScan
 Preferences:
   PromptSaveOnExit: false
+Toolbars:
+  toolButtonStyle: 2
 Visualization Manager:
   Class: ""
   Global Options:
-    Background Color: 9; 20; 31
-    Fixed Frame: view
-    Frame Rate: 12
+    Background Color: 48; 48; 48
+    Fixed Frame: map
+    Frame Rate: 25
   Displays:
     - Class: rviz/Grid
-      Name: Metric
+      Name: Grid
       Enabled: true
       Value: true
-      Reference Frame: view
+      Reference Frame: <Fixed Frame>
       Plane: XY
-      Plane Cell Count: 64
-      Cell Size: 0.5
-      Color: 49; 80; 101
-      Alpha: 0.45
+      Plane Cell Count: 30
+      Cell Size: 1
+      Color: 160; 160; 164
+      Alpha: 0.5
       Line Style:
         Value: Lines
-    - Class: rviz/MarkerArray
-      Name: Track
+    - Class: rviz/Map
+      Name: Map
       Enabled: true
       Value: true
-      Marker Topic: /view/track
+      Alpha: 0.70
+      Color Scheme: map
+      Draw Behind: false
+      Topic: /map
+      Use Timestamp: false
     - Class: rviz/LaserScan
-      Name: G6
+      Name: LaserScan
       Enabled: true
       Value: true
-      Topic: /view/scan
-      Queue Size: 2
+      Topic: /scan
+      Queue Size: 10
       Alpha: 1
-      Color Transformer: FlatColor
-      Color: 65; 248; 209
-      Decay Time: 0
+      Channel Name: intensity
+      Autocompute Intensity Bounds: true
+      Color Transformer: Intensity
+      Use rainbow: true
+      Invert Rainbow: false
+      Decay Time: 3
       Position Transformer: XYZ
-      Style: Points
-      Size (Pixels): 4
+      Style: Flat Squares
+      Size (Pixels): 3
+      Size (m): 0.03
       Use Fixed Frame: true
+    - Class: rviz/RobotModel
+      Name: RobotModel
+      Enabled: true
+      Value: true
+      Alpha: 1
+      Visual Enabled: true
+      Collision Enabled: false
+      Robot Description: robot_description
+      TF Prefix: ""
+      Update Interval: 0
+    - Class: rviz/TF
+      Name: TF
+      Enabled: false
+      Value: false
+      Show Names: false
+      Marker Scale: 0.2
+    - Class: rviz/Pose
+      Name: Local goal preview
+      Enabled: true
+      Value: true
+      Topic: /move_base_simple/goal
+      Shape: Arrow
+      Color: 216; 20; 155
+    - Class: rviz/PoseWithCovariance
+      Name: Local pose preview
+      Enabled: true
+      Value: true
+      Topic: /initialpose
+      Shape: Arrow
+      Color: 40; 192; 50
   Enabled: true
-  Tools: []
+  Tools:
+    - Class: rviz/MoveCamera
+    - Class: rviz/Select
+    - Class: rviz/FocusCamera
+    - Class: rviz/Measure
+    - Class: rviz/SetInitialPose
+      Topic: /initialpose
+    - Class: rviz/SetGoal
+      Topic: /move_base_simple/goal
+    - Class: rviz/PublishPoint
+      Topic: /clicked_point
   Views:
     Current:
       Class: rviz/TopDownOrtho
       Angle: 0
-      Scale: 100
+      Scale: 82
       X: 0
       Y: 0
-      Target Frame: view
+      Target Frame: <Fixed Frame>
   Value: true
+Window Geometry:
+  Width: 1300
+  Height: 826
+  Hide Left Dock: false
+  Hide Right Dock: false

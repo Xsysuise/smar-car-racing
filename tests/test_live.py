@@ -1,12 +1,17 @@
 """Offline contract tests. No real ROS, Docker, SSH or movement."""
 
+from io import BytesIO
 from math import pi
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
 from competition.course import START, Pose, traces
 from competition.observer import Observer, from_start, projection
 from console.live import Live
+from console.renderer import Picture, Renderer
 from telemetry.view import Manual, ready, stamp_age
 
 
@@ -99,7 +104,14 @@ class ControlTests(TestCase):
             self.app = Live(
                 "127.0.0.1", "mock", "127.0.0.1", "shared", lambda: self.now
             )
+        self.app.renderer.source = "shared"
+        self.app.renderer.picture = self.picture()
         self.app.accept(sample(), self.now)
+
+    def picture(self, lag=0.0, seq=1):
+        return Picture(
+            seq, b"sample", self.now - lag, "shared", "map", 65, self.now - lag - 0.1
+        )
 
     def send(self, action, **extra):
         return self.app.command(
@@ -164,7 +176,6 @@ class ControlTests(TestCase):
         self.assertIsNone(s["location"])
 
     def test_frame_and_source(self):
-        self.app.renderer.picture = (1, b"jpg", self.now, 0, None)
         self.assertEqual(self.app.state()["image"], 1)
         self.send("profile", profile="team")
         self.assertIsNone(self.app.state()["image"])
@@ -176,7 +187,7 @@ class ControlTests(TestCase):
 
     def test_display_keeps_scan_without_renewing_motion(self):
         self.arm()
-        self.app.renderer.picture = (1, b"jpg", self.now - 0.1, 0, None)
+        self.app.renderer.picture = self.picture(0.1)
         self.now += 0.95
         self.app.accept(sample(scan=None, scan_age=1.05), self.now)
         s = self.app.state()
@@ -211,11 +222,11 @@ class ControlTests(TestCase):
 
     def test_cached_images_tolerate_race_but_never_mix_profiles(self):
         r = self.app.renderer
-        for i in range(1, 8):
-            r.recent.append((i, b"sample", self.now, 0, None))
-        self.assertIsNone(r.jpeg("1", 0))
-        self.assertEqual(r.jpeg("6", 0), b"sample")
-        self.assertIsNone(r.jpeg("6", 1))
+        for i in range(1, r.recent.maxlen + 2):
+            r.recent.append(self.picture(seq=i))
+        self.assertIsNone(r.jpeg("1", "shared"))
+        self.assertEqual(r.jpeg("6", "shared"), b"sample")
+        self.assertIsNone(r.jpeg("6", "team"))
         self.app.reset(keep_view=True)
         self.assertEqual(self.app.state()["display"]["status"], "lost")
         self.send("profile", profile="team")
@@ -223,7 +234,7 @@ class ControlTests(TestCase):
 
     def test_desktop_or_browser_keeps_one_observer_running(self):
         self.assertFalse(self.app.active())
-        with patch.object(self.app.renderer.desktop, "running", return_value=True):
+        with patch.object(self.app.renderer, "visible", True):
             self.assertTrue(self.app.active())
             self.assertFalse(self.app.control(self.now)["manual"])
         self.send("watch")
@@ -237,6 +248,39 @@ class ControlTests(TestCase):
         for key in ["wa", "wd", "sa", "sd"]:
             d.update(key, True)
         self.assertEqual(sent, [(0.1, 0.24), (0.1, -0.24), (-0.1, -0.24), (-0.1, 0.24)])
+
+    def test_rviz_independent_of_scan_but_never_authorizes_stale_motion(self):
+        self.arm()
+        self.now += 3
+        self.app.renderer.picture = self.picture(seq=24)._replace(scanned=self.now - 3)
+        self.app.accept(sample(), self.now)
+        self.assertFalse(self.app.state()["armed"])
+        self.assertEqual(self.app.state()["image"], 24)
+        self.assertEqual(self.app.state()["scanAge"], 3)
+        with self.assertRaises(ValueError):
+            self.arm()
+        self.app.renderer.picture = None
+        with self.assertRaises(ValueError):
+            self.arm()
+
+    def test_camera_is_local_and_validated(self):
+        renderer = self.app.renderer
+        self.send("camera", mode="zoom", a=1.25)
+        self.assertEqual(renderer.actions.get_nowait(), ("shared", b"zoom 1.25 0"))
+        self.assertFalse(self.app.state()["armed"])
+        for mode, a in [
+            ("goal", 1),
+            ("zoom", 0),
+            ("pan", float("nan")),
+            ("pan", True),
+            ("pan", 3),
+        ]:
+            with self.assertRaises(ValueError):
+                self.send("camera", mode=mode, a=a)
+        self.send("profile", profile="team")
+        with self.assertRaises(ValueError):
+            self.send("camera", mode="home")
+        self.assertTrue(renderer.actions.empty())
 
     def test_vehicle_watchdog(self):
         sent = []
@@ -254,3 +298,39 @@ class ControlTests(TestCase):
         d.update("w", True)
         d.update("")
         self.assertEqual(sent[-1], (0.0, 0.0))
+
+
+class NativeRvizTests(TestCase):
+    def test_gl_renderer_and_frame_protocol(self):
+        r = Renderer(False)
+        for gpu in (b"llvmpipe", b"Intel", b"NVIDIA GeForce TEST/PCIe"):
+            stop = Event()
+            src = BytesIO(b"4 1 854 0.17 " + gpu + b"\n\xff\xd8OK")
+            r.read_images(SimpleNamespace(stdout=src), "team", stop)
+            self.assertTrue(stop.is_set())
+            if not gpu.startswith(b"NVIDIA"):
+                self.assertIsNone(r.picture)
+        self.assertEqual(r.gpu, "NVIDIA GeForce TEST")
+        self.assertEqual(r.picture.beams, 854)
+        self.assertAlmostEqual(r.picture.received - r.picture.scanned, 0.17)
+        self.assertEqual(r.picture.frame, "map")
+        self.assertEqual(r.jpeg("1", "team"), b"\xff\xd8OK")
+        self.assertIsNone(r.jpeg("1", "shared"))
+
+    def test_native_slam_displays(self):
+        import yaml
+
+        folder = Path(__file__).resolve().parents[1] / "console" / "rviz"
+        manager = yaml.safe_load((folder / "cockpit.rviz").read_text())[
+            "Visualization Manager"
+        ]
+        self.assertEqual(manager["Global Options"]["Fixed Frame"], "map")
+        layers = {d["Class"]: d for d in manager["Displays"] if d["Enabled"]}
+        self.assertIn("rviz/RobotModel", layers)
+        self.assertEqual(layers["rviz/Map"]["Topic"], "/map")
+        self.assertEqual(layers["rviz/Map"]["Color Scheme"], "map")
+        scan = layers["rviz/LaserScan"]
+        self.assertEqual(scan["Topic"], "/scan")
+        self.assertTrue(scan["Use rainbow"])
+        self.assertEqual(scan["Color Transformer"], "Intensity")
+        self.assertEqual(scan["Decay Time"], 3)

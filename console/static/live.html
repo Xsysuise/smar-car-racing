@@ -31,7 +31,7 @@
     </header>
     <main class="shell">
       <section class="flow panel">
-        <div class="summary"><small>本机阶段估计</small><strong id="task">等待定位</strong></div>
+        <div class="summary"><small>赛道阶段估计</small><strong id="task">等待定位</strong></div>
         <ol id="stages" aria-label="任务阶段"></ol>
         <div class="bay" aria-label="目标车库">
           <button data-bay="A">A 库</button><button data-bay="B">B 库</button>
@@ -40,36 +40,31 @@
       <div class="grid">
         <section class="panel main" id="main">
           <div class="head">
-            <h1>
-              <svg viewBox="0 0 24 24">
-                <path d="M21.6 9.3A10 10 0 1 1 14.7 2.4M17.7 11a5.8 5.8 0 1 1-4.6-4.7 M12 12l9-9" />
-                <circle cx="12" cy="12" r="1" /></svg
-              >激光扫描与定位
-            </h1>
-            <span id="renderer">RViz</span>
+            <h1>RViz <span id="frameName">实时地图</span></h1>
+            <span id="renderer" hidden></span>
             <div class="right">
-              <button id="view" title="切换 RViz 与网页扫描图">网页视图</button>
+              <button id="view" title="恢复俯视并定位到小车" disabled>
+                <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="2" /><path d="M12 1v4m0 14v4M1 12h4m14 0h4"/></svg>车辆居中
+              </button>
               <button id="expand" class="icon" title="全屏观察" aria-label="全屏观察">
                 <svg viewBox="0 0 24 24"><path d="M4 9V4H9M15 4H20V9M20 15V20H15M9 20H4V15" /></svg>
               </button>
             </div>
           </div>
           <div class="scene" id="scene">
-            <canvas id="scope" role="img" aria-label="实时激光扫描，车头朝上，距离环每格一米"></canvas>
+            <canvas id="scope" role="img" aria-label="原生 RViz 视口，共享桌面地图、车模与激光扫描"></canvas>
             <div class="hud">
               <span class="dot" id="scanStatus">等待扫描</span><span id="beam">—</span
-              ><span id="frameAge" title="屏幕上这帧扫描的年龄"></span>
+              ><span id="frameAge" title="RViz 最近接收的扫描帧龄"></span>
             </div>
-            <div class="front" id="front">▴ 前方</div>
             <div class="zoom">
-              <button id="plus" aria-label="放大扫描">＋</button
-              ><button id="center" aria-label="重置缩放">1×</button
-              ><button id="minus" aria-label="缩小扫描">−</button>
+              <button id="plus" aria-label="放大地图" disabled>＋</button>
+              <button id="minus" aria-label="缩小地图" disabled>−</button>
             </div>
-            <div id="empty" role="status">正在连接车辆…</div>
+            <div id="empty" role="status">正在启动 NVIDIA RViz…</div>
             <div class="legend">
-              <span>雷达点</span><span id="bodyLabel">车体示意</span
-              ><span id="wallLabel" hidden>地图障碍</span><b>每环 1 m</b>
+              <span id="pose">等待 TF</span>
+              <b>拖动平移 · 滚轮缩放</b>
             </div>
           </div>
           <div class="metrics">
@@ -85,7 +80,7 @@
             <div class="head">
               <h2>
                 <svg viewBox="0 0 24 24"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3ZM9 3v15m6-12v15" /></svg
-                >赛道位置
+                >期末赛道
               </h2>
               <span class="right" id="position">等待定位</span>
               <button id="mapExpand" class="icon" title="放大赛道图" aria-label="放大赛道图">

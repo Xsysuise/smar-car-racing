@@ -1,97 +1,36 @@
-"""One private, nested X display. The container never receives the login display or its cookie."""
+"""Native NVIDIA GLX only. Use the current user's local X socket, never xhost."""
 
 import os
+import re
+import socket
 from pathlib import Path
-import secrets
-import select
-import shutil
-import struct
-import subprocess
-import tempfile
 
 
-class Desktop:
-    def __init__(self, enabled):
-        self.enabled = enabled
-        self.proc = None
-        self.folder = None
-        self.message = ""
-
-    def running(self):
-        return self.proc is not None and self.proc.poll() is None
-
-    def start(self):
-        if not self.enabled:
-            return []
-        if not os.environ.get("DISPLAY") or not shutil.which("Xephyr"):
-            self.message = "没有可用桌面或 Xephyr，仅网页显示"
-            return []
-        self.folder = tempfile.TemporaryDirectory(prefix="scorpio-rviz-")
-        auth = Path(self.folder.name) / "auth"
-        # Xauthority FamilyWild: the isolated display has a different hostname in Docker.
-        auth.write_bytes(
-            b"\xff\xff"
-            + b"".join(
-                struct.pack(">H", len(x)) + x
-                for x in (b"", b"", b"MIT-MAGIC-COOKIE-1", secrets.token_bytes(16))
-            )
-        )
-        auth.chmod(0o600)
-        r, w = os.pipe()
-        try:
-            self.proc = subprocess.Popen(
-                [
-                    "Xephyr",
-                    "-displayfd",
-                    str(w),
-                    "-auth",
-                    str(auth),
-                    "-screen",
-                    "1120x720",
-                    "-resizeable",
-                    "-noreset",
-                    "-no-host-grab",
-                    "-nolisten",
-                    "tcp",
-                    "-title",
-                    "Scorpio | RViz - Live LaserScan",
-                ],
-                pass_fds=(w,),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            if not select.select([r], [], [], 4)[0]:
-                raise OSError("nested display startup timeout")
-            n = int(os.read(r, 16))
-            sock = f"/tmp/.X11-unix/X{n}"
-            if n == 98 or not Path(sock).is_socket() or not self.running():
-                raise OSError("nested display unavailable")
-            self.message = ""
-            return [
-                "-e",
-                f"RACE_DISPLAY=:{n}",
-                "-v",
-                f"{sock}:/tmp/race.socket:ro",
-                "-v",
-                f"{auth}:/tmp/race.auth:ro",
-            ]
-        except (ValueError, OSError):
-            self.message = "独立窗口启动失败，仅网页显示"
-            self.close()
-            return []
-        finally:
-            os.close(r)
-            os.close(w)
-
-    def close(self):
-        if self.running():
-            self.proc.terminate()
-            try:
-                self.proc.wait(2)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait()
-        if self.folder:
-            self.folder.cleanup()
-        self.proc = self.folder = None
+def graphics_args(visible):
+    display = os.environ.get("DISPLAY", "")
+    match = re.fullmatch(r":(\d+)(?:\.\d+)?", display)
+    authority = Path(os.environ.get("XAUTHORITY") or Path.home() / ".Xauthority")
+    if not match or not authority.is_file():
+        raise OSError("需要本机 X11 会话和 Xauthority")
+    sock = "/tmp/.X11-unix/X" + match.group(1)
+    if not Path(sock).is_socket():
+        raise OSError("找不到 X11 显示套接字")
+    args = [
+        "--gpus",
+        "device=0",
+        "-e",
+        "NVIDIA_DRIVER_CAPABILITIES=graphics,display,utility,compute",
+        "-e",
+        "DISPLAY=" + display,
+        "-e",
+        "XAUTHLOCALHOSTNAME=" + socket.gethostname(),
+        "-e",
+        "XAUTHORITY=/tmp/auth",
+        "-v",
+        f"{sock}:{sock}:ro",
+        "-v",
+        f"{authority}:/tmp/auth:ro",
+    ]
+    if visible:
+        args += ["-e", "RACE_WINDOW=1"]
+    return args

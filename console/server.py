@@ -163,6 +163,9 @@ def local_status():
         disk_free = disk_used = None
     procs, _ = run(["pgrep", "-af", "rviz"], timeout=1.0)
     rviz = sum(1 for x in procs.splitlines() if "rviz -d" in x)
+    gpu = LIVE.renderer.gpu if LIVE else ""
+    if gpu:
+        rviz += 1
     docker, _ = run(["docker", "ps", "--format", "{{.Names}} {{.Status}}"], timeout=2.0)
     return {
         "wifi_ssid": wifi,
@@ -172,7 +175,7 @@ def local_status():
         "load1": load[0], "load5": load[1], "load15": load[2],
         "mem_total_mb": total, "mem_avail_mb": avail,
         "disk_free_gb": disk_free, "disk_used_pct": disk_used,
-        "rviz_procs": rviz,
+        "rviz_procs": rviz, "rviz_gpu": gpu,
         "docker": [x for x in docker.splitlines() if x],
     }
 
@@ -433,8 +436,10 @@ def make_checks(car, local, ros, web, rates, exp):
             add("disk", "warn", "车端磁盘偏低", "只剩 %s GB。" % disk)
         if car.get("bag") == "recording":
             add("bag", "info", "车端简易 bag 正在录", "debug_records 录制中。")
-    if local.get("rviz_procs", 0) == 0:
-        add("rviz", "warn", "本机 RViz 未运行", "需要可视化时启动精简 RViz。", "rviz_start")
+    if local.get("rviz_gpu"):
+        add("rviz", "ok", "赛道 RViz 运行中", local["rviz_gpu"])
+    elif local.get("rviz_procs", 0) == 0:
+        add("rviz", "warn", "本机 RViz 未就绪", "请检查 NVIDIA、Docker 和本机 X11 会话。")
     else:
         add("rviz", "ok", "本机 RViz 运行中", "%s 个进程。" % local.get("rviz_procs"))
     if exp and exp.get("active"):
@@ -864,7 +869,7 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = parse_qs(parsed.query)
         if path == "/api/live/rviz.jpg":
-            picture = LIVE.renderer.jpeg(qs.get("id", [""])[0], LIVE.revision)
+            picture = LIVE.renderer.jpeg(qs.get("id", [""])[0], LIVE.profile)
             return self._send(200 if picture else 204, picture or b"", "image/jpeg")
         if path == "/api/telemetry":
             return self._json(EXCHANGE.status())

@@ -560,7 +560,8 @@ dialog p {
 }
 #notice {
   position: fixed;
-  bottom: 28px;
+  top: 8px;
+  pointer-events:none;
   left: 50%;
   transform: translateX(-50%);
   padding: 10px 16px;
@@ -964,12 +965,25 @@ dialog p {
 }
 
 #onboardBar:not([hidden]) {
-  display:flex;align-items:center;gap:14px;margin-top:10px;
+  display:flex;align-items:center;gap:14px;margin-bottom:10px;
   padding:7px 14px;font-size:13px;line-height:1.5;
 }
 #onboardMode {color:var(--mint);white-space:nowrap}
 #onboardMode.warn {color:var(--amber)}
-#onboardDetail {flex:1;overflow-wrap:anywhere}
+#onboardDetail {
+  flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  color:#bccedd;font-variant-numeric:tabular-nums;
+}
+#onboardBar .sensors {
+  display:flex;gap:12px;border-left:1px solid var(--border);padding-left:14px;
+  color:var(--mute);white-space:nowrap;font-size:12px;font-variant-numeric:tabular-nums;
+}
+#onboardBar .sensors span {cursor:help}
+#onboardBar .sensors .good {color:#a7e1d5 !important}
+@media (max-width:1120px) {
+  #onboardBar:not([hidden]) {gap:8px;padding:6px 10px}
+  #onboardBar .sensors {gap:8px;padding-left:8px}
+}
 #vehicleRelocate,#dwell {height:30px;white-space:nowrap}
 #dwellDialog label {display:flex;align-items:center;gap:16px;margin:13px 0}
 #dwellDialog input,#dwellDialog select {flex:1;accent-color:var(--mint)}
@@ -997,7 +1011,8 @@ body:has(#onboardBar:not([hidden])) .scene {min-height:clamp(300px,calc(100dvh -
 .operation > div:last-child {display:flex;gap:7px;}
 .operation > div:last-child button:first-child {flex:1}
 .operation button {font-weight:600;height:36px}
-#begin.launch {color:#241802; background:var(--amber); border-color:var(--amber)}
+#begin.launch:enabled {color:#241802; background:var(--amber); border-color:var(--amber)}
+#begin.interrupt {color:var(--red);background:#311f29;border-color:#733f49}
 #preflight {font-size:12px; height:23px; padding:0 9px; color:var(--blue)}
 #preflightDialog {width:410px;max-height:85vh;overflow:auto}
 #preflightDialog p {font-size:13px;margin:12px 0}

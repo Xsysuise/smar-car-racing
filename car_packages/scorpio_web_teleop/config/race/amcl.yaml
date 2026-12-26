@@ -17,12 +17,15 @@ initial_cov_yy: 0.01
 initial_cov_aa: 0.0225
 
 odom_model_type: diff-corrected
+# The same likelihood field as the Scorpio SLAM stack and local RViz matcher.
 laser_model_type: likelihood_field
 laser_max_beams: 90
-laser_min_range: 0.10
+laser_min_range: 0.15
 laser_max_range: 6.0
 laser_sigma_hit: 0.12
 laser_likelihood_max_dist: 1.0
+laser_z_hit: 0.5
+laser_z_rand: 0.5
 min_particles: 350
 max_particles: 1800
 kld_err: 0.03

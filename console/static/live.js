@@ -227,7 +227,9 @@
     $("match").title = m.running ? "本机 AMCL 匹配中，百分比为激光端点吻合率" :
       m.state === "done" ? "AMCL 已退出，百分比为结束时的吻合率。当前位置由里程计推算" : "";
     const countdown = m.running && m.remaining != null ? " · 剩余 " + m.remaining + " s" : "";
-    text("match", (labels[m.state] || "等待定位") + countdown + (m.quality != null ? " · " + m.quality + "%" : ""));
+    const local = state.autonomous && !live;
+    text("match", (local ? "本机预览 · " : "") + (local && m.state === "matched" ? "已匹配" : labels[m.state] || "等待定位")
+      + countdown + (m.quality != null ? " · " + m.quality + "%" : ""));
     $("match").className = ["matched","done"].includes(m.state) ? "good" :
       ["weak","pick","seeding","timeout","failed","interrupted"].includes(m.state) ? "warn" : "";
     const notes = {no_map:"尚无车端地图",no_pose:"请先在地图上指定位姿",occupied:"起点落在障碍物或未知区域，请重新指定"};
@@ -246,8 +248,9 @@
     $("relocate").disabled = locked || (!matching && (!seen || m.state === "pick" || (live && !state.sample?.grid)));
     $("relocate").classList.toggle("matching", !!matching);
     $("relocate").title = matching ? "结束本机 AMCL，保留当前地图和里程计观察" :
-      m.mode === "blank" ? "以当前位置为里程计原点" : "从当前位姿匹配一次，12 秒内未匹配会自动停止";
-    text("relocate", matching ? "停止定位" : m.mode === "blank" ? "里程归零" : "重定位");
+      m.mode === "blank" ? "以当前位置为里程计原点" :
+      "从当前位姿匹配一次，12 秒内未匹配会自动停止" + (state.autonomous ? "。仅用于本机观察，不改变车端定位" : "");
+    text("relocate", matching ? "停止本机定位" : m.mode === "blank" ? "里程归零" : state.autonomous ? "本机重定位" : "重定位");
     if (picking && $("pick").disabled) setPicking(false);
     for (const id of ["view", "plus", "minus"]) $(id).disabled = !seen;
   }
@@ -289,8 +292,9 @@
       leg = plan?.routes[state.bay]?.[state.task.active ? state.task.index : loc?.index];
     $("profile").value = state.profile;
     $("profile").disabled = state.mode !== "unknown" && (setupLocked() || state.armed);
-    const online = !!f && state.mode !== "unknown";
-    mark("status", online ? "实车在线" : f ? "等待 ROS" : "未连接", online ? "good" : "warn");
+    const online = state.autonomous ? vehicleFresh() : !!f;
+    mark("status", online ? "实车在线" : f?.service === "waiting" ? "等待 ROS" :
+      state.autonomous ? "等待车端" : "未连接", online ? "good" : "warn");
     text("speed", fmt(f?.v));
     text("turn", fmt(f?.w));
     text("hz", fmt(f?.hz, 1));
@@ -299,7 +303,8 @@
     const target = leg?.world, mapped = f?.mapped;
     text("distance", fmt(state.task.active ? (target && mapped ?
       Math.hypot(target[0] - mapped[0], target[1] - mapped[1]) : null) : loc?.distance));
-    text("task", state.mode === "unknown" ? "状态未知" : state.task.preparing ? "起点定位" : leg?.name || (loc?.pose ? loc.info : race ? "等待匹配" : different ? "未对齐赛道" : "等待赛道定位"));
+    text("task", state.mode === "unknown" ? "状态未知" : state.task.preparing ?
+      (vehicleReady() ? "起点已匹配" : "起点定位") : leg?.name || (loc?.pose ? loc.info : race ? "等待匹配" : different ? "未对齐赛道" : "等待赛道定位"));
     all("#stages li").forEach((li) => {
       li.classList.toggle("current", li.dataset.stage === leg?.stage);
       if (li.dataset.stage === leg?.stage) li.setAttribute("aria-current", "step");
@@ -393,10 +398,19 @@
     showPreflight();
     $("preflightDialog").showModal();
   };
+  function vehicleFresh() {
+    return state.vehicleOnline === true && !!state.sample && state.mode !== "unknown";
+  }
+  function vehicleReady() {
+    const loc = state.sample?.relocation;
+    return vehicleFresh() && loc?.purpose === "start" && loc.state === "READY";
+  }
+  function canIntervene() {
+    return state.autonomous && vehicleFresh() && state.canControl && !state.intervening && !transitioning;
+  }
   let dwellRun;
   function editableDwell() {
-    if (!state.autonomous || !state.canControl || state.mode !== "auto" ||
-        !state.task.id || state.intervening || transitioning) return [];
+    if (!canIntervene() || state.mode !== "auto" || !state.task.id) return [];
     return ["unload","park"].filter(leg => state.sample?.editable_dwell?.includes(leg)
       && Number.isInteger(state.task.dwell?.[leg]));
   }
@@ -437,28 +451,64 @@
     if (!editableDwell().includes(leg) || state.task.id !== dwellRun) return notify("该路段已锁定");
     return choose("change_dwell", {run_id:dwellRun,leg,seconds});
   };
+  const percent = value => Number.isFinite(value) ? fmt(value * 100, 0) + "%" : "—";
+  function sensorStatus(f) {
+    const fusion = f?.fusion;
+    const fused = fusion?.ready === true && fusion.continuity === true;
+    const issue = f?.scan_issue || fusion?.scan_issue;
+    const age = f?.amcl_age, known = Number.isFinite(age) && age >= 0 && age < 99;
+    flag("fusionState", fused ? "EKF 连续" : fusion ? "EKF 中断" : "EKF —",
+      fused ? "good" : fusion || f?.localization_issue ? "warn" : "");
+    $("fusionState").title = fused ? "轮速与 IMU 融合连续" :
+      f?.localization_issue || "未收到连续的轮速与 IMU 融合回执";
+    flag("amclState", "AMCL " + (known ? fmt(age,1) + " s" : "—"),
+      f?.localization_issue ? "warn" : known ? "good" : "");
+    $("amclState").title = [f?.localization_issue, "车端 AMCL 帧龄",
+      Number.isFinite(f?.match_score) && "激光吻合率 " + percent(f.match_score)].filter(Boolean).join(" · ");
+    flag("scanCoverage", "扫描覆盖 " + percent(fusion?.coverage), issue ? "warn" : "");
+    $("scanCoverage").title = [issue, "整圈有效角度占比", "相邻帧共同覆盖 " + percent(fusion?.overlap)]
+      .filter(Boolean).join(" · ");
+  }
   function onboardStatus() {
     syncDwell();
     $("onboardBar").hidden = !state.autonomous;
     if (!state.autonomous) return;
-    const f = state.sample, unknown = state.mode === "unknown", loc = f?.relocation;
-    const queued = state.intervening, auto = state.mode === "auto";
-    flag("onboardMode", unknown ? "车端状态未知" : "车端自主 · 自动任务断网续行", unknown ? "warn" : "");
-    const phase = {WAITING:"等待停稳",MATCHING:"匹配中",READY:"已匹配",FAILED:"失败"}[loc?.state];
-    const show = phase && !(auto && loc.purpose === "start");
-    const location = show && (loc.purpose === "current" ? "原地定位" : "起点定位") + phase;
-    const score = show && Number.isFinite(loc.score) && loc.state !== "FAILED" &&
-      "吻合率 " + fmt(loc.score * 100, 0) + "% · 连续 " + loc.matches + "/3 帧";
-    const feedback = [state.intervention || f?.intervention,location,show && loc.detail,score].filter(Boolean).join(" · ");
-    details("onboardDetail", unknown ? state.task.detail :
-      queued ? "等待车端回执" : feedback || "车端执行定位与发车预检，关闭页面不会取消自动任务");
-    $("vehicleRelocate").disabled = unknown || !state.canControl || queued || transitioning ||
-      ["WAITING","MATCHING"].includes(loc?.state) || (!auto && setupLocked()) || state.survey.state === "mapping";
+    const online = vehicleFresh(), f = online ? state.sample : null, loc = f?.relocation;
+    const t = state.task, queued = state.intervening, auto = state.mode === "auto";
+    const phase = {WAITING:"准备中",MATCHING:"匹配中",READY:"已匹配",FAILED:"失败"}[loc?.state];
+    const show = phase && state.mode === "manual" && !state.armed &&
+      (loc.purpose === "current" || t.preparing);
+    const locating = ["WAITING","MATCHING"].includes(loc?.state);
+    const waiting = state.sample?.service === "waiting";
+    const mode = !online ? (waiting ? "车端待命" : "车端状态未知") : state.mode === "stopping" ? "停车核验" :
+      state.mode === "unconfirmed" ? "需核实停车" : auto ? "车端自主" :
+      show ? (loc.purpose === "current" ? "原地定位" : "起点定位") + phase :
+      !state.canControl ? "车端只读" : state.armed ? "手动控制" : "手动待命";
+    const risk = f?.conflict_reason || f?.scan_issue || f?.localization_issue;
+    const total = plan?.routes[state.bay]?.length;
+    const progress = [state.bay + " 库", Number.isInteger(t.index) && total && "路段 " + (t.index + 1) + "/" + total,
+      Number.isFinite(t.elapsed) && Math.floor(t.elapsed) + " s", "断网续行"].filter(Boolean).join(" · ");
+    const location = show && [locating && risk || loc.detail, Number.isFinite(loc.score) && loc.state !== "FAILED" &&
+      "吻合率 " + percent(loc.score) + " · " + loc.matches + "/3 帧",
+      Number.isFinite(loc.remaining) && loc.state !== "FAILED" && "剩余 " + Math.ceil(loc.remaining) + " s"]
+      .filter(Boolean).join(" · ");
+    const feedback = state.intervention || f?.intervention;
+    const detail = !online ? (state.mode === "unknown" && t.detail || "等待车端回执，自动任务可能仍在运行") :
+      queued ? "等待车端回执" : location || feedback || (auto && progress) || risk ||
+      (state.armed ? "松键停车，空格解除接管" : "选择目标车库，在下方准备起点定位，确认自动驾驶后才发车");
+    flag("onboardMode", mode, !online || state.mode === "unconfirmed" || t.state === "SCAN_HOLD" ||
+      (show && loc.state === "FAILED") ? "warn" : "");
+    details("onboardDetail", detail);
+    $("onboardDetail").classList.toggle("warn", !online || detail === risk);
+    sensorStatus(f);
+    $("vehicleRelocate").disabled = !canIntervene() || locating || (auto ? !t.id : setupLocked()) ||
+      state.survey.state === "mapping";
     text("vehicleRelocate",auto ? "停车并原地重定位" : "车端原地重定位");
-    if (auto && state.canControl && !queued && state.task.id && f?.can_change_bay && !transitioning) {
+    if (auto) {
+      const allowed = canIntervene() && t.id && f?.can_change_bay;
       bays.forEach(b => {
-        b.disabled = b.dataset.bay === state.bay;
-        b.title = "分叉前可申请改库，以车端回执为准";
+        b.disabled = !allowed || b.dataset.bay === state.bay;
+        b.title = allowed ? "分叉前可申请改库，以车端回执为准" : "本轮当前不可改库";
       });
     }
   }
@@ -476,26 +526,31 @@
     }
     onboardStatus();
     text("phaseLabel",driving ? "任务执行阶段" : t.preparing ? "定位准备 · 手动" : "赛道阶段估计");
-    const label = {UNKNOWN:"状态未知",STARTING:"发车核验",IDLE:"待命",LOCALIZING:"起点定位",BLOCKED:"未放行",STOPPING:"停车核验",ABORTED:"已取消",
+    const ready = vehicleReady(), passed = Array.isArray(state.preflight) && state.preflight.length === 0;
+    const label = {UNKNOWN:"状态未知",STARTING:"发车核验",IDLE:"待命",LOCALIZING:ready ? (passed ? "待确认发车" : "未放行") : "起点定位",BLOCKED:"未放行",STOPPING:"停车核验",ABORTED:"已取消",
       SCAN_HOLD:"停车等待扫描",UNCONFIRMED:"核查停车",FAILED:"失败",FINISHED:"已完成"}[t.state] || "执行中";
-    flag("taskFlag",label,["UNKNOWN","SCAN_HOLD","UNCONFIRMED","BLOCKED","FAILED"].includes(t.state) ? "warn" : t.active ? "good" : "");
+    flag("taskFlag",label,["UNKNOWN","SCAN_HOLD","UNCONFIRMED","BLOCKED","FAILED"].includes(t.state) ||
+      (t.preparing && ready && !passed) ? "warn" : t.active ? "good" : "");
     const retry = retryLocalization();
     const loc = state.sample?.relocation;
-    const ready = loc?.purpose === "start" && loc.state === "READY";
     details("taskDetail",state.autonomous && t.preparing ?
-      (state.intervening ? "等待车端起点定位" : state.preflight?.join(" · ") || "车端预检通过，请核对起点和车头方向") :
+      (state.intervening ? "等待车端起点定位" : retry ? loc?.detail || t.detail : !ready ? "等待车端起点匹配，保持车辆静止" :
+      !passed ? state.preflight?.join(" · ") || "等待车端预检" : "车端预检通过，请核对起点和车头方向") :
       t.state==="LOCALIZING" ? (retry ? "定位已结束，请重新定位并核对起点" :
       state.map.state==="matched" ? "已匹配，请核对起点和车头方向" : "正在起点定位，可在 RViz 指定位姿") :
       t.detail || "先定位，保持手动。确认自动驾驶后执行 " + state.bay + " 库路线");
     text("begin",driving ? "停止任务" : retry ? "重新定位起点" : t.preparing ? "确认自动驾驶" : "准备起点定位");
-    $("begin").classList.toggle("launch", t.preparing && !retry);
+    $("begin").classList.toggle("launch", !!t.preparing && !retry && !driving);
+    $("begin").classList.toggle("interrupt", driving);
     $("begin").disabled = driving ? state.mode === "stopping" : mapping || setupLocked();
     if (state.autonomous && !driving) {
-      if (state.mode === "unknown") text("begin","等待车端");
+      if (!vehicleFresh()) text("begin","等待车端");
+      else if (!state.canControl) text("begin","仅观察");
       else if (t.preparing && !retry && !ready) text("begin","车端定位中");
-      $("begin").disabled ||= !state.canControl || state.intervening ||
-        (t.preparing && !retry && (!ready || !!state.preflight?.length));
+      else if (t.preparing && !retry && !passed) text("begin","等待预检通过");
+      $("begin").disabled ||= !canIntervene() || (t.preparing && !retry && (!ready || !passed));
     }
+    text("preflight",state.autonomous && t.preparing && state.preflight?.length ? "预检 " + state.preflight.length : "预检");
     $("preflight").disabled = preflightLocked();
     if ($("preflightDialog").open) {
       if ($("preflight").disabled) $("preflightDialog").close();
@@ -531,16 +586,21 @@
   }
   $("begin").onclick = async () => {
     setPicking(false);
-    const t = state.task, revision = state.revision;
+    const t = state.task, {revision,bay} = state;
     if (!t.active || retryLocalization()) {
       if (state.autonomous && !(await ask("准备车端起点定位",
         "仅当小车已停在期末起点且朝向正确时确认。此操作会解除手动接管并重设车端初始位姿。定位后仍需单独确认发车。", "确认在起点"))) return;
+      if (state.autonomous && (!focused() || !canIntervene() || state.revision !== revision ||
+          state.task.preparing !== t.preparing || $("begin").disabled))
+        return notify("状态已变化，请重新确认起点");
       return choose(t.active ? "task_reset" : "task_start", {revision});
     }
     if (!t.preparing) return $("stop").click();
     if (await ask("确认开启期末自动驾驶", "目标为 "+state.bay+" 库。请核对起点和车头方向，确认已停稳、赛道已清空且已取得控制权。检查通过后，状态机将接管并立即发车。" +
       (state.autonomous ? "断网或关闭页面后车端仍会继续执行，需明确停止任务才会取消。" : ""),"确认自动驾驶")) {
-      if (!focused() || setupLocked() || state.revision !== revision || !state.task.preparing)
+      if (!focused() || setupLocked() || state.revision !== revision || !state.task.preparing || bay !== state.bay ||
+          (state.autonomous && (!canIntervene() || !vehicleReady() || !Array.isArray(state.preflight) ||
+           state.preflight.length || retryLocalization())))
         return notify("状态已变化，请重新核对发车条件");
       await choose("task_launch",{confirm:true,revision});
     }
@@ -593,15 +653,21 @@
     const bay = b.dataset.bay;
     if (!state.autonomous || state.mode !== "auto") return choose("bay", {bay});
     const {revision,task} = state;
-    if (await ask("更改本轮目标车库", "请求车端改为 " + bay + " 库。越过分叉点后车端将拒绝改库。", "申请改库"))
+    if (await ask("更改本轮目标车库", "请求车端改为 " + bay + " 库。越过分叉点后车端将拒绝改库。", "申请改库")) {
+      if (b.disabled || !focused() || !canIntervene() || state.task.id !== task.id || state.mode !== "auto")
+        return notify("车端任务已变化，本次改库未发送");
       return choose("change_bay", {bay, run_id:task.id, revision});
+    }
   }));
   $("vehicleRelocate").onclick = async () => {
     const {revision,task,mode} = state;
     const description = (mode === "auto" ? "车端将中断本轮任务，确认停稳后再定位。" : "请先停稳，操作将解除手动接管。") +
       "使用车端当前位置重新匹配，不会重置到起点或自动发车。";
-    if (await ask("确认车端原地重定位", description, "确认原地定位"))
+    if (await ask("确认车端原地重定位", description, "确认原地定位")) {
+      if ($("vehicleRelocate").disabled || !focused() || !canIntervene() || state.task.id !== task.id || state.mode !== mode)
+        return notify("车端任务已变化，重定位未发送");
       return choose("vehicle_relocate", {confirm:true, run_id:mode === "auto" ? task.id : null, revision});
+    }
   };
   $("align").onclick = async () => {
     if (state.location?.source === "DR") return choose("clear");
@@ -636,9 +702,9 @@
       unconfirmed ? "待核实停车" : "手动待命";
     mark("authority", status, connected ? "good" : waiting || unconfirmed || other ? "warn" : "");
     flag("driveFlag", status, connected ? "good" : "");
-    $("arm").disabled = unknown || (state.autonomous && !state.canControl) || !!state.intervening || waiting || !!pendingClaim || transitioning || other ||
+    $("arm").disabled = unknown || (state.autonomous && (!state.canControl || !vehicleFresh())) || !!state.intervening || waiting || !!pendingClaim || transitioning || other ||
       (!token && !auto && (!state.sample || (!!state.blocked && !unconfirmed)));
-    $("stop").disabled = !(state.autonomous && !unknown) && !pendingClaim && !state.armed && !token && !state.task.active && !transitioning;
+    $("stop").disabled = !state.autonomous && !pendingClaim && !state.armed && !token && !state.task.active && !transitioning;
     text("arm", waiting ? "等待停车" : auto ? "停止任务，切回手动" : pendingClaim ? "正在交接" :
       token ? "解除手动接管" : unconfirmed ? "核实停车并接管" : "确认手动接管");
     text("route", state.profile === "shared" ? "共享遥控 · " + (token ? "已确认交接" : "需确认交接") : "本组遥控 · 独立 ROS");
@@ -812,7 +878,7 @@
   }
   function keyboard(e) {
     if (e.code === "Space" && (state?.armed || state?.task.active || token || pendingClaim || transitioning ||
-      (state?.autonomous && state.mode !== "unknown" && !$("dialog").open))) {
+      (state?.autonomous && !$("dialog").open))) {
       e.preventDefault();
       if (!e.repeat && e.type === "keydown") $("stop").click();
       return;
@@ -978,6 +1044,7 @@
   function unavailable() {
     drop();
     if (!state) return text("empty", "本机服务未连接，重试中");
+    if (state.autonomous && $("dialog").open) $("dialog").close();
     const elapsed = (performance.now() - latest) / 1000;
     latest = performance.now();
     state = {
@@ -990,7 +1057,7 @@
       location: null,
       message: "本机服务未连接",
       ...(state.autonomous ? {
-        mode:"unknown", task:{state:"UNKNOWN", detail:"本机服务失联，自动任务可能仍在运行，请现场核实"},
+        mode:"unknown", vehicleOnline:false, task:{state:"UNKNOWN", detail:"本机服务失联，自动任务可能仍在运行，请现场核实"},
       } : {}),
       preflight:null,
       armed: false,
@@ -1009,6 +1076,9 @@
           if (reply.frame < state?.frame || reply.revision !== state?.revision) {
             imageId = null;
           }
+          if (reply.autonomous && !reply.vehicleOnline && $("dialog").open) $("dialog").close();
+          if (reply.autonomous && reply.vehicleOnline && reply.mode === "auto" &&
+              (state?.mode === "unknown" || !state)) notify("已同步车端正在执行的任务，未重复发车");
           state = reply;
           latest = started;
           if (owner && owner === watchedOwner && !reply.autoOwned) owner = undefined;

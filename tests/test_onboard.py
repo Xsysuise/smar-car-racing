@@ -96,6 +96,21 @@ class Onboard(TestCase):
             self.assertFalse(self.run.busy)
             self.run.factory.assert_not_called()
 
+    def test_relocation_targets_the_confirmed_run_only(self):
+        cmd = dict(IDLE, relocate="current")
+        now = time.monotonic()
+        with patch.object(self.station, "loop") as loop:
+            loop.run.busy, loop.run.key, loop.run.unconfirmed = True, "new", False
+            loop.exchange.return_value = observations()
+            for stale in (cmd, dict(cmd, run_id=None), dict(cmd, run_id="old")):
+                result = self.station.exchange(1, stale, now, now)
+                self.assertIn("任务已变化", result["intervention"])
+                loop.exchange.assert_called_with(IDLE)
+                self.location.begin.assert_not_called()
+            self.station.exchange(1, dict(cmd, run_id="new"), now, now)
+            loop.exchange.assert_called_with(STOP, now)
+            self.location.begin.assert_called_once_with("current")
+
     def test_location_three_distinct_scans_and_finite_confirmation(self):
         data = observations()
         data.update(amcl_age=0, localization_issue="")
@@ -109,6 +124,8 @@ class Onboard(TestCase):
         loc = Relocation(reader, amcl, matcher, lambda: clock[0])
         loc.deadline = 12
         loc.result = dict(state="WAITING", purpose="start")
+        self.assertEqual(loc.status()["remaining"], 12)
+        self.assertNotIn("remaining", loc.result)
         amcl.seed.side_effect = lambda pose, commit: commit(lambda: 0.25)
 
         def wait(dt):
@@ -122,6 +139,7 @@ class Onboard(TestCase):
 
         def check_ready(dt):
             if loc.result["state"] == "READY":
+                self.assertEqual(loc.status()["remaining"], 15)
                 self.assertFalse(loc.launch_issue(data))
                 self.assertEqual(loc.result["matches"], 3)
                 clock[0] += 16
@@ -131,6 +149,7 @@ class Onboard(TestCase):
         with patch("telemetry.relocalize.time.sleep", check_ready):
             loc._match(0, "start")
         self.assertEqual(loc.status()["state"], "FAILED")
+        self.assertNotIn("remaining", loc.status())
         self.assertEqual(amcl.update.call_count, 3)
         self.assertTrue(loc.launch_issue(data))
 

@@ -110,7 +110,7 @@ class Live:
             return "未配置实车接管地址"
         if not f or now - self.received > 0.28:
             return "等待车端实时回执"
-        if self.onboard and f.get("service") == "waiting":
+        if self.onboard and not self.vehicle_online(now):
             return f.get("conflict_reason") or "等待本组 ROS 11321"
         if not f.get("bridge"):
             return f.get("conflict_reason") or (
@@ -140,11 +140,13 @@ class Live:
     def vehicle_online(self, now):
         return bool(
             self.onboard and self.frame and self.frame.get("autonomous") is True
-            and self.frame.get("service") != "waiting" and now - self.received <= 0.28
+            and self.frame.get("service") == "ready" and self.frame.get("route") == "team"
+            and 0 <= now - self.received <= 0.28
         )
 
     def queue(self, now, **command):
         self.pending = dict(manual=False, key="", **command)
+        self.feedback = ""
         self.queued = now
         self.watched = now
         self.revision += 1
@@ -216,6 +218,10 @@ class Live:
                 raise ValueError("请等待里程计连续确认停车")
             self.ack_stop = self.frame.get("unconfirmed")
             self.task = Task()
+        if self.onboard and self.task.preparing:
+            # The car invalidates its start fix as soon as manual takes over.
+            self.task.stop()
+            self.revision += 1
         self.token = secrets.token_urlsafe(24)
         self.until = now + 15
         return {"token": self.token, "frame": self.count}
@@ -226,6 +232,8 @@ class Live:
             raise ValueError("需启用本组控制并等待车端上线")
         if self.pending or self.awaiting or self.task.mode in ("stopping", "unconfirmed"):
             raise ValueError("请先等待车端回执或核实停车")
+        if self.frame.get("conflict") or self.frame.get("unconfirmed"):
+            raise ValueError(self.frame.get("conflict_reason") or "车端控制权或停车状态未确认")
         if self.survey["state"] == "mapping":
             raise ValueError("请先结束建图")
         if p.get("token") != self.token:
@@ -260,13 +268,13 @@ class Live:
                 raise ValueError("停留时间须为 2 至 10 秒的整数")
             self.queue(now, change_dwell=dict(leg=leg, seconds=seconds), run_id=self.task.key)
         else:
-            if p.get("confirm") is not True or p.get("run_id") != self.task.key:
+            if p.get("confirm") is not True or "run_id" not in p or p["run_id"] != self.task.key:
                 raise ValueError("请重新确认当前任务及原地重定位")
             if not self.task.key and not stopped(self.frame):
                 raise ValueError("请先停稳")
             self.task.stop()
             self.release()
-            self.queue(now, relocate="current")
+            self.queue(now, relocate="current", run_id=p["run_id"])
         return self.state()
 
     def command(self, p):
@@ -529,7 +537,7 @@ class Live:
                 image = pic.seq
                 active_map.update({"state": "live", **(pic.meta or {})})
             resident = self.onboard or (self.profile == "team" and self.frame is None)
-            unknown = resident and (not f or f.get("service") == "waiting")
+            unknown = resident and (not f or f.get("service") != "ready" or f.get("route") != "team")
             task = dict(
                 self.task.status,
                 active=self.task.active,
@@ -543,6 +551,7 @@ class Live:
             return dict(
                 profile=self.profile,
                 autonomous=resident,
+                vehicleOnline=self.vehicle_online(now),
                 intervention=self.feedback if now < self.feedback_until else "",
                 canControl=self.manual,
                 intervening=bool(self.pending or self.awaiting),
@@ -561,7 +570,11 @@ class Live:
                     f,
                     connected=self.connected,
                     scan=scan,
-                    scan_age=round(f["scan_age"] + lag, 3),
+                    **{
+                        field: round(f[field] + lag, 3)
+                        for field in ("scan_age", "pose_age", "amcl_age", "odom_age", "costmap_age")
+                        if type(f.get(field)) in (int, float)
+                    },
                 )
                 if f
                 else None,
@@ -582,6 +595,15 @@ class Live:
     def accept(self, f, now, *, current_session=True):
         self.error = ""
         self.count += 1
+        if self.onboard and self.task.preparing:
+            old = (self.frame or {}).get("relocation") or {}
+            new = f.get("relocation") or {}
+            if old.get("state") == "READY" and (
+                now - self.received > 0.28 or new.get("state") != "READY"
+                or new.get("purpose") != old.get("purpose")
+            ):
+                # Do not let a confirmation dialog survive a lost start fix.
+                self.revision += 1
         if now - self.received > 0.28:
             self.release()
             self.still_since = None
@@ -609,21 +631,30 @@ class Live:
             # If a different operator launched while our request was in flight,
             # discard unsent relocations/launches rather than replacing their run.
             incoming = f.get("mission") or {}
-            if (
-                self.pending and not self.pending.get("interrupt")
-                and incoming.get("id") and incoming.get("id") != self.task.key
-                and incoming.get("state") not in TERMINAL
-            ):
-                self.pending = None
+            if self.pending and not self.pending.get("interrupt"):
+                running = incoming.get("id") if incoming.get("state") not in TERMINAL else None
+                if (
+                    not self.vehicle_online(now) or f.get("conflict") or f.get("unconfirmed")
+                    or (running and running != self.task.key)
+                    or (self.task.key and not self.pending.get("mission") and not running)
+                ):
+                    self.pending = None
+                    self.feedback = "车端任务或控制权已变化，未发送请求"
+                    self.feedback_until = now + 5
+                    self.revision += 1
             # An older idle poll may return after an operator has queued a command.
-            if not self.pending and not awaiting_review and f.get("service") != "waiting":
-                self.task.accept_onboard(f)
+            if not self.pending and not awaiting_review and self.vehicle_online(now):
+                previous = (self.task.key, self.task.preparing)
+                self.task.accept_onboard(f, manual=bool(self.token))
+                if previous != (self.task.key, self.task.preparing):
+                    # Invalidate open confirmation dialogs from another round.
+                    self.revision += 1
                 if self.task.key:
                     self.release()
                 bay = incoming.get("bay")
                 if self.task.key or incoming.get("id") != self.last_run:
                     self.last_run = incoming.get("id")
-                    if bay in ("A", "B") and bay != self.observer.bay:
+                    if not self.task.preparing and bay in ("A", "B") and bay != self.observer.bay:
                         self.observer.select_bay(bay)
         else:
             self.task.accept(f)

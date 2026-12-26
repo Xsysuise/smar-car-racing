@@ -12,6 +12,9 @@ Optional --g6-mask FILE.raw reuses only observed angular availability, cycling
 in acquisition order. All ranges, timestamps and odometry stay synthetic.
 A private AMCL sees even rejected masks for diagnosis. These experimental
 observations must never be sent to the vehicle or used to permit navigation.
+
+--rviz runs the actual short-lived desktop matcher on a stationary robot
+instead. Its direct /scan is private even when the angular mask has gaps.
 """
 
 import argparse
@@ -22,6 +25,7 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 from types import SimpleNamespace
 
@@ -284,19 +288,82 @@ def error(truth, estimate):
             round(abs(lateral) * 100, 2)]
 
 
+def preview_trials(masks, repeats):
+    """Exercise the RViz wrapper including seed, timestamp pairing, TF and exit."""
+    sys.path.insert(0, "/repo/rviz")
+    from localization import Localization, inverse
+    from console.maps import selection
+
+    world = World()
+    clock = rospy.Publisher("/clock", Clock, queue_size=1, latch=True)
+    scans = rospy.Publisher("/scan", LaserScan, queue_size=2)
+    mount = tf2_ros.StaticTransformBroadcaster()
+    odom = tf2_ros.TransformBroadcaster()
+    view = Localization(rospy.Publisher("/offline/display", OccupancyGrid, queue_size=1))
+    stamp = rospy.Time(100)
+    clock.publish(Clock(stamp))
+    wait(lambda: rospy.Time.now() >= stamp, "simulated time")
+    mount.sendTransform(tf("base_footprint", "laser_frame", stamp, MOUNT, 0, 0))
+    truth = course.START
+    failed = False
+    for i in range(repeats):
+        cfg = selection({"mode": "race"})
+        sign = 1 if i % 2 == 0 else -1
+        cfg.update(id=i+1, seed=[truth.x + sign*0.06, truth.y - sign*0.04, truth.yaw + sign*0.05])
+        rng = np.random.RandomState(1500 + i)
+        view.load(cfg)
+        n = 0
+        while view.matcher.running and not rospy.is_shutdown():
+            stamp += rospy.Duration(0.1)
+            clock.publish(Clock(stamp))
+            odom.sendTransform([tf("odom", "base_footprint", stamp + rospy.Duration(dt), 0, 0, 0)
+                                for dt in (0, 0.02)])
+            scan = LaserScan()
+            scan.header.frame_id, scan.header.stamp = "laser_frame", stamp
+            scan.angle_min, scan.angle_max, scan.angle_increment = -math.pi, math.pi, STEP
+            scan.range_min, scan.range_max = 0.1, 6.0
+            scan.scan_time = 0.1
+            scan.time_increment = 0.0 if masks is not None else 0.1 / (BEAMS - 1)
+            ranges = world.ranges(truth) + rng.normal(0, 0.008, BEAMS)
+            ranges[rng.rand(BEAMS) < 0.03] = np.inf
+            if masks is not None:
+                ranges[~masks[(i*17 + n) % len(masks)]] = np.inf
+            scan.ranges = ranges.tolist()
+            scans.publish(scan)
+            n += 1
+            time.sleep(0.1)
+        with view.lock:
+            ok = view.verified and view.matcher.state == "done"
+            failed |= not ok
+            # The simulated base is stationary at odom origin. The next UI
+            # refresh may not yet have projected the final odom offset.
+            print(json.dumps(dict(trial=i+1, mode="rviz", state=view.matcher.state, frames=n,
+                                  masked=masks is not None, score=view.quality,
+                                  error=error(truth, inverse(view.offset)) if ok else None,
+                                  autonomous_allowed=False)))
+    if failed:
+        raise SystemExit("RViz did not verify every synthetic start")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--g6-mask", type=Path,
                         help="Offline diagnostic only. Replay observed return masks on synthetic ranges.")
-    parser.add_argument("--candidate", action="store_true",
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--rviz", action="store_true", help="Stationary private desktop matcher")
+    profile.add_argument("--candidate", action="store_true",
                         help="Compare a narrower hit model with more particles, offline only")
     args = parser.parse_args()
+    if args.repeats < 1:
+        parser.error("--repeats must be positive")
     if (os.getenv("ROS_MASTER_URI") != "http://127.0.0.1:11347"
             or os.getenv("ROS_HOSTNAME") != "127.0.0.1" or set(os.listdir("/sys/class/net")) != {"lo"}
             or not Path("/.dockerenv").exists() or not rospy.get_param("/use_sim_time")):
         raise SystemExit("Use the private offline_amcl.sh container")
     rospy.init_node("offline_amcl", disable_rosout=True)
+    if args.rviz:
+        return preview_trials(g6_masks(args.g6_mask) if args.g6_mask else None, args.repeats)
     params = yaml.safe_load(PARAMS.read_text())
     if args.candidate:
         params.update(laser_sigma_hit=0.065, laser_max_beams=120, min_particles=700)

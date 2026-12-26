@@ -173,7 +173,10 @@ class Relocation:
 
     def status(self):
         with self.lock:
-            if self.result["state"] in ("WAITING", "MATCHING", "READY") and self.clock() >= self.deadline:
+            if self.result["state"] in ("WAITING", "MATCHING", "READY"):
+                left = self.deadline - self.clock()
+                if left > 0:
+                    return dict(self.result, remaining=math.ceil(left))
                 self.cancel("定位超时或已过期，请重新定位")
             return self.result.copy()
 

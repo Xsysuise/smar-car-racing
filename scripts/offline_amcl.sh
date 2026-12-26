@@ -28,6 +28,8 @@ docker run --rm --pull=never --network none --read-only --cap-drop ALL \
     --mount "type=bind,src=$root/fusion,dst=/repo/fusion,readonly" \
     --mount "type=bind,src=$root/competition,dst=/repo/competition,readonly" \
     --mount "type=bind,src=$root/telemetry,dst=/repo/telemetry,readonly" \
+    --mount "type=bind,src=$root/console/maps.py,dst=/repo/console/maps.py,readonly" \
+    --mount "type=bind,src=$root/console/rviz,dst=/repo/rviz,readonly" \
     --mount "type=bind,src=$root/scripts/offline_amcl.py,dst=/repo/offline_amcl.py,readonly" \
     --mount "type=bind,src=$root/car_packages/scorpio_web_teleop/config/race/amcl.yaml,dst=/repo/amcl.yaml,readonly" \
     "${mounts[@]}" \

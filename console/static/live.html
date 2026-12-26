@@ -38,8 +38,13 @@
         </div>
       </section>
       <section id="onboardBar" class="panel" hidden aria-label="车端自主控制">
-        <strong id="onboardMode">车端自主</strong>
+        <strong id="onboardMode">等待车端</strong>
         <span id="onboardDetail" role="status"></span>
+        <div class="sensors" aria-label="车端定位与扫描">
+          <span id="fusionState">EKF —</span>
+          <span id="amclState">AMCL —</span>
+          <span id="scanCoverage">扫描覆盖 —</span>
+        </div>
         <button id="dwell" hidden disabled>调整停留</button>
         <button id="vehicleRelocate" disabled>原地重定位</button>
       </section>
@@ -63,7 +68,7 @@
             <button id="pick" aria-pressed="false" title="拖出小车位置与朝向" disabled>
               <svg viewBox="0 0 24 24"><path d="M3 21 9 4l3 8 9 3z" /></svg>指定位姿
             </button>
-            <button id="resetStart" hidden title="把本机定位初值重置到期末起点">重置起点</button>
+            <button id="resetStart" hidden title="把本机定位初值重置到期末起点">本机起点</button>
             <span id="renderer" hidden></span>
             <div class="right">
               <button id="view" title="恢复俯视并定位到小车" disabled>

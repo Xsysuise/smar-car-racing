@@ -50,6 +50,10 @@ def operation(cmd):
             return "interrupt"
         if fields == {"relocate"} and (cmd["relocate"] is True or cmd["relocate"] == "current"):
             return "relocate"
+        if fields == {"relocate", "run_id"} and cmd["relocate"] == "current":
+            uid = cmd["run_id"]
+            if uid is None or (isinstance(uid, str) and uid.isascii() and uid.isalnum() and len(uid) <= 64):
+                return "relocate"
         if fields == {"change_bay", "run_id"} and cmd["change_bay"] in ("A", "B"):
             return "change_bay"
         if fields == {"change_dwell", "run_id"}:
@@ -179,6 +183,10 @@ class Station:
             if op == "relocate":
                 if cmd["relocate"] is True and run.busy:
                     return self.frame(self.loop.exchange(IDLE), "拒绝运行中重置起点，请先停车")
+                # A delayed request from another tab must never stop a newer run.
+                # Legacy clients without a run id may only relocate while idle.
+                if cmd.get("run_id") != (run.key if run.busy else None):
+                    return self.frame(self.loop.exchange(IDLE), "任务已变化，请重新确认原地重定位")
                 f = self.loop.exchange(STOP, received)
                 if run.unconfirmed:
                     return self.frame(f, "拒绝定位，请现场核查停车")

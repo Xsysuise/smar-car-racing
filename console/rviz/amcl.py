@@ -7,6 +7,30 @@ import threading
 import time
 
 
+# Original Scorpio SLAM nav_nodes.launch observation and particle models.
+# The local matcher has a prior and must be able to converge while stopped.
+# Keep its per-scan updates, time limit and private transform tree.
+SLAM_PARAMS = {
+    "odom_model_type": "diff",
+    "transform_tolerance": 0.8,
+    "laser_model_type": "likelihood_field",
+    "laser_min_range": 0.15,
+    "laser_max_range": 6.0,
+    "laser_max_beams": 90,
+    "laser_sigma_hit": 0.12,
+    "laser_likelihood_max_dist": 1.0,
+    "laser_z_hit": 0.5,
+    "laser_z_rand": 0.5,
+    "min_particles": 500,
+    "max_particles": 3000,
+    "kld_err": 0.05,
+    "kld_z": 0.99,
+    "resample_interval": 1,
+    "recovery_alpha_slow": 0.001,
+    "recovery_alpha_fast": 0.1,
+}
+
+
 class Matcher:
     def __init__(self, clock=time.monotonic, launch=subprocess.Popen):
         self.clock = clock
@@ -39,12 +63,9 @@ class Matcher:
                     "_global_frame_id:=local_map",
                     "_odom_frame_id:=odom",
                     "_base_frame_id:=base_footprint",
-                    "_min_particles:=250",
-                    "_max_particles:=1600",
-                    "_resample_interval:=1",
+                    *(f"_{key}:={value}" for key, value in SLAM_PARAMS.items()),
                     "_update_min_d:=-1.0",
                     "_update_min_a:=-1.0",
-                    "_laser_max_beams:=100",
                     "_save_pose_rate:=-1.0",
                     "map:=/race/amcl_map",
                     "initialpose:=/race/seed",

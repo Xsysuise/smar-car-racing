@@ -114,7 +114,13 @@ class Live(TestCase):
         self.assertIn("中断", frame["localization_issue"])
         self.assertEqual(frame["scan_issue"], "缺角")
         self.assertTrue(manual_ready(frame))
+        msg.data = json.dumps(dict(state, ready=False, continuity=True, coverage=0.3667))
+        r.fusion_status(msg)
+        r.check_fusion(frame, time.monotonic(), 2.1)
+        self.assertEqual(frame["fusion"]["coverage"], 0.3667)
+        self.assertIn("不可用", frame["localization_issue"])
         msg._connection_header["callerid"] = "/other"
         r.fusion_status(msg)
         r.check_fusion(frame, time.monotonic(), 2.1)
+        self.assertNotIn("fusion", frame)
         self.assertIn("不可用", frame["localization_issue"])

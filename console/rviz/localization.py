@@ -5,6 +5,7 @@ Only accept a correction when actual laser endpoints also fit occupied cells.
 """
 
 import base64
+from collections import deque
 import json
 import threading
 import time
@@ -13,7 +14,7 @@ from math import atan2, cos, hypot, sin
 import numpy as np
 import rospy
 import tf2_ros
-from amcl import Matcher
+from amcl import SLAM_PARAMS, Matcher
 from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
 from nav_msgs.msg import OccupancyGrid
 from scipy.ndimage import distance_transform_edt
@@ -74,7 +75,8 @@ class Localization:
         self.task = False
         self.verified = False
         self.command = 0
-        self.live = self.grid = self.offset = self.seed = self.scan = self.pose = None
+        self.live = self.grid = self.offset = self.seed = self.pose = None
+        self.scans = deque(maxlen=16)
         self.epoch = self.count = self.attempt = 0
         self.mode = "live"
         self.note = ""
@@ -111,7 +113,8 @@ class Localization:
             time.sleep(0.09)
 
     def on_scan(self, msg):
-        self.scan = msg
+        with self.lock:
+            self.scans.append(msg)
 
     def on_map(self, raw):
         with self.lock:
@@ -313,8 +316,8 @@ class Localization:
         r = np.asarray(scan.ranges)
         indices = np.flatnonzero(
             np.isfinite(r)
-            & (r > max(scan.range_min, 0.08))
-            & (r < min(scan.range_max, 8.0))
+            & (r > max(scan.range_min, SLAM_PARAMS["laser_min_range"]))
+            & (r < min(scan.range_max, SLAM_PARAMS["laser_max_range"]))
         )
         if len(indices) < 40:
             return None
@@ -335,7 +338,9 @@ class Localization:
 
     def on_estimate(self, msg):
         with self.lock:
-            scan = self.scan
+            # AMCL stamps /amcl_pose with the observation time. A newer scan
+            # may already have arrived by the time the particle filter returns.
+            scan = next((s for s in reversed(self.scans) if s.header.stamp == msg.header.stamp), None)
             sample_age = (rospy.Time.now() - msg.header.stamp).to_sec()
             if (
                 not self.matcher.running
@@ -346,7 +351,6 @@ class Localization:
                 != "/race_amcl_" + str(self.attempt)
                 or not scan
                 or msg.header.stamp <= self.started
-                or abs((msg.header.stamp - scan.header.stamp).to_sec()) > 0.25
                 or not 0 <= sample_age < 1.2
             ):
                 return
@@ -371,7 +375,7 @@ class Localization:
                 or not self.free(estimate)
                 or hypot(*delta[:2]) > 0.55
                 or abs(delta[2]) > 0.55
-                or max(cov[0], cov[7], cov[35]) > 0.12
+                or not all(0 <= cov[i] <= 0.12 for i in (0, 7, 35))
             ):
                 self.count = 0
                 return

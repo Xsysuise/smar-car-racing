@@ -157,13 +157,17 @@ class Reader:
 
     def check_fusion(self, frame, now, wall):
         recent = self.fusion
+        frame.pop("fusion", None)
         if (not recent or not 0 <= now - recent[0] <= 0.5
-                or not 0 <= wall - recent[1]["stamp"] <= 0.5 or recent[1].get("ready") is not True):
+                or not 0 <= wall - recent[1]["stamp"] <= 0.5):
             frame["localization_issue"] = "轮速与 IMU 融合状态不可用"
             return
         state = recent[1]
+        # The operator can inspect live scan coverage while EKF initializes.
         frame["fusion"] = state
-        if state.get("continuity") is not True:
+        if state.get("ready") is not True:
+            frame["localization_issue"] = "轮速与 IMU 融合状态不可用"
+        elif state.get("continuity") is not True:
             frame["localization_issue"] = "轮速或 IMU 曾中断，需停稳后重建里程计并重新定位"
         if state["scan_issue"] and not frame["scan_issue"]:
             frame["scan_issue"] = state["scan_issue"]

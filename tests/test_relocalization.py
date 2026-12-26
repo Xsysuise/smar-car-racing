@@ -12,7 +12,7 @@ from competition import course
 from console.live import Live
 from console.maps import START_POSE
 from console.renderer import Picture
-from console.rviz.amcl import Matcher
+from console.rviz.amcl import Matcher, SLAM_PARAMS
 from telemetry.navigation import GRID
 
 
@@ -23,6 +23,23 @@ class MatcherTests(TestCase):
         self.child = self.launch.return_value
         self.child.poll.return_value = None
         self.m = Matcher(lambda: self.now, self.launch)
+
+    def test_shared_slam_laser_model_private_observer(self):
+        from pathlib import Path
+        import yaml
+        root = Path(__file__).resolve().parents[1]
+        cfg = yaml.safe_load((root / "car_packages/scorpio_web_teleop/config/race/amcl.yaml").read_text())
+        self.m.start(1, False)
+        args = self.launch.call_args[0][0]
+        for key, value in SLAM_PARAMS.items():
+            self.assertIn(f"_{key}:={value}", args)
+            if key.startswith("laser_"):
+                self.assertEqual(cfg[key], value)
+        self.assertIn("_tf_broadcast:=false", args)
+        self.assertIn("_global_frame_id:=local_map", args)
+        self.assertIn("initialpose:=/race/seed", args)
+        self.assertEqual(cfg["global_frame_id"], "map")
+        self.assertTrue(cfg["tf_broadcast"])
 
     def test_once_and_stale_update(self):
         self.assertFalse(self.m.status()["running"])

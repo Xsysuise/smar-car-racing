@@ -38,7 +38,7 @@ class Task:
         self.status = dict(state="LOCALIZING", detail="检查起点位置与车头方向")
 
     def issues(self, live, now, purpose):
-        if live.onboard:
+        if live.onboard or (live.profile == "team" and live.frame is None):
             # The car owns localization and the final safety checks. No host
             # map, RViz process or local AMCL job is required for dispatch.
             f = live.frame or {}
@@ -46,11 +46,17 @@ class Task:
                 return ["未配置实车控制地址"]
             if not f or now - live.received > 0.25:
                 return ["等待车端实时回执"]
-            if f.get("service") == "waiting":
+            if not live.vehicle_online(now):
                 return [f.get("conflict_reason") or "等待车端 ROS 11321"]
-            errors = list(f["preflight"]) if isinstance(f.get("preflight"), list) else blockers(f)
+            if not isinstance(f.get("preflight"), list):
+                return ["等待车端完整预检结果"]
+            errors = list(f["preflight"])
+            # A second connection can receive the last good preflight with a
+            # fresh conflict flag while the manual owner still holds the car.
+            if f.get("conflict") or f.get("unconfirmed"):
+                errors.insert(0, f.get("conflict_reason") or "车端控制权或停车状态未确认")
             loc = f.get("relocation") or {}
-            if live.pending or loc.get("purpose") != "start" or loc.get("state") != "READY":
+            if live.pending or live.awaiting or loc.get("purpose") != "start" or loc.get("state") != "READY":
                 errors.insert(0, "等待车端确认起点定位")
             return errors
         pic = live.renderer.current(live.profile)
@@ -155,13 +161,27 @@ class Task:
         if self.key and self.status["state"] != "STOPPING":
             return dict(id=self.key, bay=bay, launch=not self.sent)
 
-    def accept_onboard(self, frame):
+    def accept_onboard(self, frame, *, manual=False):
         """Adopt the authoritative run on first connect and every reconnect."""
         response = frame.get("mission") or {}
         active = response.get("id") and response.get("state") not in TERMINAL
-        if not active and self.preparing and not frame.get("unconfirmed"):
+        if not active and not manual and not frame.get("unconfirmed") and response.get("state") != "UNCONFIRMED":
             # A previous run's terminal result can still be in every frame.
-            return
+            # Recover only the opportunity to confirm, never a launch command.
+            loc = frame.get("relocation") or {}
+            start = loc.get("purpose") == "start"
+            if start and loc.get("state") in ("WAITING", "MATCHING", "READY"):
+                self.key = self.owner = None
+                self.sent = False
+                self.status = dict(
+                    state="LOCALIZING",
+                    detail=loc.get("detail") or "等待车端起点定位",
+                )
+                return
+            if self.preparing:
+                detail = (loc.get("detail") if start else None) or "未获得车端起点定位，请重新定位"
+                self.status = dict(state="BLOCKED", detail=detail)
+                return
         self.owner = None
         self.key = response["id"] if active else None
         self.sent = bool(active)

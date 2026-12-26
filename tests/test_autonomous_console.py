@@ -139,7 +139,7 @@ class AutonomousConsole(TestCase):
         self.feed(mission=dict(run, bay="B"), intervention="已切换至 B 库")
         self.assertEqual(self.call("watch")["bay"], "B")
         self.call("vehicle_relocate", run_id="one", confirm=True)
-        self.assertEqual(self.write(), dict(IDLE, relocate="current"))
+        self.assertEqual(self.write(), dict(IDLE, relocate="current", run_id="one"))
         self.assertEqual(self.write(), IDLE)
 
     def test_dwell_only_changes_editable_future_leg_after_submission(self):

@@ -25,6 +25,13 @@ def sdk_slots(duration, increment):
 
 def g6_issue(duration, increment, beams):
     """Return a hazard for this G6 frame, without inferring safety from silence."""
+    if (
+        increment == 0
+        and isinstance(duration, (int, float))
+        and math.isfinite(duration)
+        and duration > 0
+    ):
+        return "G6 单圈降级观测，缺少逐点时间，禁止自动驾驶"
     slots = sdk_slots(duration, increment)
     if slots is None:
         return "G6 扫描时间参数异常"

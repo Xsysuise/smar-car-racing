@@ -1,13 +1,15 @@
 <launch>
   <!-- No extra static TF. The robot description already fixes laser_frame.
        Baseline retains existing values. See docs/lidar.md before testing. -->
-  <arg name="profile" default="baseline" doc="baseline, official or sdk_low"/>
+  <arg name="profile" default="baseline" doc="baseline, official, sdk_low or partial"/>
   <group if="$(eval optenv('ROS_MASTER_URI', '') == 'http://127.0.0.1:11321')">
     <node name="ydlidar_lidar_publisher" pkg="ydlidar_ros_driver" type="ydlidar_ros_driver_node"
+          unless="$(eval arg('profile') == 'partial')"
           output="screen" respawn="false"
           launch-prefix="python3 $(find scorpio_web_teleop)/scripts/guard_g6.py">
       <param name="port" type="string" value="/dev/ydlidar"/>
       <param name="frame_id" type="string" value="laser_frame"/>
+      <param name="partial_scan" type="bool" value="false"/>
       <param name="ignore_array" type="string" value=""/>
 
       <param name="baudrate" type="int" value="$(eval {'baseline':230400, 'official':512000, 'sdk_low':230400}[arg('profile')])"/>
@@ -31,6 +33,17 @@
       <param name="range_min" type="double" value="0.1"/>
       <param name="range_max" type="double" value="16.0"/>
       <param name="frequency" type="double" value="10.0"/>
+    </node>
+    <node name="ydlidar_lidar_publisher" pkg="scorpio_web_teleop" type="g6_partial.py"
+          if="$(eval arg('profile') == 'partial')"
+          output="screen" respawn="false"
+          launch-prefix="python3 $(find scorpio_web_teleop)/scripts/guard_g6.py">
+      <param name="port" type="string" value="/dev/ydlidar"/>
+      <param name="frame_id" type="string" value="laser_frame"/>
+      <param name="partial_scan" type="bool" value="true"/>
+      <param name="baudrate" type="int" value="230400"/>
+      <param name="resolution_fixed" type="bool" value="true"/>
+      <param name="beams" type="int" value="1818"/>
     </node>
   </group>
 </launch>

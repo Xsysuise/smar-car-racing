@@ -15,6 +15,7 @@
     bitmap,
     imageId,
     unstableUntil = 0,
+    scanWarning,
     loading = false;
   let held = "",
     pointer = null,
@@ -184,17 +185,21 @@
       imageId = bitmap = null;
       draw();
     }
-    const seen = bitmap && performance.now() - decodedAt < 1600;
+    const now = performance.now();
+    const seen = bitmap && now - decodedAt < 1600;
     const age = state.scanAge;
-    const delayed = age > 0.75;
     const lost = age > 2;
-    if (delayed) unstableUntil = performance.now() + 1400;
-    const uneven = performance.now() < unstableUntil;
-    const waiting = age == null || !state.beams;
+    if (age > 0.75) unstableUntil = now + 1400;
+    const uneven = now < unstableUntil;
+    const waiting = !state.sample || age == null || !state.beams;
+    // Keep a warning visible across alternating good and degraded frames.
+    const issue = state.sample?.scan_issue;
+    if (issue) scanWarning = {issue, profile: state.profile, until: now + 1400};
+    else if (scanWarning && (scanWarning.profile !== state.profile || now >= scanWarning.until)) scanWarning = null;
     mark("scanStatus",
-      !seen ? "视口未就绪" : lost ? "扫描中断" : waiting ? "等待扫描" : uneven ? "间隔波动" : "实时扫描",
-      !seen || waiting ? "warn" : lost ? "lost" : uneven ? "warn" : "good");
-    $("scanStatus").title = state.sample?.scan_issue || "RViz 最近接收的激光扫描状态";
+      !seen ? "视口未就绪" : lost ? "扫描中断" : waiting ? "等待扫描" : scanWarning ? "仅供观察" : uneven ? "间隔波动" : "实时扫描",
+      !seen ? "warn" : lost ? "lost" : waiting || scanWarning || uneven ? "warn" : "good");
+    $("scanStatus").title = scanWarning?.issue || "RViz 最近接收的激光扫描状态";
     text("frameAge", Number.isFinite(age) ? fmt(age, 2) + " s" : "");
     text("beam", state.beams ? state.beams + " 点" : "—");
     $("frameAge").classList.toggle("warn", age > 0.75);

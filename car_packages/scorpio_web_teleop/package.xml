@@ -9,7 +9,10 @@
   <buildtool_depend>catkin</buildtool_depend>
   <build_depend>rospy</build_depend>
   <build_depend>geometry_msgs</build_depend>
+  <depend>sensor_msgs</depend>
+  <exec_depend>python3-serial</exec_depend>
   <exec_depend>rospy</exec_depend>
+  <exec_depend>rosgraph</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>
   <exec_depend>rospkg</exec_depend>
   <!-- Runtime plugins for the team-only race_navigation.launch. -->

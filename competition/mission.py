@@ -9,6 +9,7 @@ from .course import START, Pose, course
 LIMIT = 300
 TRIAL_LIMIT = 600  # The low-speed route needs about 385 s before operator pauses.
 TRIAL_CHECKPOINTS = {"entry": "cross", "align": "park"}
+TRIAL_HOLD_STATES = {"NAVIGATING", "VERIFY", "RETRY", "AWAITING"}
 TERMINAL = {"FINISHED", "FAILED", "ABORTED", "UNCONFIRMED"}
 SCAN_HOLD_SECONDS = 3.0
 SCAN_RETRY_LEGS = {"load", "unload", "outer", "island", "inner", "gate", "home"}
@@ -278,7 +279,7 @@ class Mission:
             return self.fail("时钟异常")
         dt, self.last = now - self.last, now
         waiting = self.trial and self.state == "AWAITING"
-        trial_hold = self.trial and trial_hold is True and (waiting or self.state == "NAVIGATING")
+        trial_hold = self.trial and trial_hold is True and self.state in TRIAL_HOLD_STATES
         if waiting:
             self.paused += dt
             self.deadline += dt
@@ -344,6 +345,10 @@ class Mission:
             return
         if self.state == "SCAN_HOLD" or issue == STALE_SCAN:
             return self.scan_hold(r)
+        if trial_hold and self.state in ("VERIFY", "RETRY"):
+            # A valid dwell or retry stop needs uninterrupted fresh evidence.
+            self.since = None
+            return
         if self.state == "RETRY":
             if self.stationary(r, 0.6):
                 self.dispatch(r)

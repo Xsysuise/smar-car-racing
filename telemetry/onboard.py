@@ -162,10 +162,11 @@ class Station:
                 leg.key for leg in course.course(state["bay"])[state["index"] + 1:]
                 if leg.key in ("unload", "park")
             ]
-        errors = blockers(f)
+        running = self.loop.run.busy
+        errors = blockers(f, starting=not running)
         if not ready(f) or f.get("pose_age", 99) > 0.5 or f.get("odom_age", 99) > 0.25:
             errors.append("等待有效的车端定位、扫描和里程计")
-        if not self.loop.run.busy:
+        if not running:
             reason = self.location.launch_issue(f)
             if reason:
                 errors.append(reason)

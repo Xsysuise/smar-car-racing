@@ -21,7 +21,7 @@ from .quality import corridor_clear, map_issue, planar_covariance
 from .runtime import VehicleLoop
 from .signals import orientation
 from .storage import PROFILES
-from .trial import CORRECTION, TrialScans, trial_graph, fusion_ok, epoch
+from .trial import CORRECTION, TrialScans, trial_graph, fusion_ok, epoch, projected_uncertainty
 
 # Ackermann vehicle: change steering only in combination with forward/reverse.
 KEYS = {
@@ -100,6 +100,8 @@ class Reader:
         self.require_fusion = False
         self.trial = False
         self.correction = None
+        self.map_history = deque(maxlen=16)
+        self.twist_history = deque(maxlen=32)
         self.turns = TrialScans()
         self.fusion = None
         self.shared = None
@@ -200,6 +202,9 @@ class Reader:
                     self.travel += dt * (self.odom[3] + twist.linear.x) * 0.5
                     self.distance += dt * (abs(self.odom[3]) + abs(twist.linear.x)) * 0.5
                     self.turn += dt * (abs(self.odom[4]) + abs(twist.angular.z)) * 0.5
+            if self.trial:
+                self.twist_history.append((msg.header.stamp.to_sec(),
+                                           planar_covariance(getattr(msg.twist, "covariance", None))))
             self.odom = (
                 msg.header,
                 time.monotonic(),
@@ -228,6 +233,8 @@ class Reader:
                 self.distance,
                 self.turn,
             )
+            if self.trial and (getattr(msg, "_connection_header", None) or {}).get("callerid") == "/amcl":
+                self.map_history.append((msg.header.stamp.to_sec(), self.amcl[3], self.distance))
 
     def transform(self, parent, child):
         try:
@@ -345,6 +352,13 @@ class Reader:
                 frame["anchor_stamp"] = c[1] if c else 0.
                 frame["uncorrected_distance"] = self.distance - c[2] if c else 99.
                 frame["uncorrected_turn"] = self.turn - c[3] if c else 99.
+                if (self.run.mission and self.run.mission.leg.axis_limit and c and amcl
+                        and amcl[0].stamp.to_sec() > c[1] + 1e-6):
+                    fix = next((p for p in reversed(tuple(self.map_history))
+                                if abs(p[0] - c[1]) < 1e-6), None)
+                    frame["tracking_covariance"] = projected_uncertainty(
+                        fix[1], [v for ts, v in tuple(self.twist_history) if ts >= c[1]],
+                        frame["correction_age"], self.distance - fix[2]) if fix else None
                 if method != "TF":
                     frame["localization_issue"] = "缺少融合地图变换"
         guard = getattr(self, "localization_guard", None)

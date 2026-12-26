@@ -2,7 +2,7 @@ import math
 from unittest import TestCase
 
 from telemetry.anchor import Anchor, compose, inverse, wrap
-from telemetry.trial import tracking
+from telemetry.trial import tracking, projected_uncertainty
 
 GOOD = [.002,0.,0.,.002,0.,.005]
 # Captured failure while wheel odometry was still fresh.
@@ -10,6 +10,16 @@ POOR = [.024954,.004881,0.,.001931,0.,.026161]
 
 
 class MapAnchor(TestCase):
+    def test_narrow_leg_bridge_grows_and_expires(self):
+        fix = [.00005, 0., 0., .00005, 0., .0001]
+        v = [[.002, 0., 0., .0024, 0., .00001]]
+        first = projected_uncertainty(fix, v, .1, .008)
+        second = projected_uncertainty(fix, v, .2, .016)
+        self.assertGreater(first[0], fix[0])
+        self.assertGreater(second[3], first[3])
+        self.assertIsNone(projected_uncertainty(fix, v, .6, .02))
+        self.assertIsNone(projected_uncertainty(fix, [None], .1, .01))
+
     def test_pose_chain_and_wrapped_angles(self):
         for p in [(1.,2.,3.14), (-1.,4.,-3.14), (1.,0.,0.)]:
             for val in compose(p,inverse(p)):

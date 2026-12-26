@@ -28,7 +28,13 @@ class TrialChecks(TestCase):
         rays = [(1.2, .08*i+.04) for i in range(-4,4)]
         turns = [(0,1,base,rays[::2]),(.1,2,base,rays[1::2])]
         self.assertEqual(corridors(turns, base, base), (True,False))
-        self.assertFalse(corridors(turns[:1], base, base)[0])
+        self.assertTrue(corridors(turns[:1], base, base)[0])
+        # Observed +10 to +16 degree gap. The outer left bin never fills.
+        sectors = []
+        self.assertTrue(corridors([(0,1,base,rays[:-1])], base, base, sectors=sectors)[0])
+        self.assertEqual(sectors, [0x7f, 0])
+        self.assertFalse(corridors([(0,1,base,rays[:4])], base, base)[0])
+        self.assertFalse(corridors([(0,1,base,[])], base, base)[0])
         self.assertFalse(corridors(turns+[(.2,3,base,[(.38,.16)])], base, base)[0])
         self.assertTrue(corridors([(0,1,base,[(-x,y) for x,y in rays])],base,base)[1])
 

@@ -446,8 +446,9 @@
     }
     trialButton.hidden = false;
     trialButton.textContent = "确认" + trialCheckpoint(state.task);
-    trialButton.title = owner ? state.task.next_name + " · 确认后恢复自动行驶" : "仅发车页面可确认";
-    trialButton.disabled = continuing || !owner || !canIntervene() ||
+    const pending = state.task.confirmation_issue || state.task.trial_hold;
+    trialButton.title = pending || (owner ? state.task.next_name + " · 确认后恢复自动行驶" : "仅发车页面可确认");
+    trialButton.disabled = !!pending || continuing || !owner || !canIntervene() ||
       !!state.sample.conflict || !!state.sample.unconfirmed;
   }
   async function confirmNext() {
@@ -461,7 +462,8 @@
         trialNotice, "确认" + checkpoint))) return;
       if (!focused() || !awaitingTrial() || !canIntervene() || state.revision !== revision ||
           owner !== operator || !operator || state.task.id !== task.id || state.task.index !== task.index ||
-          state.task.next_name !== task.next_name || bay !== state.bay || state.sample.conflict || state.sample.unconfirmed)
+          state.task.next_name !== task.next_name || state.task.confirmation_issue || state.task.trial_hold ||
+          bay !== state.bay || state.sample.conflict || state.sample.unconfirmed)
         return notify("试车状态已变化，请重新核对下一段");
       await choose("trial_continue", {confirm:true, owner:operator, revision, run_id:task.id, index:task.index});
     } finally {
@@ -527,7 +529,7 @@
     const amclIssue = f?.amcl_issue ?? f?.localization_issue;
     const tracking = f?.trial === true && (
       f.tracking === "ekf" ? "轮速与 IMU 推算中" : f.tracking === "corrected" ? "融合校正" :
-      f.tracking === "hold" ? "定位恢复中" : "");
+      f.tracking === "hold" ? f.tracking_detail || "定位恢复中" : "");
     flag("amclState", tracking || (observed ? "AMCL 预览完成" : "AMCL " + (known ? fmt(age,1) + " s" : "—")),
       tracking ? (f.tracking === "hold" ? "warn" : f.tracking === "corrected" ? "good" : "") :
       observed ? "" : amclIssue ? "warn" : known ? "good" : "");
@@ -535,7 +537,9 @@
       observed ? "上次静止匹配已结束，未持续请求定位" : amclIssue, "车端 AMCL 帧龄" + (known ? " " + fmt(age,1) + " s" : ""),
       Number.isFinite(f?.match_score) && "激光吻合率 " + percent(f.match_score)].filter(Boolean).join(" · ");
     flag("scanCoverage", "扫描覆盖 " + percent(fusion?.coverage), issue ? "warn" : "");
-    $("scanCoverage").title = [issue, "整圈有效角度占比", "相邻帧共同覆盖 " + percent(fusion?.overlap)]
+    const sectors = f?.trial && Number.isInteger(f.front_sectors) &&
+      "前方 " + f.front_sectors + "/8 · 后方 " + f.rear_sectors + "/8 · 局部缺口仅提示";
+    $("scanCoverage").title = [sectors, issue, "整圈有效角度占比", "相邻帧共同覆盖 " + percent(fusion?.overlap)]
       .filter(Boolean).join(" · ");
   }
   function onboardStatus() {
@@ -604,7 +608,8 @@
       (t.preparing && ready && !passed) ? "warn" : t.active ? "good" : "");
     const retry = retryLocalization();
     const loc = state.sample?.relocation;
-    details("taskDetail",awaitingTrial() ? trialCheckpoint(t) + "前已停稳 · " + t.next_name + (owner ? "" : " · 仅发车页可确认") :
+    details("taskDetail",awaitingTrial() ? trialCheckpoint(t) + "前已停稳 · " +
+      (t.confirmation_issue || t.trial_hold || t.next_name) + (owner ? "" : " · 仅发车页可确认") :
       previewMatch ? loc.detail : state.autonomous && t.preparing ?
       (state.intervening ? "等待车端起点定位" : retry ? loc?.detail || t.detail : !ready ? "等待车端起点匹配，保持车辆静止" :
       !passed ? state.preflight?.join(" · ") || "等待车端预检" : "车端预检通过，请核对起点和车头方向") :

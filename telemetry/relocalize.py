@@ -273,11 +273,14 @@ class Relocation:
             return "定位后融合曾中断，请重新定位"
         if trial and not 0 <= frame.get("correction_age", 99) <= 2.0:
             return "等待融合里程计与起点校正同步"
-        if (not self._still(frame) or not at_start(frame.get("mapped"))
-                or frame.get("localization_issue") or not 0 <= frame["pose_age"] <= 0.5
+        if not self._still(frame):
+            return frame.get("scan_issue") or "等待停稳、里程计与规划器空闲回执"
+        if not at_start(frame.get("mapped")):
+            return "等待地图位姿与起点吻合"
+        if (frame.get("localization_issue") or not 0 <= frame["pose_age"] <= 0.5
                 or not 0 <= frame["amcl_age"] <= 2.0
                 or not MATCH_MIN <= self._score(frame["mapped"], frame) <= 1.0):
-            return "起点匹配已失效，请重新定位"
+            return frame.get("localization_issue") or "等待激光与起点位姿重新匹配"
         return ""
 
     def _work(self, generation, purpose):
@@ -344,11 +347,54 @@ class Relocation:
         seeded = stamp
         hits = 0
         last_seq, last_scan_stamp = -1, stamp
+        window_odom = None
+        next_refresh = self.clock()
         while self._valid(generation):
-            self.amcl.update()
-            time.sleep(0.16)
+            confirming = window_odom is not None and hits >= 3
+            if not confirming and (window_odom is None or still(frame)):
+                self.amcl.update()
+            time.sleep(0.2 if confirming else 0.16)
+            if not self._valid(generation):
+                return
             frame = r.snapshot()
-            if not still(frame) or (trial and initial_epoch != epoch(frame.get("fusion") or {})):
+            fusion = frame.get("fusion")
+            if window_odom is not None:
+                # A missing receipt is recoverable. Motion, lost ownership and
+                # odometry discontinuity invalidate this seed permanently.
+                if (frame.get("conflict") or r.run.busy or r.run.unconfirmed or not r.planner_idle
+                        or (frame.get("trial") is True) != trial or frame.get("preview")
+                        or frame.get("grid") != GRID):
+                    raise ValueError("控制来源、导航状态或地图已变化，请重新定位")
+                if trial and fusion and initial_epoch != epoch(fusion):
+                    raise ValueError("定位后融合曾中断，请重新定位")
+                if frame.get("odom"):
+                    current = course.Pose(*frame["odom"])
+                    if (not stopped(frame) or current.distance(window_odom) > .015
+                            or current.error(window_odom) > .05):
+                        raise ValueError("检测到车辆移动，请停稳后重新定位")
+                if confirming:
+                    reason = self.launch_issue(frame)
+                    if not reason:
+                        refresh = frame["amcl_age"] >= .85 or (trial and frame["correction_age"] >= .85)
+                        if refresh and self.clock() >= next_refresh:
+                            next_refresh = self.clock() + .75
+                            self.amcl.update()
+                        continue
+                    # Close the launch gate before collecting fresh matches.
+                    # Never reseed or extend the original confirmation window.
+                    hits = 0
+                    with self.lock:
+                        if not self._valid(generation):
+                            return
+                        self.result.update(state="MATCHING", matches=0, detail="暂停发车 · " + reason)
+                    last_pose = r.amcl
+                    if last_pose:
+                        stamp = max(stamp, last_pose[0].stamp.to_sec())
+                    continue
+                if not still(frame):
+                    hits = 0
+                    continue
+            elif not still(frame) or (trial and initial_epoch != epoch(fusion or {})):
                 raise ValueError("车辆状态或扫描已变化，定位中止")
             a, scan = r.amcl, r.last_scan
             if not a or not scan or not a[2] or a[0].stamp.to_sec() <= stamp:
@@ -371,6 +417,10 @@ class Relocation:
                   and 0 <= frame["pose_age"] <= 0.5 and 0 <= frame["amcl_age"] <= 2.0
                   and estimate.distance(prior) <= 0.55 and estimate.error(prior) <= 0.55
                   and (purpose != "start" or at_start(a[2])))
+            if ok and purpose == "start" and not preview:
+                # Verify the pose move_base will use, not just raw AMCL.
+                ok = (at_start(frame.get("mapped"))
+                      and MATCH_MIN <= self._score(frame["mapped"], frame) <= 1.0)
             hits = hits + 1 if ok else 0
             if hits >= 3:
                 self.amcl.check(preview=preview)
@@ -387,20 +437,9 @@ class Relocation:
                     if trial:
                         r.turns.confirmed = initial_epoch
                         self.result.update(trial=True)
-                    self.deadline = self.clock() + (30 if trial else 15)
+                    if window_odom is None:
+                        self.deadline = self.clock() + (30 if trial else 15)
+                        window_odom = course.Pose(*frame["odom"])
                     self.result.update(state="READY", detail="车端已连续三帧匹配")
-                    break
-        # Keep a short confirmation window while stationary, then stop all requests.
-        next_refresh = self.clock()
-        while purpose == "start" and self._valid(generation):
-            time.sleep(0.2)
-            if not self._valid(generation):
-                return
-            frame = r.snapshot()
-            if not self._still(frame) or not at_start(frame.get("mapped")):
-                raise ValueError("已离开起点或停车条件失效")
-            if self.launch_issue(frame):
-                raise ValueError("起点匹配或定位质量已失效，请重新定位")
-            if frame["amcl_age"] >= 0.85 and self.clock() >= next_refresh:
-                next_refresh = self.clock() + 0.75
-                self.amcl.update()
+                    if purpose != "start":
+                        return

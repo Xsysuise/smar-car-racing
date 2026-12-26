@@ -5,6 +5,7 @@ import signal
 import struct
 import subprocess
 from io import BytesIO
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -14,6 +15,90 @@ from console.maps import START_POSE
 from console.renderer import Picture
 from console.rviz.amcl import Matcher, SLAM_PARAMS
 from telemetry.navigation import GRID
+from telemetry.relocalize import Relocation
+from test_vehicle_runtime import observations
+
+
+class StartWindowTests(TestCase):
+    def setUp(self):
+        self.now = 0.0
+        self.frame = dict(observations(), trial=True, fusion=dict(stationary=True, counts={}),
+                          amcl_age=0., correction_age=0., localization_issue="")
+        self.start = self.frame["mapped"]
+        self.reader = SimpleNamespace(
+            run=SimpleNamespace(busy=False, unconfirmed=False), planner_idle=True, last_status=0.,
+            trial=True, turns=SimpleNamespace(), snapshot=lambda: self.frame)
+        self.amcl = Mock()
+        self.amcl.seed.side_effect = lambda pose, commit: commit(lambda: .25)
+        self.loc = Relocation(self.reader, self.amcl, Mock(), lambda: self.now)
+        self.loc.matcher.score.return_value = .9
+        self.loc.deadline = 12
+        self.loc.result = dict(state="WAITING", purpose="start")
+
+    def drive_clock(self, on_tick):
+        def wait(dt):
+            self.now += dt
+            self.reader.last_status = stamp = self.now
+            header = SimpleNamespace(stamp=SimpleNamespace(to_sec=lambda: stamp))
+            self.reader.amcl = (header, stamp, self.start)
+            self.reader.last_scan = (header, stamp)
+            self.frame["anchor_stamp"] = stamp
+            self.frame["scan"]["seq"] = round(100 * stamp)
+            on_tick(self.loc.result["state"])
+
+        with patch("telemetry.relocalize.time.sleep", wait):
+            self.loc._work(0, "start")
+        self.amcl.seed.assert_called_once()
+
+    def test_glitch_closes_launch_gate_until_three_new_matches_without_extending_window(self):
+        deadlines, matches = [], []
+
+        def tick(state):
+            if state == "READY":
+                deadlines.append(self.loc.deadline)
+                self.assertFalse(self.loc.launch_issue(self.frame))
+                if len(deadlines) == 1:
+                    self.frame["scan_issue"] = "等待连续有效扫描"
+                else:
+                    self.now = self.loc.deadline
+            elif deadlines:
+                self.frame["scan_issue"] = ""
+                self.assertTrue(self.loc.launch_issue(self.frame))
+                matches.append(self.loc.result["matches"])
+
+        self.drive_clock(tick)
+        self.assertEqual(matches, [0, 1, 2])
+        self.assertEqual(len(deadlines), 2)
+        self.assertEqual(deadlines[0], deadlines[1])
+        self.assertEqual(self.loc.status()["state"], "FAILED")
+
+    def test_motion_conflict_or_changed_fusion_epoch_cannot_recover(self):
+        for change in (dict(v=.03), dict(odom=[.03, 0, 0]), dict(conflict=True),
+                       dict(fusion=dict(stationary=True, counts=dict(primary_gap=1)))):
+            with self.subTest(change=change):
+                self.setUp()
+                self.drive_clock(lambda state: self.frame.update(change) if state == "READY" else None)
+                self.assertEqual(self.loc.result["state"], "FAILED")
+                self.assertTrue(self.loc.launch_issue(self.frame))
+                self.assertEqual(self.amcl.update.call_count, 3)
+
+    def test_raw_amcl_at_start_does_not_override_bad_navigation_transform(self):
+        self.frame["mapped"] = [self.start[0] + .20, *self.start[1:]]
+        self.drive_clock(lambda state: self.assertNotEqual(state, "READY"))
+        self.assertEqual(self.loc.status()["state"], "FAILED")
+
+    def test_old_correction_requests_refresh_even_with_fresh_amcl(self):
+        counts = []
+
+        def tick(state):
+            if state == "READY":
+                counts.append(self.amcl.update.call_count)
+                self.frame["correction_age"] = .95
+                if len(counts) == 2:
+                    self.now = self.loc.deadline
+
+        self.drive_clock(tick)
+        self.assertEqual(counts, [3, 4])
 
 
 class MatcherTests(TestCase):

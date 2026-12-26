@@ -44,6 +44,27 @@ def fusion_ok(fusion):
                         and fusion["counts"][k] > 0 for k in ("imu", "encoder", "wheel")))
 
 
+def projected_uncertainty(fix, velocities, age, distance):
+    """Short EKF bridge for a rejected AMCL sample on a constrained leg.
+
+    Use the accepted map covariance and measured twist uncertainties. Add
+    standard deviations rather than assuming independent filter outputs.
+    """
+    if not fix or not velocities or not 0 <= age <= .5 or not 0 <= distance <= .06:
+        return None
+    if not all(velocities):
+        return None
+    xx, xy, _, yy, _, aa = fix
+    yaw = math.sqrt(aa) + age * max(math.sqrt(v[5]) for v in velocities)
+    speed = max(math.sqrt(v[0] + v[3]) for v in velocities)
+    extra = speed * age + distance * yaw
+    major = math.sqrt((xx + yy + math.hypot(xx - yy, 2 * xy)) / 2)
+    pad = (2 * major + extra) * extra
+    # Bound the projected vehicle-end error even with correlated yaw.
+    pad += .60 * (major + extra) * yaw
+    return [xx + pad, xy, 0., yy + pad, 0., yaw * yaw]
+
+
 class TrialScans:
     """Observe each real ray. Reproject a short history into the current base frame."""
 
@@ -87,7 +108,9 @@ class TrialScans:
             return
         f["scan_issue"] = ""
         blocked = [False, False]
-        f["front_clear"], f["rear_clear"] = corridors(turns, raw["mount"], f["odom"], blocked)
+        sectors = [0, 0]
+        f["front_clear"], f["rear_clear"] = corridors(turns, raw["mount"], f["odom"], blocked, sectors)
+        f["front_sectors"], f["rear_sectors"] = (bin(mask).count("1") for mask in sectors)
         f["front_obstacle"], f["rear_obstacle"] = blocked
 
 
@@ -109,7 +132,7 @@ def tracking(frame, reverse=False):
     # TF retains the last accepted offset. Do not use the rejected AMCL pose.
     frame["localization_issue"] = ""
     if gap:
-        reason = "等待行驶方向扫描补齐"
+        reason = "后方缺少有效观测" if reverse else "前方缺少有效观测"
         frame.update(tracking="hold", tracking_detail=reason, trial_hold=reason)
     elif frame["amcl_issue"] or age > .7:
         frame.update(tracking="ekf", tracking_detail=f"沿用上次地图校正，轮速与 IMU 已推算 {distance:.2f} m")
@@ -117,10 +140,10 @@ def tracking(frame, reverse=False):
         frame.update(tracking="corrected", tracking_detail="轮速与 IMU 连续跟踪，AMCL 校正地图坐标")
 
 
-def corridors(turns, mount, pose, blocked=None):
-    # Survey a longer section of lane than the original 36 cm bumper slice.
-    # Require all eight 4 cm bins ahead, and veto every near obstacle, even
-    # if it appeared in only one frame. Never synthesize a missing range.
+def corridors(turns, mount, pose, blocked=None, sectors=None):
+    # Keep the eight bins for diagnostics only. Test for returns straddling
+    # the direction of travel, not a completely filled scan. TEB and the
+    # obstacle layer still receive the original G6 ranges, including holes.
     mx, my, mt = mount
     x, y, heading = pose
     ca, sa = math.cos(heading), math.sin(heading)
@@ -144,4 +167,7 @@ def corridors(turns, mount, pose, blocked=None):
             lat = sy + ((-.60 if back else .60) - sx) * dy / dx
             if -.16 <= lat < .16:
                 seen[back] |= 1 << min(7, int((lat + .16) / .04))
-    return tuple(bits == 255 and not obstacle for bits, obstacle in zip(seen, blocked))
+    if sectors is not None:
+        sectors[:] = seen
+    return tuple(bool(bits & 0x0F and bits & 0xF0) and not obstacle
+                 for bits, obstacle in zip(seen, blocked))

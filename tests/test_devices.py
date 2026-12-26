@@ -51,6 +51,27 @@ class DeviceTests(TestCase):
         self.assertFalse(s["busy"])
         return s
 
+    def test_status_uses_recent_receipts_and_first_connection_only_lists_local_interfaces(self):
+        self.d.data["checks"] = [dict(name="传感器", state="error")] * 15
+        self.assertTrue(self.d.status()["online"])
+        self.assertTrue(self.d.status()["waiting"])
+        self.live.received -= 1
+        self.assertFalse(self.d.status()["online"])
+        self.net.inspect.assert_not_called()
+        data = self.d.command(dict(action="interfaces"))
+        self.assertEqual(data["network"], self.net.inspect.return_value)
+        self.net.inspect.assert_called_once_with(IP)
+        self.ros.check.assert_not_called()
+        self.assertIsNone(self.d.worker)
+
+    def test_check_during_manual_control_is_cache_only(self):
+        self.live.token = "holder"
+        self.assertTrue(self.d.command(dict(action="check"))["blocked"])
+        self.assertIsNone(self.d.worker)
+        self.assertEqual(self.live.token, "holder")
+        self.assertFalse(self.live.device_busy)
+        self.ros.check.assert_not_called()
+
     def test_only_read_only_check_until_confirmed_and_target_bound(self):
         self.assertTrue(self.complete("check")["canStart"])
         self.ros.start.assert_not_called()

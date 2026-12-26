@@ -195,16 +195,26 @@ class Station:
                     self.loop.trial_until = received + .8
             if op == "trial_continue" and self.trial_owner is not session:
                 return self.frame(self.loop.exchange(IDLE), "拒绝继续，请使用本轮发车连接")
-            if now >= self.until:
+            if self.manual_owner is not None and (now >= self.until or not self.loop.controls.armed):
                 self.manual_owner = None
+                self.loop.interrupt()
             if op == "interrupt":
                 self.manual_owner = None
                 return self.frame(self.loop.exchange(STOP, received))
             if self.manual_owner is not None and self.manual_owner is not session:
-                return dict(self.last, connected=False, conflict=True,
+                # An observer must never send an idle packet to the arbiter:
+                # only the owner can release its claim (or anyone can STOP).
+                return dict(self.last, connected=False, conflict=True, manualPaused=False,
+                            driving=self.loop.controls.drive.active,
                             conflict_reason="另一个连接持有手动控制权",
                             intervention="拒绝操作，请先中断并确认停稳" if op != "idle" else "")
             if op != "idle" and (not 0 <= received - previous < 0.28 or not 0 <= now - received < 0.28):
+                if op == "manual" and self.manual_owner is session:
+                    # This private sentinel never enters the wire protocol.
+                    f = self.loop.exchange(dict(manual=True, key="", _pause=True), received)
+                    if not f.get("manualPaused"):
+                        self.manual_owner = None
+                    return self.frame(f)
                 self.manual_owner = None
                 return self.frame(self.loop.exchange(IDLE), "拒绝过期指令，请重新确认")
             if op == "manual":
@@ -212,9 +222,10 @@ class Station:
                     return self.frame(self.loop.exchange(IDLE), "拒绝行驶，请先松键接管")
                 self.location.cancel()
                 f = self.loop.exchange(cmd, received)
-                if not run.busy and not run.unconfirmed and not f.get("conflict"):
+                if not run.busy and not run.unconfirmed and not f.get("conflict") and self.loop.controls.armed:
                     self.manual_owner = session
-                    self.until = received + 0.28
+                    if not f.get("manualPaused"):
+                        self.until = received + VehicleLoop.MANUAL_OWNER
                 else:
                     self.manual_owner = None
                 self.reconcile()

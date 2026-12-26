@@ -73,6 +73,12 @@ async function desk() {
       return {...state, owned:state.armed && p.token === "manual", autoOwned:state.mode === "auto" && p.owner === "mission"};
     },
     arm() {state.armed = true; return {token:"manual", frame:state.frame};},
+    manual_status(p) {
+      return {frame:++state.frame, mode:state.mode, owned:state.armed && p.token === "manual",
+        armed:state.armed, blocked:state.blocked || !state.sample, connected:!!state.sample?.connected,
+        paused:!!state.paused};
+    },
+    drive() {return {ok:true, paused:false, frame:state.frame};},
     disarm() {state.armed = false;},
     stop() {
       state.armed = false;
@@ -236,25 +242,141 @@ test("a late arm reply after focus loss can only release the original session", 
   assert.equal(calls("stop").length,0);
 });
 
-test("a stalled watch cannot keep a held command alive or resume it after reconnect", async () => {
+test("a stalled watch cannot invalidate a fresh manual channel", async () => {
   const {state,backend,key,confirm,tick,drive,calls} = await desk();
   await confirm("arm");
   state.sample.connected = true;
   await tick();
   const watch = backend.watch;
   let finish;
-  backend.watch = p => new Promise(resolve => finish = () => resolve(watch(p)));
+  backend.watch = p => new Promise(resolve => {
+    const stale = {...watch(p), armed:false, sample:null, owned:false};
+    finish = () => resolve(stale);
+  });
   key("KeyW");
-  await tick(350);
-  assert.equal(calls("disarm").at(-1).token,"manual");
-  const before = drive();
+  await tick(650);
+  assert.equal(calls("disarm").length,0);
+  assert.equal(drive().length,8);
+  assert.ok(calls("drive").at(-1).frame > calls("drive")[0].frame);
   backend.watch = watch;
   finish();
   await flush();
+  await tick(100);
+  key("KeyW",false);
+  assert.equal(drive().at(-1),"");
+  assert.equal(calls("disarm").length,0);
+});
+
+test("lost control acknowledgements stop, disarm and never replay on reconnect", async () => {
+  const {state,backend,key,confirm,tick,drive,calls} = await desk();
+  await confirm("arm");
+  state.sample.connected = true;
+  await tick();
+  const check = backend.manual_status;
+  backend.manual_status = backend.drive = () => new Promise(() => {});
+  key("KeyW");
+  await tick(220);
+  assert.equal(drive().at(-1),"");
+  await tick(140);
+  assert.equal(calls("disarm").at(-1).token,"manual");
+  const before = drive();
+  backend.manual_status = check;
   key("KeyW",true,true);
   await tick(200);
   assert.deepEqual(drive(),before);
 });
+
+test("paused with temporary blocking retries neutral and requires physical release", async () => {
+  const {state,backend,key,confirm,tick,drive,calls} = await desk();
+  await confirm("arm");
+  state.sample.connected = true;
+  await tick();
+  key("KeyW");
+  await flush();
+  state.paused = true;
+  state.blocked = "等待车端实时回执";
+  backend.drive = p => ({ok:!p.key || !state.paused, frame:state.frame, paused:state.paused});
+  await tick(120);
+  assert.equal(drive().at(-1),"");
+  state.paused = false;
+  state.blocked = "";
+  await tick(150);
+  assert.ok(drive().filter(k => !k).length >= 2);
+  const before = drive();
+  key("KeyW", true, true);
+  key("KeyS");
+  await tick(150);
+  assert.deepEqual(drive(),before);
+  key("KeyW",false);
+  key("KeyW");
+  key("KeyW",false);
+  assert.deepEqual(drive().slice(-2),["w",""]);
+  assert.equal(calls("disarm").length,0);
+});
+
+test("healthy manual status alone cannot sustain a press without drive acknowledgements", async () => {
+  const {state,backend,key,confirm,tick,drive,calls} = await desk();
+  await confirm("arm");
+  state.sample.connected = true;
+  await tick();
+  const driveReply = backend.drive;
+  backend.drive = p => p.key ? new Promise(() => {}) : driveReply(p);
+  key("KeyW");
+  await tick(220);
+  assert.equal(drive().at(-1),"");
+  const stopped = drive();
+  backend.drive = driveReply;
+  key("KeyW",true,true);
+  await tick(300);
+  assert.deepEqual(drive(),stopped);
+  key("KeyW",false);
+  key("KeyS");
+  key("KeyS",false);
+  assert.deepEqual(drive().slice(-2),["s",""]);
+  assert.equal(calls("disarm").length,0);
+});
+
+test("an overtaken control reply cannot overwrite a later confirmed press", async () => {
+  const {state,backend,key,confirm,tick,drive,calls} = await desk();
+  await confirm("arm");
+  state.sample.connected = true;
+  await tick();
+  let finish;
+  const check = backend.manual_status;
+  backend.manual_status = p => new Promise(resolve => {
+    const stale = {...check(p), owned:false};
+    finish = () => resolve(stale);
+  });
+  await tick();
+  key("KeyW");
+  await flush();
+  backend.manual_status = check;
+  finish();
+  await flush();
+  await tick(180);
+  key("KeyW", false);
+  assert.deepEqual(drive(),["w","w","w",""]);
+  assert.equal(calls("disarm").length,0);
+});
+
+for (const reason of ["blur","pagehide","hidden"]) {
+  test(reason + " releases a live session without replay", async () => {
+    const {state,window,document,key,confirm,tick,drive,calls} = await desk();
+    await confirm("arm");
+    state.sample.connected = true;
+    await tick();
+    key("KeyW");
+    if (reason === "hidden") {
+      document.hidden = true;
+      document.dispatchEvent(new Event("visibilitychange"));
+      document.hidden = false;
+    } else window.dispatchEvent(new Event(reason));
+    key("KeyW",true,true);
+    await tick(400);
+    assert.equal(calls("disarm").length,1);
+    assert.deepEqual(drive(),["w"]);
+  });
+}
 
 test("an observer cannot steer or renew another page's control", async () => {
   const {state,$,key,tick,drive,calls} = await desk();

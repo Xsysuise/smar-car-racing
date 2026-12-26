@@ -71,25 +71,36 @@ class Manual:
         self.publish, self.clock = publish, clock
         self.until = 0
         self.active = False
+        self.paused = False
         self.authorized = lambda: True
 
     def update(self, key="", safe=False, linear=0.10, angular=0.24, *, received=None):
         with self.lock:
-            if key in KEYS and safe and self.authorized():
+            if not key:
+                self.paused = False
+            if key in KEYS and safe and not self.paused and self.authorized():
                 linear, angular = speeds(linear, angular)
                 direction, steer = KEYS[key]
                 self.active = True
-                self.until = (self.clock() if received is None else received) + 0.29
+                self.until = self.clock() + 0.29 if received is None else received + VehicleLoop.MANUAL_COMMAND
                 self.publish(linear * direction, angular * steer * direction)
             elif self.active:
                 self.publish(0.0, 0.0)
                 self.active = False
 
-    def watchdog(self):
+    def pause(self):
         with self.lock:
-            if self.active and self.clock() >= self.until:
+            self.paused = True
+            if self.active:
                 self.publish(0.0, 0.0)
                 self.active = False
+
+    def watchdog(self):
+        with self.lock:
+            if self.active and (self.clock() >= self.until or not self.authorized()):
+                self.publish(0.0, 0.0)
+                self.active = False
+                self.paused = True
 
 
 class Reader:
@@ -172,6 +183,9 @@ class Reader:
 
     def check_fusion(self, frame, now, wall):
         recent = self.fusion
+        if recent and recent[0] > now:
+            # The callback may have completed while this frame was assembled.
+            now, wall = time.monotonic(), self.ros.get_time()
         frame.pop("fusion", None)
         if (not recent or not 0 <= now - recent[0] <= 0.5
                 or not 0 <= wall - recent[1]["stamp"] <= 0.5):
@@ -290,6 +304,9 @@ class Reader:
             self.conflict_until = time.monotonic() + 2.0
 
     def snapshot(self):
+        # Read the receipt before the clock. The 20 Hz callback can run in
+        # the middle of scan projection, making an older clock look invalid.
+        c = self.correction
         now, wall = time.monotonic(), self.ros.get_time()
 
         def age(record):
@@ -347,7 +364,6 @@ class Reader:
             self.check_fusion(frame, now, wall)
             if self.trial:
                 self.turns.qualify(frame, wall, self.run.busy)
-                c = self.correction
                 frame["correction_age"] = stamp_age(c[1], wall) if c and 0 <= now-c[0] <= .25 else 99.
                 frame["anchor_stamp"] = c[1] if c else 0.
                 frame["uncorrected_distance"] = self.distance - c[2] if c else 99.
@@ -567,7 +583,8 @@ class Controller:
             or frame["odom_age"] + lag > 0.40
             or frame["scan_age"] + lag > 0.75
             or frame.get("costmap_age", 0) + lag > 0.75
-            or frame.get("correction_age" if trial else "amcl_age", 0) + lag > 5.0
+            or (trial and frame.get("map_verified") is not True)
+            or (not trial and frame.get("amcl_age", 0) + lag > 5.0)
             or frame.get("pose_age", 99) + lag > 0.5
         ):
             return None
@@ -591,6 +608,7 @@ class Controller:
         state = self.reader.run.mission.state
         return bool(
             ready(frame) and not frame.get("trial_hold") and not blockers(frame, state == "CHECK")
+            and (not frame.get("trial") or frame.get("map_verified") is True)
             and (state not in ("SCAN_HOLD", "AWAITING") or (frame["odom_age"] <= 0.25 and stopped(frame)))
             and frame.get("pose_age", 99) <= 0.5
             and not segment_issue(frame, leg)
@@ -699,6 +717,20 @@ class Controller:
         self.review_stop(frame, {}, False, True, time.monotonic())
         return frame
 
+    def pause_manual(self):
+        """Brake without dropping the publisher. Only a fresh neutral command resumes."""
+        self.drive.pause()
+        frame = self.observe("手动输入已超时，已停车，请松开方向键")
+        if (self.armed and not self.interrupted and not self.reader.run.busy
+                and manual_ready(frame) and self.publisher is not None
+                and self.publisher.get_num_connections()
+                and 0 <= time.monotonic() - self.last < VehicleLoop.MANUAL_OWNER):
+            frame.update(connected=True, driving=False, manualPaused=True)
+        else:
+            self.release()
+            self.interrupted = True
+        return frame
+
     def poll(self):
         """Advance using fresh vehicle data, never resubmit a previous manual key."""
         r = self.reader
@@ -708,9 +740,14 @@ class Controller:
             return
         frame = self.sample(False)
         now = time.monotonic()
-        if manual and (now - self.last >= 0.28 or not manual_ready(frame)):
-            self.release()
-            self.interrupted = True
+        if manual:
+            age = now - self.last
+            if (not manual_ready(frame) or self.interrupted or
+                    age >= (VehicleLoop.MANUAL_OWNER if self.autonomous else VehicleLoop.MANUAL_COMMAND)):
+                self.release()
+                self.interrupted = True
+            elif self.autonomous and age >= VehicleLoop.MANUAL_COMMAND:
+                self.drive.pause()
         if review:
             self.review_stop(frame, {}, False, True, now)
         if r.run.busy:
@@ -801,6 +838,9 @@ class Controller:
                     received=received if self.autonomous else None,
                 )
                 if self.autonomous and cmd.get("key") in KEYS and not self.drive.active:
+                    if self.drive.paused and connected and not self.interrupted:
+                        frame.update(connected=True, driving=False, manualPaused=True)
+                        return frame
                     self.release()
                     connected = False
                     frame.update(conflict=True, conflict_reason="手动授权已过期，请松键后重新接管")

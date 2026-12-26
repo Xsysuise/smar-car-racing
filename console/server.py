@@ -51,6 +51,7 @@ JOBS.mkdir(parents=True, exist_ok=True)
 
 STATE_LOCK = threading.Lock()
 STATE = {}
+STATUS_REQUESTED = threading.Event()
 JOBS_LOCK = threading.Lock()
 JOB_DATA = {}
 
@@ -467,6 +468,8 @@ def collect_once():
     web = {"ok": False}
     rates = {}
     if car_ip:
+        if DEVICES and not DEVICES.status()["canChange"]:
+            return
         raw, rc = basic_car(car_ip)
         wifi_info = raw.get("WIFI_INFO", "")
         ssid = (raw.get("WIFI_SSID") or "").strip() or None
@@ -532,6 +535,8 @@ def collect_once():
         elif LAST_RATES_IP == car_ip and now - LAST_RATES_AT < 12:
             rates = LAST_RATES
         else:
+            if DEVICES and not DEVICES.status()["canChange"]:
+                return
             r, _ = rate_info(car_ip)
             try:
                 scan = float(r["SCAN"]) if r.get("SCAN") else None
@@ -583,8 +588,12 @@ LAST_RATES_AT = 0.0
 
 def status_loop():
     while True:
+        # Only /tools consumes these expensive SSH and topic-rate probes.
+        STATUS_REQUESTED.wait()
+        STATUS_REQUESTED.clear()
         try:
-            collect_once()
+            if DEVICES and DEVICES.status()["canChange"]:
+                collect_once()
         except Exception as exc:
             print("status collection failed: %s" % exc, file=sys.stderr)
         time.sleep(4)
@@ -909,6 +918,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/health":
             return self._json({"ok": True, "ts": now_iso()})
         if path == "/api/status":
+            STATUS_REQUESTED.set()
             with STATE_LOCK:
                 return self._json(STATE)
         if path == "/api/teleop/state":
@@ -1067,7 +1077,6 @@ def main():
     live_thread.start()
     EXCHANGE = exchange.Exchange(ROOT/"run"/"telemetry", log_ip, ssh_run)
     DEVICES = devices.Devices(LIVE, EXCHANGE, CONFIG_FILE)
-    DEVICES.command({"action": "check"})
     threading.Thread(target=EXCHANGE.loop, daemon=True, name="log-exchange").start()
     url = "http://%s:%d/" % (args.host, args.port)
     print("Scorpio console: %s" % url)

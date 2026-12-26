@@ -111,6 +111,8 @@ class Relocation:
             if (run.busy and run.key == key and not run.revoked
                     and generation == self.generation and self.still_since is not None):
                 self.amcl.update()
+                if self.window and self.window.key == key and generation == self.generation:
+                    self.refresh_error = ""
         except Exception:
             if self.window and self.window.key == key and generation == self.generation:
                 self.refresh_error = "车端 AMCL 静止更新服务或定位来源异常"
@@ -144,12 +146,10 @@ class Relocation:
             self.next_update = 0.0
             self.refresh_error = ""
         trial = frame.get("trial") is True
-        if trial:
-            m = run.mission
-            tracking(frame, bool(m and m.leg.speed < 0))
-        if frame.get("localization_issue") and not frame.get("trial_hold"):
+        if frame.get("localization_issue") and (
+                not trial or frame["localization_issue"] != frame.get("amcl_issue")):
             return
-        if self.matcher is None or self.refresh_error:
+        if self.matcher is None or (self.refresh_error and not trial):
             frame["localization_issue"] = self.refresh_error or "车端地图原件校验失败"
             return
         if not (frame.get("grid") == GRID and ready(frame) and frame.get("mapped")
@@ -172,6 +172,16 @@ class Relocation:
         if issue:
             frame["localization_issue"] = issue
             return
+        if trial:
+            # Never feed rejected AMCL estimates into move_base. A new
+            # geometric match of the EKF pose is independent evidence even
+            # when AMCL has not published an acceptable correction recently.
+            last = self.window.last_good
+            frame["map_verified"] = last is not None and 0 <= now - last <= .30
+            if self.refresh_error:
+                frame["amcl_refresh_warning"] = self.refresh_error
+            m = run.mission
+            tracking(frame, bool(m and m.leg.speed < 0))
         if not stopped(frame) or frame["odom_age"] > 0.25:
             self.still_since = None
             return

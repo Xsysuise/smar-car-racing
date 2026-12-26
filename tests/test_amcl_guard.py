@@ -55,6 +55,24 @@ class AmclGuard(TestCase):
             self.assertFalse(self.tick()["localization_issue"])
         self.assertIn("不吻合", self.tick()["localization_issue"])
 
+    def test_active_ekf_keeps_old_correction_with_live_geometry_only(self):
+        self.run.mission = Obj(leg=Obj(speed=.08))
+        trial = dict(trial=True, amcl_age=90., correction_age=99., anchor_stamp=10.,
+                     amcl_issue="AMCL 未及时更新", localization_issue="AMCL 未及时更新",
+                     uncorrected_distance=3.2, uncorrected_turn=1.7, method="TF",
+                     front_clear=True, v=.08)
+        for _ in range(430):
+            f = self.tick(**trial)
+            self.assertEqual(f["tracking"], "ekf")
+            self.assertTrue(f["map_verified"])
+            self.assertFalse(f["localization_issue"])
+            self.assertNotIn("trial_hold", f)
+        self.amcl.seed.assert_not_called()
+        self.matcher.score.return_value = .12
+        for _ in range(3):
+            f = self.tick(**trial)
+        self.assertIn("不吻合", f["localization_issue"])
+
     def test_short_tf_skew_then_deadline(self):
         self.tf.lookup_transform.side_effect = LookupError
         self.assertEqual(self.tick()["match_score"], 0.87)

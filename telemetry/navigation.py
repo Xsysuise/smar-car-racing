@@ -2,7 +2,9 @@
 
 from concurrent.futures import Future
 from dataclasses import replace
+import json
 from math import isfinite
+import sys
 import threading
 import time
 
@@ -239,6 +241,7 @@ class Run:
         self.key = None
         self.background = False
         self.resident = False
+        self.last_trace = None
         self.continuation = None
         self.trial_hold_until = None
         self.pending = None
@@ -403,6 +406,26 @@ class Run:
         if self.planner:
             self.planner.close()
             self.planner = None
+
+    def trace(self, frame):
+        """Journal only transitions, including brief stops, without raw scan data."""
+        if not self.resident:
+            return
+        s = self.status
+        signature = (self.key, s["index"], s["state"], s["detail"], stopped(frame))
+        if signature == self.last_trace:
+            return
+        self.last_trace = signature
+        values = {k: frame.get(k) for k in (
+            "v", "w", "tracking", "match_score", "map_verified", "correction_age",
+            "uncorrected_distance", "uncorrected_turn", "scan_age", "odom_age",
+            "front_sectors", "rear_sectors", "front_obstacle", "rear_obstacle",
+            "costmap_age", "amcl_issue", "localization_issue", "conflict_reason")}
+        try:
+            print("race-transition", json.dumps(dict(values, **s), ensure_ascii=False),
+                  file=sys.stderr, flush=True)
+        except (OSError, TypeError, ValueError):
+            pass
 
     def step(self, request, frame, travel, allowed, *, received=None):
         with self.lock:
@@ -608,6 +631,7 @@ class Run:
                     if uncertainty and not gap:
                         self.status["confirmation_issue"] = uncertainty
                         self.status["detail"] = uncertainty + "，保持停车，恢复后请重新确认"
+            self.trace(frame)
             if m.state in TERMINAL:
                 try:
                     self.planner.close()

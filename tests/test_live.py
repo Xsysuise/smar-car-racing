@@ -176,6 +176,34 @@ class ControlTests(TestCase):
         self.assertIsNone(s["sample"])
         self.assertIsNone(s["location"])
 
+    def test_manual_channel_discards_stale_motion_without_dropping_owner(self):
+        token = self.arm()
+        self.app.accept(sample(connected=True), self.now)
+        def key(n, value):
+            return self.send("drive", token=token, key=value, frame=self.app.count, n=n)
+        with patch.object(self.app, "state", side_effect=AssertionError("no map on manual channel")):
+            self.assertTrue(self.send("manual_status", token=token)["owned"])
+        self.assertTrue(key(1, "w")["ok"])
+        self.now += .31
+        self.assertTrue(self.send("manual_status", token=token)["paused"])
+        self.assertEqual(self.app.control(self.now)["key"], "")
+        self.app.accept(sample(connected=True), self.now)
+        self.assertFalse(key(2, "w")["ok"])
+        self.assertFalse(key(3, "")["paused"])
+        self.assertTrue(key(4, "s")["ok"])
+        self.assertEqual(self.app.control(self.now)["key"], "s")
+        self.app.accept(sample(connected=True, conflict=True), self.now)
+        self.assertFalse(self.send("manual_status", token=token)["owned"])
+
+    def test_manual_status_cannot_renew_disconnected_car(self):
+        token = self.arm()
+        self.app.accept(sample(connected=True), self.now)
+        self.assertTrue(self.send("manual_status", token=token)["owned"])
+        self.now += .35
+        self.assertTrue(self.send("manual_status", token=token)["paused"])
+        self.now += 1
+        self.assertFalse(self.send("manual_status", token=token)["owned"])
+
     def test_frame_and_source(self):
         self.assertEqual(self.app.state()["image"], 1)
         self.send("profile", profile="team")

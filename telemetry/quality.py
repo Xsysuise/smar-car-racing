@@ -48,6 +48,7 @@ class MatchWindow:
         self.key = key
         self.stamp = None
         self.score = None
+        self.last_good = None
         self.misses = 0
         self.since = None
 
@@ -55,6 +56,7 @@ class MatchWindow:
         if stamp is not None and (self.stamp is None or stamp > self.stamp):
             self.stamp, self.score = stamp, score
             if score is not None and MATCH_MIN <= score <= 1.0:
+                self.last_good = now
                 self.misses = 0
                 self.since = None
                 return ""

@@ -115,7 +115,7 @@ class TrialScans:
 
 
 def tracking(frame, reverse=False):
-    """Bound dead reckoning by the actual path driven since the last trusted fix."""
+    """Use the map check at the scan time, not the last AMCL publication time."""
     side = "rear" if reverse else "front"
     if frame.get(side + "_obstacle") or frame.get("scan_issue") or frame.get("conflict"):
         return
@@ -124,9 +124,9 @@ def tracking(frame, reverse=False):
         return
     gap = frame.get(side + "_clear") is not True
     age = frame.get("correction_age", 99)
-    distance, angle = frame.get("uncorrected_distance", 99), frame.get("uncorrected_turn", 99)
-    if not (0 <= age <= 4.5 and 0 <= distance <= .35 and 0 <= angle <= .65):
-        reason = "等待可信地图校正"
+    distance = frame.get("uncorrected_distance", 0.)
+    if not frame.get("anchor_stamp", 0) > 0 or frame.get("map_verified") is not True:
+        reason = "等待当前激光与地图吻合"
         frame.update(tracking="hold", tracking_detail=reason, trial_hold=reason, localization_issue=reason)
         return
     # TF retains the last accepted offset. Do not use the rejected AMCL pose.
@@ -135,7 +135,7 @@ def tracking(frame, reverse=False):
         reason = "后方缺少有效观测" if reverse else "前方缺少有效观测"
         frame.update(tracking="hold", tracking_detail=reason, trial_hold=reason)
     elif frame["amcl_issue"] or age > .7:
-        frame.update(tracking="ekf", tracking_detail=f"沿用上次地图校正，轮速与 IMU 已推算 {distance:.2f} m")
+        frame.update(tracking="ekf", tracking_detail=f"激光与地图吻合，轮速与 IMU 已推算 {distance:.2f} m")
     else:
         frame.update(tracking="corrected", tracking_detail="轮速与 IMU 连续跟踪，AMCL 校正地图坐标")
 

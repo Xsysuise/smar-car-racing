@@ -76,6 +76,8 @@ class Live:
         self.release()
 
     def release(self):
+        self.independent_manual = self.paused = False
+        self.paused_since = None
         self.linear, self.angular = speeds()
         self.token = None
         self.connected = False
@@ -83,6 +85,18 @@ class Live:
         self.direction = ""
         self.number = -1
         self.until = self.pressed = 0
+
+    def pause_manual(self, now):
+        """Discard motion, retaining only this page's ability to send a new key."""
+        if not self.token or not self.independent_manual:
+            self.release()
+            return
+        self.direction = ""
+        self.paused = True
+        if self.paused_since is None:
+            self.paused_since = now
+        if now - self.paused_since >= 1.2:
+            self.release()
 
     def reset(self, bay=None, keep_view=False):
         if self.onboard:
@@ -202,13 +216,17 @@ class Live:
             request = self.task.command(self.observer.bay)
             if request:
                 return dict(manual=False, key="", mission=request)
-        if self.token and (
-            now >= self.until
-            or self.task.mode != "manual"
-            or self.reason(now)
-            or (self.direction and now - self.pressed > 0.24)
-        ):
-            self.release()
+        if self.token:
+            f = self.frame or {}
+            if (now >= self.until or self.task.mode != "manual" or self.device_busy
+                    or not f or now - self.received >= 1.2
+                    or (f.get("conflict") and not self.ack_stop) or not f.get("bridge")
+                    or (f.get("unconfirmed") and self.ack_stop != f["unconfirmed"])):
+                self.release()
+            elif self.reason(now) or (self.direction and now - self.pressed > 0.24):
+                self.pause_manual(now)
+            elif self.paused_since is not None and now - self.paused_since >= 1.2:
+                self.release()
         control = dict(manual=bool(self.token), key=self.direction)
         if self.token:
             if self.ack_stop:
@@ -324,6 +342,16 @@ class Live:
             action = p.get("action")
             now = self.clock()
             self.control(now)
+            if action == "manual_status":
+                owned = bool(self.token and p.get("token") == self.token)
+                if owned:
+                    self.independent_manual = True
+                    self.until = now + 15
+                    self.watched = now
+                return dict(owned=owned, armed=bool(self.token), connected=owned and self.connected,
+                            frame=self.count, blocked="" if owned and self.paused else self.reason(now),
+                            mode=self.task.mode,
+                            paused=owned and self.paused)
             if action == "watch":
                 self.watched = now
                 self.renderer.watch(self.profile, now)
@@ -373,12 +401,16 @@ class Live:
                     raise ValueError("已忽略迟到指令")
                 if not isinstance(key, str) or key not in ("", *KEYS):
                     raise ValueError("方向无效")
-                if key and (
+                if key and (self.paused or
                     self.reason(now)
                     or not self.connected
                     or type(p.get("frame")) != int
                     or not 0 <= self.count - p["frame"] <= 3
                 ):
+                    if self.independent_manual:
+                        self.pause_manual(now)
+                        self.number = n
+                        return dict(ok=False, paused=True, frame=self.count)
                     self.release()
                     raise ValueError("车端回执滞后，已解除接管")
                 try:
@@ -390,7 +422,10 @@ class Live:
                     raise
                 self.number, self.direction, self.pressed = n, key, now
                 self.until = now + 15
-                return {"ok": True}
+                if not key and self.paused and self.connected and not self.reason(now):
+                    self.paused = False
+                    self.paused_since = None
+                return dict(ok=True, frame=self.count, paused=self.paused)
             if self.profile == "team" and self.frame is None and action in ("task_start", "task_reset", "task_launch"):
                 raise ValueError("请等待车端上线")
             if self.onboard and action in (
@@ -652,7 +687,8 @@ class Live:
                 # Do not let a confirmation dialog survive a lost start fix.
                 self.revision += 1
         if now - self.received > 0.28:
-            self.release()
+            if self.token:
+                self.pause_manual(now)
             self.still_since = None
         self.received = now
         self.frame = f
@@ -754,10 +790,13 @@ class Live:
             )
         if self.token and current_session:
             self.ack_stop = None
+            if f.get("manualPaused") is True:
+                self.pause_manual(now)
             if f.get("connected"):
                 self.connected = True
             elif self.connected:
-                self.release()
+                self.connected = False
+                self.pause_manual(now)
         self.control(now)
         scan = f["scan"]
         if (
@@ -855,7 +894,8 @@ class Live:
                     with self.lock:
                         if self.link_epoch != epoch:
                             break
-                        self.release()
+                        if session and session == self.token:
+                            self.pause_manual(self.clock())
                     continue
                 first = False
                 with self.lock:

@@ -14,9 +14,11 @@ window.attachDeviceBar = function (idle) {
     $("deviceDetails").setAttribute("aria-expanded", String(show));
   }
   const isNetwork = action => ["wired","wifi"].includes(action);
-  const changing = () => Boolean((request && !["status","check"].includes(request)) ||
+  const changing = () => Boolean((request && !["status","check","interfaces"].includes(request)) ||
     (data?.busy && ["connect","start","stop","recover"].includes(data.action)));
   const busy = () => Boolean((request && request !== "status") || data?.busy);
+  const canCheck = () => Boolean(data && idle() && !data.blocked && !busy() && !dialog.open);
+  const needsInspection = () => Boolean(data?.ip && !data.updated && !data.canStart && !data.canStop);
   function permitted(action) {
     if (!idle() || !data || busy() || failure || data.blocked) return false;
     if (isNetwork(action)) return !!data.canChange;
@@ -25,8 +27,9 @@ window.attachDeviceBar = function (idle) {
   }
   function updateLocks() {
     for (const [action, id] of Object.entries(buttons)) $(id).disabled = !permitted(action);
-    $("deviceCheck").disabled = busy();
-    $("rosSwitch").disabled = !permitted(data?.running ? "stop" : "start");
+    $("deviceCheck").disabled = !canCheck();
+    $("deviceCheck").title = data?.blocked || (!idle() ? "停车并解除接管后可检查设备" : "按需检查连接和车端 ROS");
+    $("rosSwitch").disabled = needsInspection() ? !canCheck() : !permitted(data?.running ? "stop" : "start");
     if (dialog.open) {
       if (!idle() || data?.ip !== address || !permitted(selected)) {
         dialog.close();
@@ -36,28 +39,33 @@ window.attachDeviceBar = function (idle) {
         (!iface.value || (profile.value === "new" && !ssid.value.trim()));
     }
   }
+  function connection() {
+    if (!data?.ip) return "未选择小车";
+    if (data.waiting) return "车端已连接 · 等待 ROS";
+    const online = data.online ?? data.connected;
+    if (online === true) return "车端在线";
+    if (online === false) return "等待车端连接";
+    // Older status responses only describe the last inspection.
+    if (data.running) return "上次检查 · 本组 ROS 运行中";
+    if (data.mode === "idle") return "上次检查 · 本组 ROS 未启动";
+    return "等待车端状态";
+  }
   function render() {
     const checks = data?.checks || [];
-    const ok = checks.filter(c => c.state === "ok").length;
-    const degraded = checks.some(c => c.state !== "ok");
-    const activity = {connect:"正在连接小车", check:"正在自检", start:"正在启动 ROS",
+    const activity = {connect:"正在连接小车", check:"正在自检", interfaces:"正在读取本机网络", start:"正在启动 ROS",
       stop:"正在停止本组 ROS", recover:"正在恢复连接"};
     const active = request && request !== "status" ? request : data?.action;
-    const status = failure || (busy() ? activity[active] || "正在读取设备状态" :
-      data?.error || data?.message || data?.blocked || (data?.running ? "本组 ROS 已启动" : "等待启动"));
-    const note = degraded && !busy() ? "部分检查未通过。可查看已有数据，手动接管以底盘和控制权检查为准。" : "";
+    const error = failure || (!busy() && data?.error);
+    const status = busy() ? activity[active] || "正在读取设备状态" : connection();
     const message = $("deviceMessage");
-    message.textContent = note && !data?.error && !failure && data?.action === "check" ?
-      "降级观察 · 底盘和控制权通过后可手动" : status;
-    message.title = [status,data?.blocked,note].filter(Boolean).join(" · ");
-    message.classList.toggle("warn", Boolean(failure || data?.error || degraded));
+    const alert = failure || (active !== "check" && error);
+    message.textContent = alert || status;
+    message.title = [status,error,data?.blocked].filter(Boolean).join(" · ");
+    message.classList.toggle("warn", Boolean(alert));
     $("deviceIP").textContent = data?.ip || "未选小车";
     $("deviceUpdated").textContent = data?.updated
       ? "上次检查 " + new Date(data.updated * 1000).toLocaleTimeString("zh-CN",{hour12:false}) : "尚无结果";
-    $("checkCount").textContent = checks.length ? (degraded ? "降级 " : "通过 ") + ok + "/" + checks.length : "检查详情";
-    $("checkCount").classList.toggle("warn", degraded);
-    $("checkCount").classList.toggle("good", Boolean(checks.length && !degraded));
-    $("deviceResult").textContent = [...new Set([status,data?.blocked,note].filter(Boolean))].join("  ·  ");
+    $("deviceResult").textContent = [...new Set([status,error || data?.message,data?.blocked].filter(Boolean))].join("  ·  ");
     $("checkList").replaceChildren(...checks.map(item => {
       const row = document.createElement("div"), label = document.createElement("strong"), detail = document.createElement("span");
       const kind = ["ok","error"].includes(item.state) ? item.state : "warn";
@@ -67,16 +75,22 @@ window.attachDeviceBar = function (idle) {
       row.append(label,detail);
       return row;
     }));
-    $("rosSwitch").textContent = data?.running ? "停止本组 ROS" : "启动整套 ROS";
+    const inspect = needsInspection();
+    $("rosSwitch").textContent = inspect ? "核对 ROS 状态" : data?.running ? "停止本组 ROS" : "启动整套 ROS";
     $("rosSwitch").classList.toggle("running", Boolean(data?.running));
-    $("rosSwitch").title = data?.blocked || (data?.running ? "仅停止本组流程" : "启动小车本组 ROS 11321");
+    $("rosSwitch").title = data?.blocked || (inspect ? "仅检查，启停需另行确认" :
+      data?.running ? "仅停止本组流程" : "启动小车本组 ROS 11321");
     updateLocks();
   }
   async function send(action, extra = {}) {
     clearTimeout(timer);
     const id = ++generation;
     request = action;
-    if (action !== "status") { failure = ""; showReport(true); render(); }
+    if (action !== "status") {
+      failure = "";
+      if (action !== "interfaces") showReport(true);
+      render();
+    }
     try {
       const response = await fetch("/api/device", {method:"POST", headers:{"Content-Type":"application/json"},
         body:JSON.stringify({action,...extra}), signal:AbortSignal.timeout(5000)});
@@ -126,8 +140,12 @@ window.attachDeviceBar = function (idle) {
     ssid.oninput = updateLocks;
     refreshProfiles();
   }
-  function confirm(action) {
+  async function confirm(action) {
     if (!permitted(action) || dialog.open) return;
+    if (isNetwork(action)) {
+      await send("interfaces");
+      if (!permitted(action) || dialog.open) return;
+    }
     selected = action;
     address = data.ip;
     const network = isNetwork(action);
@@ -149,11 +167,12 @@ window.attachDeviceBar = function (idle) {
   }
   $("deviceDetails").onclick = () => showReport(report.hidden);
   $("closeReport").onclick = () => showReport(false);
-  $("deviceCheck").onclick = () => send("check");
-  $("rosSwitch").onclick = () => confirm(data?.running ? "stop" : "start");
+  $("deviceCheck").onclick = () => { if (canCheck()) return send("check"); };
+  $("rosSwitch").onclick = () => needsInspection() ? $("deviceCheck").onclick() :
+    confirm(data?.running ? "stop" : "start");
   for (const [action,id] of Object.entries(buttons)) $(id).onclick = () => confirm(action);
   $("deviceCancel").onclick = () => dialog.close();
-  dialog.onclose = () => { password.value = ssid.value = ""; };
+  dialog.onclose = () => { password.value = ssid.value = ""; updateLocks(); };
   $("deviceApply").onclick = () => {
     if (!dialog.open || !document.hasFocus() || !permitted(selected) || data.ip !== address) return dialog.close();
     const payload = {confirm:true};
@@ -166,6 +185,7 @@ window.attachDeviceBar = function (idle) {
     send(isNetwork(selected) ? "connect" : selected, payload);
     password.value = payload.password = "";
   };
+  updateLocks();
   send("status");
   return {updateLocks, changing};
 };

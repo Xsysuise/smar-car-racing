@@ -64,7 +64,11 @@ class Devices:
     def status(self):
         with self.lock, self.live.lock:
             block = self.blocked()
+            # Use the current telemetry receipt. Neither an old SSH report nor
+            # the manual control lease indicates that the link is alive.
+            recent = bool(self.live.frame and 0 <= self.live.clock() - self.live.received < .5)
             s = dict(self.data, ip=self.live.ip or "", profile=self.live.profile,
+                     online=recent, waiting=recent and self.live.frame.get("service") == "waiting",
                      blocked=block, canChange=not block and not self.data["busy"])
             if not self.live.manual:
                 s.update(canStart=False, canStop=False)
@@ -79,6 +83,16 @@ class Devices:
         action = p.get("action")
         if action == "status":
             return self.status()
+        if action == "interfaces":
+            # The first connection needs local profiles, not a remote inspection.
+            before = self.status()
+            if not before["canChange"]:
+                raise ValueError(before["blocked"] or "已有设备操作正在进行")
+            choices = network.inspect(before["ip"])
+            after = self.status()
+            if not after["canChange"] or after["ip"] != before["ip"]:
+                raise ValueError("设备状态已变化，请重新选择连接")
+            return dict(after, network=choices)
         if not isinstance(action, str) or action not in self.messages:
             raise ValueError("无效设备操作")
         with self.lock, self.live.lock:
@@ -87,6 +101,8 @@ class Devices:
                     return self.status()
                 raise ValueError("已有设备操作正在进行")
             app = self.live
+            if action == "check" and self.blocked():
+                return self.status()
             if action != "check":
                 if p.get("confirm") is not True:
                     raise ValueError("请先确认设备操作")

@@ -23,8 +23,12 @@
     timer, pendingTimer, keyDeadline = 0,
     flash,
     claim = 0, pendingClaim = 0, stopped = 0, stopping = false, transitioning = false,
-    connected = false, armFrame = 0;
-  const WATCH_LIMIT = 260, FIRST_KEY_LIMIT = 400;
+    connected = false, armFrame = 0,
+    manualTimer, linkTimer, driveTimer, controlFrame, controlAt,
+    requestOrder = 0, statusOrder = 0, neutralOrder = 0, acknowledged = 0,
+    paused = false, neutralAt = 0, releasePointer = null;
+  const releaseKeys = new Set();
+  const LINK_LIMIT = 350, COMMAND_LIMIT = 210, FIRST_KEY_LIMIT = 400;
   const controls = all("[data-key]"),
     bays = all("[data-bay]");
   const mint = "#51ebca",
@@ -43,7 +47,9 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(request),
       keepalive,
-      signal: keepalive ? undefined : AbortSignal.timeout(action === "watch" ? 500 : action === "map" ? 9000 : 1500),
+      signal: keepalive ? undefined : AbortSignal.timeout(
+        action === "drive" || action === "manual_status" ? COMMAND_LIMIT :
+        action === "watch" ? 500 : action === "map" ? 9000 : 1500),
     });
     const ans = await resp.json();
     if (!resp.ok) throw Error(ans.error || "操作失败");
@@ -715,9 +721,11 @@
       renderManual();
     }
     try {
+      const session = token, id = claim;
       const next = await post(action, { token, ...extra });
       if (before !== stopped) return;
-      if (next.autonomous && token && !next.armed) drop(false);
+      if (next.autonomous && token && token === session && id === claim && !next.armed &&
+          next.frame >= controlFrame && next.revision >= state.revision && next.frame >= state.frame) drop(false);
       if (action === "task_launch" && next.owner) {
         owner = next.owner;
         drop(false);
@@ -766,7 +774,8 @@
       choose("align", { confirm: true, revision });
   };
   const focused = () => !document.hidden && document.hasFocus();
-  const fresh = () => !!state?.sample && !state.blocked && performance.now() - latest <= WATCH_LIMIT;
+  const releaseRequired = () => releaseKeys.size > 0 || releasePointer !== null;
+  const manualFresh = () => performance.now() - controlAt < COMMAND_LIMIT;
   function previewAvailable() {
     return state.autonomous && state.mode === "unknown" && !state.armed && !pendingClaim &&
       !transitioning && !stopping && !state.intervening && state.survey.state !== "mapping";
@@ -777,25 +786,26 @@
   }
   function canInput() {
     return (token || pendingClaim) && !transitioning && !$("dialog").open && !$("preflightDialog").open &&
-      !$("deviceDialog").open && focused() && fresh() &&
-      (state.mode === "manual" || (!connected && state.mode === "unconfirmed"));
+      !$("deviceDialog").open && focused() && !paused && !releaseRequired() &&
+      (!connected || manualFresh());
   }
   function renderManual() {
     const auto = state.mode === "auto", waiting = stopping || state.mode === "stopping",
       unconfirmed = state.mode === "unconfirmed", other = !pendingClaim && !token && state.armed;
-    const unknown = state.mode === "unknown";
+    const unknown = state.mode === "unknown" && !token;
     const status = unknown ? "车端状态未知" : waiting ? "核验停车" : auto ? "自动驾驶" : pendingClaim ? "正在交接" :
-      token ? (connected ? "手动已接管" : "连接底盘") : other ? "其他页面已接管" :
+      token ? (paused ? "已停车，等待确认" : connected ? "手动已接管" : "连接底盘") : other ? "其他页面已接管" :
       unconfirmed ? "待核实停车" : "手动待命";
     mark("authority", status, connected ? "good" : waiting || unconfirmed || other ? "warn" : "");
     flag("driveFlag", status, connected ? "good" : "");
-    $("arm").disabled = unknown || (state.autonomous && (!state.canControl || !vehicleFresh())) || !!state.intervening || waiting || !!pendingClaim || transitioning || other ||
-      (!token && !auto && (!state.sample || (!!state.blocked && !unconfirmed)));
+    $("arm").disabled = !token && (unknown || (state.autonomous && (!state.canControl || !vehicleFresh())) || !!state.intervening || waiting || !!pendingClaim || transitioning || other ||
+      (!auto && (!state.sample || (!!state.blocked && !unconfirmed))));
     $("stop").disabled = !state.autonomous && !pendingClaim && !state.armed && !token && !state.task.active && !transitioning;
     text("arm", waiting ? "等待停车" : auto ? "停止任务，切回手动" : pendingClaim ? "正在交接" :
       token ? "解除手动接管" : unconfirmed ? "核实停车并接管" : "确认手动接管");
     text("route", state.profile === "shared" ? "共享遥控 · " + (token ? "已确认交接" : "需确认交接") : "本组遥控 · 独立 ROS");
-    text("hint", unknown ? "连接中断，请现场核实车辆及停车状态" : waiting ? "等待车端撤销导航目标并停稳" : auto ? (state.task.trial ? "路线试车 · 发车页须在线，可随时停车接管" : "切回手动将结束任务，保留地图和感知") :
+    text("hint", paused ? "已清除方向键，等待底盘确认停车" : releaseRequired() ? "请松开方向键后重新按下" :
+      unknown ? "连接中断，请现场核实车辆及停车状态" : waiting ? "等待车端撤销导航目标并停稳" : auto ? (state.task.trial ? "路线试车 · 发车页须在线，可随时停车接管" : "切回手动将结束任务，保留地图和感知") :
       unconfirmed ? (state.blocked || "请在现场核实车辆已停稳") : state.blocked || (connected ?
       "按住 WASD 或方向键行驶，松开停车" : pendingClaim || token ? "等待底盘连接，超时请松开重按" :
       other ? "请先在控制页面解除手动接管" : "在下方确认手动接管后可使用方向键"));
@@ -804,6 +814,8 @@
   }
   function clearInput() {
     clearInterval(timer);
+    clearTimeout(driveTimer);
+    driveTimer = undefined;
     clearTimeout(pendingTimer);
     keyDeadline = 0;
     held = "";
@@ -820,6 +832,11 @@
     pendingClaim = 0;
     token = undefined;
     connected = false;
+    clearInterval(manualTimer);
+    clearTimeout(linkTimer);
+    paused = false;
+    releasePointer = null;
+    releaseKeys.clear();
     clearInput();
     controls.forEach((b) => b.disabled = true);
     // A late blur or arm reply may only release its own manual session.
@@ -864,6 +881,11 @@
       if (id !== claim || !focused()) return disarm(ans.token);
       token = ans.token;
       armFrame = (ans.frame ?? state.frame) + 1;
+      controlFrame = armFrame - 1;
+      controlAt = performance.now();
+      resetLink(controlAt);
+      manualTimer = setInterval(checkManual, 100);
+      checkManual();
     } catch (e) {
       clearInput();
       notify(e.message);
@@ -882,46 +904,129 @@
     post("stop", {}, true).catch(() => notify("未确认停止，请检查车辆"));
   };
 
-  // Only a watch started with this token can establish the first connection.
-  // A subsequent loss always ends the session and discards physical input.
-  function syncManual(watchedToken) {
-    if (!token && !pendingClaim) return;
-    if (token && token === watchedToken && (!state.armed || !state.owned || state.mode !== "manual"))
-      return drop(false);
-    if (!focused() || !fresh()) return drop();
-    if (!token || token !== watchedToken) return;
-    if (connected && !state.sample.connected) return drop();
-    if (connected || state.frame < armFrame || !state.sample.connected) return;
-    connected = true;
-    if (!keyDeadline) return;
-    if (performance.now() >= keyDeadline || !canInput()) return expireInput();
-    clearTimeout(pendingTimer);
-    keyDeadline = 0;
-    if (held) startPulses();
+  function resetLink(start) {
+    clearTimeout(linkTimer);
+    linkTimer = setTimeout(() => {
+      drop();
+      renderManual();
+      notify("手动控制通道中断，请检查停车状态");
+    }, LINK_LIMIT - (performance.now() - start));
+  }
+  function acceptFrame(frame, start) {
+    if (Number.isSafeInteger(frame) && frame > controlFrame) {
+      controlFrame = frame;
+      controlAt = start;
+    }
+  }
+  // Control acknowledgements have their own clock. Watching the map cannot
+  // grant, renew or invalidate a key press.
+  async function checkManual() {
+    if (!focused()) return drop();
+    const session = token, id = claim, order = ++requestOrder, start = performance.now();
+    try {
+      const answer = await post("manual_status", {token:session});
+      if (!session || session !== token || id !== claim || order <= statusOrder ||
+          order <= neutralOrder || performance.now() - start >= COMMAND_LIMIT) return;
+      if (!Number.isSafeInteger(answer.frame) || answer.frame < controlFrame) return;
+      statusOrder = order;
+      if (!answer.owned || !answer.armed || answer.mode !== "manual") {
+        drop(false);
+        return renderManual();
+      }
+      resetLink(start);
+      acceptFrame(answer.frame, start);
+      if (answer.paused) {
+        connected = !!answer.connected;
+        return pauseInput();
+      }
+      if (answer.blocked || (connected && !answer.connected)) {
+        drop();
+        return renderManual();
+      }
+      if (paused) return pauseInput();
+      if (connected && !manualFresh()) return pauseInput();
+      if (!connected && answer.frame >= armFrame && answer.connected) {
+        connected = true;
+        if (keyDeadline) {
+          if (performance.now() >= keyDeadline || !canInput()) expireInput();
+          else {
+            clearTimeout(pendingTimer);
+            keyDeadline = 0;
+            if (held) startPulses();
+          }
+        }
+      }
+      renderManual();
+    } catch {
+      // The independent link and command deadlines remain in force.
+    }
+  }
+  function pauseInput() {
+    if (!token) return;
+    if (!paused) {
+      for (const code of keys) releaseKeys.add(code);
+      releasePointer = pointer;
+      clearInput();
+      paused = true;
+      neutralAt = -Infinity;
+    }
+    // Do not overtake an in-flight stop acknowledgement on a slow link.
+    if (performance.now() - neutralAt >= COMMAND_LIMIT) sendKey("");
+    renderManual();
   }
   function expireInput() {
     clearInput();
     notify("连接等待超时，请松开后重新按键");
   }
-  function pulse() {
-    if (!token || !connected || !canInput() || !state.armed || !state.sample.connected) {
-      drop();
-      return;
+  async function sendKey(key) {
+    const n = ++serial, session = token, id = claim, order = ++requestOrder, start = performance.now();
+    if (!key) {
+      neutralAt = start;
+      clearTimeout(driveTimer);
+      driveTimer = undefined;
     }
-    const key = held, n = ++serial, session = token;
-    post("drive", { token, n, key, frame: state.frame, linear:+$("linear").value,angular:+$("angular").value }, !key).catch((e) => {
-      if (n === serial && token === session) {
-        drop();
-        notify(e.message);
+    if (!driveTimer && !paused) driveTimer = setTimeout(pauseInput, COMMAND_LIMIT);
+    try {
+      const answer = await post("drive", {token:session, n, key, frame:controlFrame,
+        linear:+$("linear").value, angular:+$("angular").value}, !key);
+      if (session !== token || id !== claim || n <= acknowledged || order <= neutralOrder ||
+          performance.now() - start >= COMMAND_LIMIT) return;
+      acknowledged = n;
+      acceptFrame(answer.frame, start);
+      if (order > statusOrder && answer.ok && !answer.paused && answer.frame >= controlFrame) {
+        statusOrder = order;
+        resetLink(start);
       }
-    });
+      if (answer.paused || !answer.ok) {
+        if (!key && n === serial) neutralAt = -Infinity;
+        if (!paused) pauseInput();
+        return;
+      }
+      if (!key && n === serial) {
+        neutralOrder = order;
+        clearTimeout(driveTimer);
+        driveTimer = undefined;
+        paused = false;
+        renderManual();
+      } else if (key && held && !paused) {
+        clearTimeout(driveTimer);
+        driveTimer = setTimeout(pauseInput, COMMAND_LIMIT - (performance.now() - start));
+      }
+    } catch {
+      if (session === token && id === claim && n === serial && !paused) pauseInput();
+    }
+  }
+  function pulse() {
+    if (!focused() || !token || !connected) return drop();
+    if (!canInput()) return pauseInput();
+    sendKey(held);
   }
   function startPulses() {
     pulse();
     if (held) timer = setInterval(pulse, 85);
   }
   function move(key) {
-    if (!canInput()) return drop();
+    if (!canInput()) return pauseInput();
     if (!connected) {
       // Retain a first press only while physically held, for one short window.
       if (pointer === null && !keys.size) return clearInput();
@@ -949,6 +1054,11 @@
       b.onlostpointercapture =
       b.onpointerup =
         (e) => {
+          if (releasePointer === e.pointerId) {
+            releasePointer = null;
+            renderManual();
+            return;
+          }
           if (pointer === e.pointerId) {
             pointer = null;
             move("");
@@ -964,6 +1074,10 @@
     move(direction ? direction + turn : "");
   }
   function keyboard(e) {
+    if (e.type === "keyup" && releaseKeys.delete(e.code)) {
+      renderManual();
+      return;
+    }
     // Editable Wi-Fi fields must not steer the car or interpret a space as
     // a stop request. Retain emergency stop if control changed in another tab.
     if ($("deviceDialog").open) {
@@ -1135,7 +1249,10 @@
     })
     .catch(() => notify("期末赛道图读取失败"));
   function unavailable() {
-    drop();
+    if (token || pendingClaim) {
+      mark("status", "观测延迟", "warn");
+      return;
+    }
     if (!state) return text("empty", "本机服务未连接，重试中");
     if (state.autonomous && $("dialog").open) $("dialog").close();
     const elapsed = (performance.now() - latest) / 1000;
@@ -1160,12 +1277,12 @@
   }
   async function watch() {
     if (!document.hidden) {
-      const baseline = state, watchedToken = token, watchedOwner = owner, started = performance.now();
+      const baseline = state, watchedClaim = claim, session = token, watchedOwner = owner, started = performance.now();
       try {
-        const reply = await post("watch", {token:watchedToken, owner:watchedOwner});
+        const reply = await post("watch", {owner:watchedOwner});
         // A setup response can overtake a watch that started before the change.
-        if (state === baseline || reply.revision > state.revision ||
-          (reply.revision === state.revision && reply.frame >= state.frame)) {
+        if (watchedClaim === claim && session === token && (state === baseline || reply.revision > state.revision ||
+          (reply.revision === state.revision && reply.frame >= state.frame))) {
           if (reply.frame < state?.frame || reply.revision !== state?.revision) {
             imageId = null;
           }
@@ -1175,11 +1292,10 @@
           state = reply;
           latest = started;
           if (owner && owner === watchedOwner && !reply.autoOwned) owner = undefined;
-          syncManual(watchedToken);
           render();
         }
       } catch {
-        unavailable();
+        if (watchedClaim === claim && session === token) unavailable();
       }
     }
     setTimeout(watch, document.hidden ? 600 : 100);

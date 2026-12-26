@@ -11,6 +11,8 @@ class VehicleLoop:
 
     PERIOD = 0.1
     WATCH = 0.025
+    MANUAL_COMMAND = 0.28
+    MANUAL_OWNER = 1.2
 
     def __init__(self, controls, *, autonomous=False):
         if type(autonomous) is not bool:
@@ -50,7 +52,7 @@ class VehicleLoop:
         return bool(
             not self.closed.is_set() and self.processing == self.epoch and not self.run.busy
             and now >= getattr(self.controls.reader, "conflict_until", 0)
-            and 0 <= now - self.controls.last < 0.28
+            and 0 <= now - self.controls.last < self.MANUAL_COMMAND
             and 0 <= now - self.last_watch < 0.22
         )
 
@@ -204,8 +206,16 @@ class VehicleLoop:
                 c.poll()
                 return c.observe("已请求接管，等待自动任务停稳")
             return c.observe()
+        if (cmd.get("manual") is True and c.armed and not c.interrupted
+                and epoch == self.epoch and received > self.revoked_at
+                and 0 <= time.monotonic() - c.last < self.MANUAL_OWNER
+                and (cmd.get("_pause") or not fresh or
+                     (cmd.get("key") and (c.drive.paused or received - c.last >= self.MANUAL_COMMAND)))):
+            # Preserve only the operator's claim. Do not extend either timer
+            # with rejected motion, even if a browser keeps sending a held key.
+            return c.pause_manual()
         if cmd.get("manual") is True and (
-            not fresh or "key" not in cmd or not isinstance(cmd["key"], str)
+            cmd.get("_pause") or not fresh or "key" not in cmd or not isinstance(cmd["key"], str)
         ):
             c.release()
             c.interrupted = True

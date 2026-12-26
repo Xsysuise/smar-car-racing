@@ -496,6 +496,32 @@ test("reopening a resident trial can confirm the live checkpoint without replayi
   assert.deepEqual(calls("trial_continue"), [{action:"trial_continue", confirm:true, revision:1, run_id:"race", index:2}]);
 });
 
+test("an obstruction requires a clear corridor and a click for the same incident", async () => {
+  const {state,$,backend,calls,tick} = await desk();
+  Object.assign(state, {profile:"team", mode:"auto", autonomous:true, vehicleOnline:true,
+    canControl:true, sample:{trial:true, residentTrial:true},
+    task:{id:"race", state:"OBSTACLE_HOLD", trial:true, active:true, index:2,
+      next_name:"过坡", hold_id:1, confirmation_issue:"前方近障"}});
+  await tick(200);
+  const button = $("begin").next;
+  assert.equal(button.textContent,"继续当前路段");
+  assert.equal(button.disabled,true);
+  delete state.task.confirmation_issue;
+  await tick(650);
+  assert.equal(calls("trial_continue").length,0);
+  const stale = button.click();
+  state.task = {...state.task, hold_id:2};
+  await tick(200);
+  $("dialog").close("ok");
+  await stale;
+  assert.equal(calls("trial_continue").length,0);
+  backend.trial_continue = () => state;
+  const pending = button.click();
+  $("dialog").close("ok");
+  await pending;
+  assert.deepEqual(calls("trial_continue"), [{action:"trial_continue",confirm:true,revision:1,run_id:"race",index:2,hold_id:2}]);
+});
+
 test("an observer cannot steer or renew another page's control", async () => {
   const {state,$,key,tick,drive,calls} = await desk();
   state.armed = true;

@@ -574,7 +574,8 @@ class Controller:
         reader.run.check_sensors = self.check_sensors
         self.assessment = None
         self.gate = (
-            VelocityGate(make_publisher, twist, self.permission, self.revoke)
+            VelocityGate(make_publisher, twist, self.permission, self.revoke,
+                         lambda: getattr(reader.run.mission, "trial", False) is True)
             if enabled and not self.shared else None
         )
         if self.gate:
@@ -583,6 +584,7 @@ class Controller:
     def revoke(self, reason):
         self.reader.conflict_reason = reason
         self.reader.conflict_until = time.monotonic() + 1.0
+        self.reader.run.revoke_reason = reason
         self.reader.run.revoked = True
 
     def permission(self, now):
@@ -666,7 +668,8 @@ class Controller:
         state = self.reader.run.mission.state
         return bool(
             ready(frame) and not blockers(frame, state == "CHECK")
-            and (state not in ("SCAN_HOLD", "AWAITING") or (frame["odom_age"] <= 0.25 and stopped(frame)))
+            and (state not in ("SCAN_HOLD", "AWAITING", "OBSTACLE_HOLD")
+                 or (frame["odom_age"] <= 0.25 and stopped(frame)))
             and frame.get("pose_age", 99) <= 0.5
             and not segment_issue(frame, leg)
         )
@@ -817,6 +820,10 @@ class Controller:
         else:
             frame = r.snapshot()
         now = time.monotonic()
+        if not fast and self.gate and self.gate.notice and r.run.busy:
+            goal, when, detail = self.gate.notice
+            if now - when < 4. and r.run.owns(goal):
+                frame["planner_notice"] = detail
         if fast and now >= self.refresh:
             problem = "手动控制节点图核验超时"
         if self.planner_missing(now):

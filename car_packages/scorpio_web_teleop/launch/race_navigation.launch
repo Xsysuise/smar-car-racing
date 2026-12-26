@@ -17,6 +17,7 @@
 
     <node pkg="amcl" type="amcl" name="amcl" required="true" output="screen">
       <rosparam command="load" file="$(arg config)/amcl.yaml"/>
+      <rosparam command="load" file="$(arg config)/amcl_trial.yaml" if="$(arg segmented)"/>
       <param name="tf_broadcast" type="bool" value="false" if="$(arg segmented)"/>
       <!-- Normal autonomous missions always use qualified observations.
            Preview and the separately authorized trial observe raw scans. -->

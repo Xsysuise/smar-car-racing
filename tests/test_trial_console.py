@@ -99,6 +99,22 @@ class TrialConsole(TestCase):
         self.assertEqual(self.write(), dict(IDLE, run_id=self.run["id"], trial_continue=0))
         self.assertEqual(self.write(), IDLE)
 
+    def test_obstacle_requires_current_incident_and_rechecks_pending_click(self):
+        self.begin()
+        held = dict(self.run, state="OBSTACLE_HOLD", hold_id=3)
+        self.feed(mission=dict(held, confirmation_issue="前方近障"))
+        with self.assertRaises(ValueError):
+            self.call("trial_continue", hold_id=3, **self.fields)
+        self.feed(mission=held)
+        for extra in ({}, {"hold_id":True}, {"hold_id":2}):
+            with self.assertRaises(ValueError):
+                self.call("trial_continue", **extra, **self.fields)
+        self.call("trial_continue", hold_id=3, **self.fields)
+        self.feed(mission=dict(held, hold_id=4))
+        self.assertEqual(self.write(), IDLE)
+        self.call("trial_continue", hold_id=4, **self.fields)
+        self.assertEqual(self.write(), dict(IDLE, run_id=self.run["id"], hold_id=4, trial_continue=0))
+
     def test_expired_continue_does_not_interrupt_current_run(self):
         self.begin()
         self.call("trial_continue", **self.fields)

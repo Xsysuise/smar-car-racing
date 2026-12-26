@@ -40,6 +40,12 @@ class RaceStack(unittest.TestCase):
         self.assertEqual(group.find("node[@name='amcl']/param[@name='tf_broadcast']").get("value"), "false")
         self.assertFalse(launch.findall(".//include"))
         amcl = group.find("node[@name='amcl']")
+        loads = amcl.findall("rosparam")
+        self.assertEqual([item.get("file") for item in loads],
+                         ["$(arg config)/amcl.yaml", "$(arg config)/amcl_trial.yaml"])
+        self.assertEqual(loads[1].get("if"), "$(arg segmented)")
+        self.assertEqual(params("amcl_trial")["odom_model_type"], "omni-corrected")
+        self.assertTrue(all(k.startswith("odom_") for k in params("amcl_trial")))
         rules = {r.get("to"): r for r in amcl.findall("remap[@from='scan']")}
         self.assertEqual(set(rules), {"/scan", "/fusion/scan"})
         self.assertEqual(rules["/scan"].get("unless"), "$(arg enable_drive)")

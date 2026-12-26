@@ -32,6 +32,7 @@ docker run --rm --pull=never --network none --read-only --cap-drop ALL \
     --mount "type=bind,src=$root/console/rviz,dst=/repo/rviz,readonly" \
     --mount "type=bind,src=$root/scripts/offline_amcl.py,dst=/repo/offline_amcl.py,readonly" \
     --mount "type=bind,src=$root/car_packages/scorpio_web_teleop/config/race/amcl.yaml,dst=/repo/amcl.yaml,readonly" \
+    --mount "type=bind,src=$root/car_packages/scorpio_web_teleop/config/race/amcl_trial.yaml,dst=/repo/amcl_trial.yaml,readonly" \
     "${mounts[@]}" \
     --entrypoint /bin/bash ros-noetic-course:latest -ec '
         source /opt/ros/noetic/setup.bash

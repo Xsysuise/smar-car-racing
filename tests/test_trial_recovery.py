@@ -245,6 +245,55 @@ class TrialRecovery(TestCase):
         self.assertIn("已接受", self.run.continue_trial("trial", 1))
         self.assertEqual(self.tick()["index"], 2)
 
+    def test_obstacle_latches_same_leg_and_requires_a_fresh_confirmation(self):
+        for index in (0, 2, 10, 12):
+            self.frame.update(mapped=observations()["mapped"])
+            self.launch()
+            self.place(index)
+            m = self.run.mission
+            side = "front" if m.leg.speed > 0 else "rear"
+            obstruction = {side + "_obstacle": True, side + "_clear": False}
+            m.origin = 1.22
+            start = self.tick(**obstruction)
+            self.assertEqual(start["state"], "OBSTACLE_HOLD")
+            self.assertFalse(self.run.permitted())
+            self.assertIn("拒绝", self.run.continue_trial("trial", index, start["hold_id"]))
+            self.nav.result.return_value = "CANCELLED"
+            for i in range(25):
+                status = self.tick(**obstruction)
+                self.assertEqual(status["elapsed"], start["elapsed"])
+                self.assertFalse(self.run.permitted())
+            for i in range(10):
+                self.assertIn("confirmation_issue", self.tick(scan=dict(seq=2)))
+            for i in range(3, 14):
+                status = self.tick(scan=dict(seq=i))
+            self.assertNotIn("confirmation_issue", status)
+            self.assertIn("拒绝", self.run.continue_trial("trial", index))
+            self.assertIn("已接受", self.run.continue_trial("trial", index, status["hold_id"]))
+            self.tick(**obstruction)
+            for i in range(14, 35):
+                clear = self.tick(scan=dict(seq=i))
+            self.assertIn("拒绝", self.run.continue_trial("trial", index, status["hold_id"]))
+            self.nav.cancel.assert_called_once()
+            self.nav.send.assert_called_once()
+            self.assertIn("已接受", self.run.continue_trial("trial", index, clear["hold_id"]))
+            self.assertEqual(self.tick(scan=dict(seq=36))["state"], "NAVIGATING")
+            self.assertEqual((m.index, m.attempt, m.origin), (index, 1, 1.22))
+            self.assertEqual(self.nav.send.call_count, 2)
+            self.nav.send.assert_called_with(m.leg)
+
+    def test_obstacle_cancel_lost_or_manually_interrupted_never_resumes(self):
+        self.launch()
+        self.tick(front_obstacle=True)
+        self.nav.result.return_value = "LOST"
+        self.assertEqual(self.tick()["state"], "UNCONFIRMED")
+        self.nav.send.assert_called_once()
+        self.launch()
+        self.tick(front_obstacle=True)
+        self.run.cancel("人工终止")
+        self.nav.cancel.assert_called_once()
+        self.assertEqual(self.tick()["state"], "STOPPING")
+
     def test_hard_faults_revoke_immediately(self):
         for fault in (dict(allowed=False), dict(trial=False), dict(scan_issue="无新鲜扫描"),
                       dict(localization_issue="融合中断"), dict(costmap=False), dict(conflict=True),

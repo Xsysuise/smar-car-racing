@@ -15,6 +15,8 @@ observations must never be sent to the vehicle or used to permit navigation.
 
 --rviz runs the actual short-lived desktop matcher on a stationary robot
 instead. Its direct /scan is private even when the angular mask has gaps.
+--turns baseline or --turns trial compares the live odometry profiles on
+identical synthetic centre trajectories, including a reversing tight turn.
 """
 
 import argparse
@@ -42,6 +44,7 @@ from sensor_msgs.msg import LaserScan
 
 from competition import course, check_map
 from fusion.coverage import ScanQuality
+from fusion.kinematics import centered_track_pose, center_to_rear, rear_to_center
 from telemetry.matching import RaceMatcher
 from telemetry.navigation import GRID, at_start
 from telemetry.quality import MATCH_MIN, axis_issue
@@ -163,20 +166,21 @@ class Trial:
         wait(lambda: rospy.get_time() >= self.seconds - 1e-6, "clock")
         return now
 
-    def scan(self, truth, odom_x, yaw, speed, *, force=False):
+    def scan(self, truth, odom_x, yaw, speed, *, force=False, odom_y=0.):
         ranges = self.world.ranges(truth) + self.rng.normal(0, 0.008, BEAMS)
         ranges[self.rng.rand(BEAMS) < 0.03] = np.inf
         if self.masks is not None:
             ranges[~self.masks[self.mask_count % len(self.masks)]] = np.inf
             self.mask_count += 1
         now = self.tick()
-        base = tf("odom", "base_footprint", now, odom_x, 0, yaw)
+        base = tf("odom", "base_footprint", now, odom_x, odom_y, yaw)
         # Give the TF message filter both brackets of the acquisition stamp.
-        extra = tf("odom", "base_footprint", now + rospy.Duration(0.02), odom_x, 0, yaw)
+        extra = tf("odom", "base_footprint", now + rospy.Duration(0.02), odom_x, odom_y, yaw)
         self.tf.sendTransform([base, extra])
         odom = Odometry()
         odom.header, odom.child_frame_id = base.header, base.child_frame_id
         odom.pose.pose.position.x = odom_x
+        odom.pose.pose.position.y = odom_y
         odom.pose.pose.orientation = base.transform.rotation
         odom.twist.twist.linear.x = speed
         self.odometry.publish(odom)
@@ -281,6 +285,44 @@ class Trial:
                     issues=sorted(issues))
 
 
+def turn_case(trial, tight, repeat):
+    """Inject wheel scale and heading errors at the axle before changing frames."""
+    start = course.START
+    trial.rng = np.random.RandomState(20261227 + repeat)
+    trial.mask_count = 0
+    for _ in range(14):
+        trial.scan(start, 0, 0, 0)
+    trial.seed(start)
+    for _ in range(14):
+        trial.scan(start, 0, 0, 0, force=True)
+    x, y, t = center_to_rear((start.x, start.y, start.yaw))
+    u = v = w = 0.
+    errors, issues = [], Counter()
+    for i in range(526 if tight else 476):
+        reverse = tight and i >= 263
+        j = 525 - i if reverse else i
+        ds = -.008 if reverse else .008
+        if tight:
+            da = (.019 if reverse else -.019) if 160 <= j < 242 else 0.
+            ds_odo, da_odo = ds * .973, da * .967 - .00012
+        else:
+            da = -.0091 if 146 <= j < 315 else 0.
+            ds_odo, da_odo = ds * 1.025, da * 1.028 + .00007
+        x += ds * math.cos(t + da/2)
+        y += ds * math.sin(t + da/2)
+        t += da
+        u += ds_odo * math.cos(w + da_odo/2)
+        v += ds_odo * math.sin(w + da_odo/2)
+        w += da_odo
+        truth = course.Pose(*rear_to_center((x, y, t)))
+        ox, oy, yaw = centered_track_pose((u, v, w))
+        f = trial.scan(truth, ox, yaw, ds * 10, odom_y=oy)
+        errors.append(error(truth, trial.r.amcl[2]))
+        issues[f.get("localization_issue") or "ok"] += 1
+    return dict(case="tight_reverse" if tight else "approach", frames=len(errors),
+                issues=issues, p95=np.percentile(errors, 95, axis=0).round(2).tolist())
+
+
 def error(truth, estimate):
     p = course.Pose(*estimate)
     lateral = -(p.x - truth.x) * math.sin(truth.yaw) + (p.y - truth.y) * math.cos(truth.yaw)
@@ -351,6 +393,7 @@ def main():
     parser.add_argument("--g6-mask", type=Path,
                         help="Offline diagnostic only. Replay observed return masks on synthetic ranges.")
     profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--turns", choices=("baseline", "trial"))
     profile.add_argument("--rviz", action="store_true", help="Stationary private desktop matcher")
     profile.add_argument("--candidate", action="store_true",
                         help="Compare a narrower hit model with more particles, offline only")
@@ -365,6 +408,8 @@ def main():
     if args.rviz:
         return preview_trials(g6_masks(args.g6_mask) if args.g6_mask else None, args.repeats)
     params = yaml.safe_load(PARAMS.read_text())
+    if args.turns == "trial":
+        params.update(yaml.safe_load(PARAMS.with_name("amcl_trial.yaml").read_text()))
     if args.candidate:
         params.update(laser_sigma_hit=0.065, laser_max_beams=120, min_particles=700)
     print(json.dumps(dict(candidate=args.candidate, metrics=["position_cm", "yaw_deg", "lateral_cm"])))
@@ -376,6 +421,12 @@ def main():
                               note="独立 AMCL 仅用于离线诊断。真实单圈扫描会被生产门限拦截。",
                               synthetic_timing=True, sequential_cycling=True), ensure_ascii=False))
     trial = Trial(masks)
+    if args.turns:
+        for i in range(args.repeats):
+            for tight in (False, True):
+                print(json.dumps(dict(profile=args.turns, repeat=i+1, **turn_case(trial, tight, i)),
+                                 ensure_ascii=False))
+        return
     ramp = course.course("B")[1].target
     cases = [("start", course.START, 0.60, 0.12), ("ramp", ramp, 1.26, 0.14)]
     for bay in ("A", "B"):

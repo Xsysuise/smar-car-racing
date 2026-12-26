@@ -588,6 +588,25 @@ class VehicleControl(TestCase):
         self.assertEqual(publish.call_count, 2)
 
     @patch.object(course, "CALIBRATED", True)
+    def test_trial_rejects_transient_planner_reversal_and_logs_actual_reason(self):
+        gate, publish = self.prepare_gate()
+        gate.trial = lambda: True
+        gate.receive(message(PLANNER, .05))
+        gate.receive(message(PLANNER, 0.))
+        gate.receive(message(PLANNER, -.03))
+        self.assertFalse(self.reader.run.revoked)
+        self.assertIn("-0.0300", gate.stops[-1][1])
+        for _ in range(2):
+            self.now += .05
+            gate.receive(message(PLANNER, .05))
+        self.assertEqual([c.args[0].linear.x for c in publish.call_args_list], [.05, 0., .05])
+        gate.receive(message(PLANNER, 0., .2))
+        self.assertEqual(publish.call_args.args[0].linear.x, 0.)
+        gate.receive(message("/foreign", .04))
+        self.reader.run.watchdog()
+        self.assertIn("来源异常", self.reader.run.mission.reason)
+
+    @patch.object(course, "CALIBRATED", True)
     def test_invalid_first_twist_is_never_forwarded(self):
         gate, publish = self.prepare_gate()
         for bad in (

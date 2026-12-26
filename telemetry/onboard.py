@@ -60,7 +60,9 @@ def operation(cmd):
                 return "relocate"
         if fields == {"change_bay", "run_id"} and cmd["change_bay"] in ("A", "B"):
             return "change_bay"
-        if (fields == {"trial_continue", "run_id"} and type(cmd["trial_continue"]) is int
+        if (fields - {"hold_id"} == {"trial_continue", "run_id"}
+                and ("hold_id" not in fields or (type(cmd["hold_id"]) is int and cmd["hold_id"] > 0))
+                and type(cmd["trial_continue"]) is int
                 and cmd["trial_continue"] >= 0 and isinstance(cmd["run_id"], str)
                 and cmd["run_id"].isascii() and cmd["run_id"].isalnum() and len(cmd["run_id"]) <= 64):
             return "trial_continue"

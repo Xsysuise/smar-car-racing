@@ -267,6 +267,7 @@ class Run:
         self.trial_waiting = False
         self.pending = None
         self.revoked = False
+        self.revoke_reason = ""
         self.emergency = None
         self.authorized = lambda key: True
         self.check_sensors = lambda leg: True
@@ -315,21 +316,26 @@ class Run:
         self.status = dict(self.status, bay=pending.bay, state="ABORTED", detail=reason)
         pending.discard()
 
-    def continue_trial(self, run_id, index):
+    def continue_trial(self, run_id, index, hold_id=None):
         """Authorize one next-leg check. Only the next fresh vehicle tick can dispatch."""
         with self.lock:
             m, now = self.mission, time.monotonic()
-            if (not self.resident or not m or not m.trial or m.state != "AWAITING"
+            resuming = m and m.state == "OBSTACLE_HOLD"
+            if (not self.resident or not m or not m.trial
+                    or not ((resuming and type(hold_id) is int and hold_id == m.hold_id)
+                            or (m.state == "AWAITING" and hold_id is None and m.index + 1 < len(m.legs)))
                     or m.active or self.revoked or self.unconfirmed or self.continuation
                     or not isinstance(run_id, str) or not run_id or run_id != self.key
-                    or type(index) is not int or index != m.index or index + 1 >= len(m.legs)
+                    or type(index) is not int or index != m.index
                     or not self.authorized(run_id) or now >= self.deadline):
                 return "拒绝继续，任务编号、已完成路段或停车授权已变化"
             if self.trial_waiting:
                 return "拒绝继续，请在观测恢复后重新确认"
             if self.status.get("confirmation_issue"):
                 return "拒绝继续，" + self.status["confirmation_issue"] + "，恢复后请重新确认"
-            self.continuation = (run_id, index, now)
+            self.continuation = (run_id, index, now, hold_id)
+            if resuming:
+                return "已接受继续请求，等待车端复核停稳与当前路段净空"
             return "已接受本段确认，等待车端复核停稳与下一段安全条件"
 
     def change_dwell(self, run_id, change):
@@ -407,7 +413,7 @@ class Run:
             self.revoked = True
             if self.lock.acquire(blocking=False):
                 try:
-                    self.cancel("控制授权或心跳中断")
+                    self.cancel(self.revoke_reason or "控制授权或心跳中断")
                 finally:
                     self.lock.release()
             else:
@@ -470,6 +476,7 @@ class Run:
                 self.trial_waiting = False
                 self.emergency = None
                 self.revoked = False
+                self.revoke_reason = ""
                 trial = request.get("trial") is True
                 self.status = dict(
                     id=key, bay=request.get("bay"), dwell=dict.fromkeys(DWELL_LEGS, 2),
@@ -561,21 +568,26 @@ class Run:
                        and (not m.trial or self.resident)
                        and (request or {}).get("trial", m.trial) is m.trial)
             confirmed, self.continuation = self.continuation, None
+            if self.revoked and self.revoke_reason:
+                m.fail(self.revoke_reason, abort=True)
             gap = ""
+            side = "rear" if m.leg.speed < 0 else "front"
+            blocked = False
             if m.trial and self.resident and m.state in TRIAL_HOLD_STATES:
-                obstacle = "rear_obstacle" if m.leg.speed < 0 else "front_obstacle"
-                if not frame.get(obstacle):
+                blocked = bool(frame.get(side + "_obstacle")) and m.state != "AWAITING"
+                if not blocked:
                     gap = trial_gap(frame)
                     if (not gap and not frame.get("localization_issue") and not frame.get("scan_issue")
                             and frame.get("rear_clear" if m.leg.speed < 0 else "front_clear") is True):
                         # Keep the current goal during a short-lived rise in
                         # uncertainty. The gate still enforces axis_check.
                         gap = axis_check(frame, m.leg)
-            # One hold state, no independent two-second failure timer.
-            # No movement can pass the gate during a hold. The current leg
-            # still owns its deadline; lost streams and obstacles are faults.
-            self.trial_waiting = bool(gap)
-            advance = bool(confirmed and not gap and m.trial and m.state == "AWAITING"
+            # Sensor gaps retain the goal. A real obstacle cancels it and
+            # latches a separate confirmation, even if the next scan clears.
+            self.trial_waiting = bool(gap or blocked)
+            advance = bool(confirmed and not gap and not blocked and m.trial
+                           and ((m.state == "AWAITING" and confirmed[3] is None)
+                                or (m.state == "OBSTACLE_HOLD" and confirmed[3] == m.hold_id))
                            and confirmed[:2] == (key, m.index) and 0 <= now - confirmed[2] < .28)
             lapse = self.resident and not m.trial and not new and scan_lapse(frame)
             # A parked checkpoint has no active goal. Check the next
@@ -585,7 +597,7 @@ class Run:
             if waiting:
                 checkpoint_issue = segment_issue(frame, m.legs[m.index + 1], confirming=True)
                 advance = advance and not checkpoint_issue
-            elif not gap:
+            elif not gap and not blocked and m.state != "OBSTACLE_HOLD":
                 issue = segment_issue(frame, m.leg) or issue
             if not issue and not lapse and not gap:
                 issue = ("激光断流超时" if frame.get("scan_age", 99) >= 3.0
@@ -619,6 +631,9 @@ class Run:
                 frame["grid"] == GRID,
                 frame["costmap"],
                 frame["rear_clear"] if "rear_clear" in frame else rear_clear(frame["scan"]),
+                blocked=blocked,
+                direction_clear=(m.state == "OBSTACLE_HOLD" and frame.get(side + "_clear") is True and not blocked
+                                 and not segment_issue(frame, m.leg, confirming=True)),
                 scan_seq=(frame.get("scan") or {}).get("seq"),
                 scan_lapse=lapse,
             )
@@ -643,6 +658,13 @@ class Run:
                     self.status["detail"] = "保持停车，等待恢复 · " + hold_detail(gap, m.leg.speed < 0)
                     if m.state == "AWAITING":
                         self.status["detail"] += "，恢复后请重新确认"
+                if m.state == "OBSTACLE_HOLD":
+                    self.status.update(hold_id=m.hold_id, next_name=m.leg.name)
+                    if gap or m.hold_issue:
+                        reason = hold_detail(gap, m.leg.speed < 0) if gap else m.hold_issue
+                        self.status.update(confirmation_issue=reason, detail="近障停车 · " + reason)
+                    else:
+                        self.status["detail"] = "净空已恢复，点击继续「" + m.leg.name + "」"
                 if m.state == "AWAITING":
                     next_leg = m.legs[m.index + 1]
                     self.status["next_name"] = next_leg.name

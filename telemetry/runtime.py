@@ -190,9 +190,12 @@ class VehicleLoop:
         if "trial_continue" in cmd:
             # A reconnected operator can confirm this exact run and checkpoint.
             # Run.continue_trial validates the paused state and consumes one click.
-            if not (fresh and idle and set(cmd) == {"manual", "key", "trial_continue", "run_id"}
+            if not (fresh and idle and set(cmd) - {"hold_id"} == {"manual", "key", "trial_continue", "run_id"}
+                    and ("hold_id" not in cmd or (type(cmd["hold_id"]) is int and cmd["hold_id"] > 0))
                     and self.authorized(cmd["run_id"])):
                 return c.observe("拒绝继续，分段测试授权已失效")
+            if "hold_id" in cmd:
+                return c.observe(run.continue_trial(cmd["run_id"], cmd["trial_continue"], cmd["hold_id"]))
             return c.observe(run.continue_trial(cmd["run_id"], cmd["trial_continue"]))
 
         if "change_dwell" in cmd:

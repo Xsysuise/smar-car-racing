@@ -140,6 +140,53 @@ class Onboard(TestCase):
         self.assertFalse(self.loop.authorized("lap"))
         nav.cancel.assert_called_once()
 
+    def test_obstacle_after_disconnect_waits_for_explicit_same_leg_resume(self):
+        self.location.launch_issue.return_value = ""
+        self.run.prepare_trial = lambda: True
+        nav = self.run.factory.return_value.nav
+        nav.result.return_value = "ACTIVE"
+        source = dict(front_obstacle=False, front_clear=True)
+
+        def sample(refresh):
+            f = dict(observations(), trial=True, route="team", **source)
+            f["scan"]["seq"] = time.monotonic_ns()
+            return f
+
+        def send(session, cmd):
+            now = time.monotonic()
+            return self.station.exchange(session, cmd, now, now)
+
+        def wait_state(state, ready=False):
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                s = self.run.status.copy()
+                if s.get("state") == state and (not ready or not s.get("confirmation_issue")):
+                    return s
+                time.sleep(.02)
+            self.fail(str(self.run.status))
+
+        self.c.sample = sample
+        owner, observer = object(), object()
+        send(owner, dict(IDLE, mission=dict(id="lap", bay="A", trial=True, launch=True)))
+        wait_state("NAVIGATING")
+        self.station.disconnect(owner)
+        source.update(front_obstacle=True, front_clear=False)
+        held = wait_state("OBSTACLE_HOLD")
+        cmd = dict(IDLE, trial_continue=0, run_id="lap", hold_id=held["hold_id"])
+        self.assertIn("拒绝", send(observer, cmd)["intervention"])
+        nav.result.return_value = "CANCELLED"
+        source.update(front_obstacle=False, front_clear=True)
+        wait_state("OBSTACLE_HOLD", ready=True)
+        self.assertTrue(self.station.mark.exists())
+        nav.send.assert_called_once()
+        nav.cancel.assert_called_once()
+        nav.result.return_value = "ACTIVE"
+        self.assertIn("已接受", send(observer, cmd)["intervention"])
+        self.assertEqual(wait_state("NAVIGATING")["index"], 0)
+        self.assertEqual(nav.send.call_count, 2)
+        self.assertIn("拒绝", send(observer, cmd)["intervention"])
+        send(observer, STOP)
+
     def test_only_start_session_can_maintain_a_verified_fix(self):
         owner, other = object(), object()
         loc = self.location

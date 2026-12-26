@@ -297,10 +297,14 @@ class Live:
         return {"token": self.token, "frame": self.count}
 
     @staticmethod
-    def trial_waiting(frame, key, index):
+    def trial_waiting(frame, key, index, hold_id=None):
         mission = frame.get("mission") or {}
+        checkpoint = mission.get("state") == "AWAITING" and hold_id is None
+        obstacle = (mission.get("state") == "OBSTACLE_HOLD" and type(hold_id) is int
+                    and hold_id > 0 and mission.get("hold_id") == hold_id)
         return (frame.get("trial") is True and mission.get("trial") is True
-                and mission.get("id") == key and mission.get("state") == "AWAITING"
+                and mission.get("id") == key and (checkpoint or obstacle)
+                and not mission.get("confirmation_issue") and not mission.get("trial_hold")
                 and type(index) is int and index >= 0 and type(mission.get("index")) is int
                 and mission["index"] == index and bool(mission.get("next_name"))
                 and stopped(frame) and 0 <= frame.get("odom_age", 99) <= 0.25)
@@ -329,10 +333,12 @@ class Live:
             self.queue(now, relocate=True)
         elif action == "trial_continue":
             index = p.get("index")
+            hold_id = p.get("hold_id")
             if (p.get("confirm") is not True or not self.task.key or p.get("run_id") != self.task.key
-                    or not self.trial_waiting(self.frame, self.task.key, index)):
-                raise ValueError("请重新核对本轮试车、停车状态及下一段")
-            self.queue(now, trial_continue=index, run_id=self.task.key)
+                    or not self.trial_waiting(self.frame, self.task.key, index, hold_id)):
+                raise ValueError("请重新核对本轮试车、停车状态及路段净空")
+            extra = {} if hold_id is None else {"hold_id": hold_id}
+            self.queue(now, trial_continue=index, run_id=self.task.key, **extra)
         elif action == "change_bay":
             if (
                 not self.task.key or p.get("run_id") != self.task.key
@@ -769,7 +775,8 @@ class Live:
                     not self.vehicle_online(now) or f.get("conflict") or f.get("unconfirmed")
                     or (running and running != self.task.key)
                     or ("trial_continue" in self.pending and
-                        not self.trial_waiting(f, self.task.key, self.pending["trial_continue"]))
+                        not self.trial_waiting(f, self.task.key, self.pending["trial_continue"],
+                                               self.pending.get("hold_id")))
                     or (self.pending.get("mission") and
                         (self.pending["mission"].get("trial") is True) != (f.get("trial") is True))
                     or (self.task.key and not self.pending.get("mission") and not running)

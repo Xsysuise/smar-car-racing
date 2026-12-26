@@ -1,0 +1,10 @@
+# The EKF propagates the rear axle and publishes at base_footprint, 0.1575 m
+# forward of it. The centre moves laterally on turns. Model that translation
+# independently of the measured yaw, without changing Ackermann steering.
+# Provisional noise coefficients from masked-scan simulation, trial only.
+odom_model_type: omni-corrected
+odom_alpha1: 0.05
+odom_alpha2: 0.04
+odom_alpha3: 0.10
+odom_alpha4: 0.02
+odom_alpha5: 0.06

@@ -52,6 +52,14 @@ class Leg:
 
 # Wall registration and lane corrections are documented in calibration.md.
 START = Pose(-1.082, 5.312, 0.0)
+
+# The deck touches the inner barrier, toward the start (+Y). Its edges
+# cannot be inferred from /map. Only use this offset for rehearsals.
+RAMP_LANE_Y = 0.275
+RAMP_INWARD = 0.210
+RAMP_Y = RAMP_LANE_Y + RAMP_INWARD
+RAMP_LATERAL_LIMIT = 0.030
+RAMP_HEADING_LIMIT = 0.050
 STAGES = ("装货", "过坡", "卸货", "绕障", "倒库", "出库", "返程")
 
 
@@ -66,14 +74,23 @@ def course(bay):
             "entry",
             "过坡",
             "坡前对正",
-            Pose(-0.206, 0.275, radians(180)),
+            Pose(-0.206, RAMP_Y, radians(180)),
             0.14,
             48,
-            tolerance=0.045,
-            heading=0.07,
+            tolerance=RAMP_LATERAL_LIMIT,
+            heading=RAMP_HEADING_LIMIT,
             handles=(32, 20),
         ),
-        Leg("cross", "过坡", "直行离坡", Pose(-2.585, 0.275, radians(180)), 0.14, 24, retries=0),
+        Leg(
+            "cross",
+            "过坡",
+            "直行离坡",
+            Pose(-2.585, RAMP_Y, radians(180)),
+            0.14,
+            24,
+            heading=RAMP_HEADING_LIMIT,
+            retries=0,
+        ),
         Leg("unload", "卸货", "卸货区停车", Pose(-3.358, 2.056, radians(90)), 0.15, 35, 2, handles=(18, 20)),
         Leg("outer", "绕障", "外侧绕行", landmark(143, 113, 0), 0.14, 35, handles=(19, 12)),
         Leg("island", "绕障", "绕过隔板", landmark(155, 130, -90), 0.13, 25, handles=(9, 13)),

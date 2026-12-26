@@ -348,6 +348,20 @@ class ControlTests(TestCase):
 
 
 class NativeRvizTests(TestCase):
+    def test_exports_follow_browser_heartbeat(self):
+        renderer = Renderer(True)
+        renderer.sent = 0
+        stream = BytesIO()
+        renderer.send_local(stream, "shared")
+        self.assertEqual(stream.getvalue(), b"")
+        for t in (1.0, 1.1, 1.2, 1.5):
+            renderer.watch("shared", t)
+        renderer.send_local(stream, "shared")
+        self.assertEqual(stream.getvalue().count(b"watch"), 2)
+        renderer.watch("shared",2.0)
+        renderer.send_local(stream, "team")
+        self.assertEqual(stream.getvalue().count(b"watch"), 2)
+
     def test_gl_renderer_and_frame_protocol(self):
         r = Renderer(False)
         for gpu in (b"llvmpipe", b"Intel", b"NVIDIA GeForce TEST/PCIe"):

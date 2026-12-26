@@ -72,6 +72,8 @@ class Live:
         self.until = self.pressed = 0
 
     def reset(self, bay=None, keep_view=False):
+        if self.task.key:
+            self.renderer.localization_action(self.profile, "stop")
         self.task.disconnected()
         if not keep_view:
             self.view = None
@@ -156,8 +158,11 @@ class Live:
             self.control(now)
             if action == "watch":
                 self.watched = now
+                self.renderer.watch(self.profile, now)
                 return self.state()
             if action == "stop":
+                if self.task.active:
+                    self.renderer.localization_action(self.profile, "stop")
                 self.task.stop()
                 self.release()
                 return {"ok": True}
@@ -208,11 +213,24 @@ class Live:
             if self.task.preparing and action not in (
                 "task_launch",
                 "relocate",
+                "relocate_stop",
                 "task_reset",
             ):
                 raise ValueError("请先退出起点定位")
+            if action == "relocate_stop":
+                self.renderer.localization_action(
+                    self.profile, "stop", task=self.task.preparing
+                )
+                self.location = None
+                self.revision += 1
+                return self.state()
             if action == "task_launch" and p.get("confirm") is True:
                 self.task.launch(self, now)
+                self.renderer.localization_action(
+                    self.profile,
+                    "track" if self.task.key else "stop",
+                    task=self.task.preparing,
+                )
                 self.revision += 1
                 return self.state()
             if action in (
@@ -251,9 +269,17 @@ class Live:
                 self.task = Task()
             if action in ("map", "relocate"):
                 if action == "map":
-                    self.renderer.load_map(config)
+                    self.renderer.load_map(
+                        dict(config, task=True) if self.task.preparing else config
+                    )
                 else:
-                    self.renderer.relocate(self.profile, maps.pose_request(p))
+                    self.renderer.relocate(
+                        self.profile, maps.pose_request(p), task=self.task.preparing
+                    )
+                    if self.task.preparing:
+                        self.task.status = dict(
+                            state="LOCALIZING", detail="重新检查起点"
+                        )
                 self.observer = Observer(self.digest, self.observer.bay)
                 self.location = None
                 self.revision += 1
@@ -378,7 +404,10 @@ class Live:
         self.count += 1
         self.received = now
         self.frame = f
+        was_active = bool(self.task.key)
         self.task.accept(f)
+        if was_active and not self.task.key:
+            self.renderer.localization_action(self.profile, "stop")
         pic = self.renderer.current(self.profile)
         meta = (pic.meta or {}) if pic and now - pic.received < 0.6 else {}
         attempt = (meta.get("id"), meta.get("attempt"))
@@ -394,9 +423,13 @@ class Live:
         observed = f
         if mode != "live":
             # A seed alone must never advance the course state machine.
+            coasting = meta.get("state") == "done" or (
+                not meta.get("running") and meta.get("verified") is True
+            )
             confirmed = (
                 mode == "race"
-                and meta.get("state") == "matched"
+                and (meta.get("state") == "matched" or coasting)
+                and meta.get("command", 0) == self.renderer.command
                 and f["odom"]
                 and self.renderer.fresh(self.profile, now)
             )
@@ -404,7 +437,7 @@ class Live:
                 f,
                 grid=self.digest if confirmed else "local",
                 mapped=meta.get("pose") if confirmed else None,
-                method="AMCL",
+                method="DR" if coasting else "AMCL",
             )
         self.location = self.observer.update(observed, now)
         if mode != "live" and not self.location["pose"]:

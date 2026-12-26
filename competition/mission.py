@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from math import cos, isfinite, sin
 from typing import Protocol
 
-from .course import Pose, START, course
+from .course import RAMP_LATERAL_LIMIT, START, Pose, course
 
 LIMIT = 300
 TERMINAL = {"FINISHED", "FAILED", "ABORTED", "UNCONFIRMED"}
@@ -212,8 +212,9 @@ class Mission:
         if leg.key in ("cross", "park", "exit"):
             target = leg.target
             cross = abs((p.x - target.x) * sin(target.yaw) - (p.y - target.y) * cos(target.yaw))
-            limit = 0.065 if leg.key == "cross" else 0.035
-            if cross > limit or p.error(target) > 0.12:
+            limit = RAMP_LATERAL_LIMIT if leg.key == "cross" else 0.035
+            heading = leg.heading if leg.key == "cross" else 0.12
+            if cross > limit or p.error(target) > heading:
                 return self.fail("偏离坡道或库位轴线")
         if leg.key == "park":
             self.reverse = self.origin - r.travel

@@ -209,10 +209,16 @@
     const pose = live ? (frame === "map" ? state.sample?.mapped : state.sample?.odom) : m.pose;
     text("pose", pose && m.state !== "pick" ? "X " + fmt(pose[0]) + "  Y " + fmt(pose[1]) + " m  " + fmt(pose[2] * 180 / Math.PI, 0) + "°"
       : frame ? frame + " · 等待位姿" : "等待 TF");
-    const labels = {mapping:"GMapping 建图",loading:"加载中",live:frame === "map" ? "车端定位" : "里程计",
-      matched:"AMCL 已匹配", weak:"匹配不足", pick:"请指定位姿", odom:"相对里程计", seeding:"初始估计 · 匹配中"};
-    text("match", (labels[m.state] || "等待定位") + (m.quality != null ? " · " + m.quality + "%" : ""));
-    $("match").className = m.state === "matched" ? "good" : ["weak","pick","seeding"].includes(m.state) ? "warn" : "";
+    const labels = {done:"定位完成 · 里程计推算",timeout:"定位超时 · 已停止",cancelled:"定位已停止 · 里程计推算",
+      failed:"定位失败 · 请重试",interrupted:"上次定位已中断",mapping:"GMapping 建图",loading:"加载中",live:frame === "map" ? "车端定位" : "里程计",
+      matched:m.purpose==="tracking" ? "AMCL 跟踪中" : "起点已匹配 · 等待确认",
+      weak:"匹配不足", pick:"请指定位姿", odom:"相对里程计", seeding:"定位中"};
+    $("match").title = m.running ? "本机 AMCL 匹配中，百分比为激光端点吻合率" :
+      m.state === "done" ? "AMCL 已退出，百分比为结束时的吻合率。当前位置由里程计推算" : "";
+    const countdown = m.running && m.remaining != null ? " · 剩余 " + m.remaining + " s" : "";
+    text("match", (labels[m.state] || "等待定位") + countdown + (m.quality != null ? " · " + m.quality + "%" : ""));
+    $("match").className = ["matched","done"].includes(m.state) ? "good" :
+      ["weak","pick","seeding","timeout","failed","interrupted"].includes(m.state) ? "warn" : "";
     const notes = {no_map:"尚无车端地图",no_pose:"请先在地图上指定位姿",occupied:"起点落在障碍物或未知区域，请重新指定"};
     if (m.note && m.note !== lastNote) notify(notes[m.note] || m.note);
     lastNote = m.note || "";
@@ -224,8 +230,12 @@
     $("resetStart").hidden = m.mode !== "race";
     $("resetStart").disabled = state.armed || !seen;
     $("pick").disabled = state.armed || !seen || !m.basis;
-    $("relocate").disabled = state.armed || !seen || m.state === "pick" || (live && !state.sample?.grid);
-    text("relocate", m.mode === "blank" ? "里程归零" : "重定位");
+    const matching = m.running && m.purpose !== "tracking";
+    $("relocate").disabled = state.armed || (!matching && (!seen || m.state === "pick" || (live && !state.sample?.grid)));
+    $("relocate").classList.toggle("matching", !!matching);
+    $("relocate").title = matching ? "结束本机 AMCL，保留当前地图和里程计观察" :
+      m.mode === "blank" ? "以当前位置为里程计原点" : "从当前位姿匹配一次，12 秒内未匹配会自动停止";
+    text("relocate", matching ? "停止定位" : m.mode === "blank" ? "里程归零" : "重定位");
     if (picking && $("pick").disabled) setPicking(false);
     for (const id of ["view", "plus", "minus"]) $(id).disabled = !seen;
   }
@@ -310,7 +320,7 @@
       state.message ||
         [
           dr
-            ? "起点对齐后按里程计推算，位置可能漂移"
+            ? "按里程计推算，位置可能漂移"
             : xy
               ? "期末地图已匹配"
               : "未对齐期末地图，暂停阶段估计",
@@ -368,9 +378,11 @@
     const label = {IDLE:"待命",LOCALIZING:"起点定位",BLOCKED:"未放行",STOPPING:"停车核验",ABORTED:"已取消",
       UNCONFIRMED:"核查停车",FAILED:"失败",FINISHED:"已完成"}[t.state] || "执行中";
     flag("taskFlag",label,["UNCONFIRMED","BLOCKED","FAILED"].includes(t.state) ? "warn" : t.active ? "good" : "");
-    details("taskDetail",t.state==="LOCALIZING" ? (state.map.state==="matched" ? "已匹配，请核对起点和车头方向" : "正在起点定位，可在 RViz 指定位姿") :
+    const retry = retryLocalization();
+    details("taskDetail",t.state==="LOCALIZING" ? (retry ? "定位已结束，请重新定位并核对起点" :
+      state.map.state==="matched" ? "已匹配，请核对起点和车头方向" : "正在起点定位，可在 RViz 指定位姿") :
       t.detail || "加载期末图，确认起点定位后执行 " + state.bay + " 库路线");
-    text("begin",driving ? "停止任务" : t.preparing ? t.state==="BLOCKED" ? "重新检查并启动" : "结束定位并启动" : "开始任务");
+    text("begin",driving ? "停止任务" : retry ? "重新定位起点" : t.preparing ? "结束定位并启动" : "开始任务");
     $("begin").disabled = mapping || state.armed || t.state==="STOPPING" || !!pendingClaim;
     $("abortTask").hidden = !t.preparing;
     flag("driveFlag",mine ? "已接管" : pendingClaim ? "交接中" : "未接管",mine ? "good" : "");
@@ -392,11 +404,16 @@
     details("surveyDetail",mapping ? state.armed ? "请先退出手动控制，再保存地图" : state.map.note || (state.map.updates ? "地图已更新 "+state.map.updates+" 次，可手动驾驶探索" : "等待首张激光栅格图") :
       s.file ? "run/maps/"+s.file : "从空白图开始，手动探索后保存到 run/maps");
   }
+  function retryLocalization() {
+    return state.task.preparing && (state.task.state === "BLOCKED" ||
+      ["timeout","failed","cancelled","interrupted"].includes(state.map.state));
+  }
   $("begin").onclick = async () => {
     setPicking(false);
     const t = state.task, revision = state.revision;
     if (!t.active) return choose("task_start");
     if (!t.preparing) return $("stop").click();
+    if (retryLocalization()) return choose("task_reset");
     if (await ask("结束定位并启动任务", "目标为 "+state.bay+" 库。检查通过后小车会立即行驶，请确认起点和车头方向正确、赛道已清空，并已取得控制权。","确认并检查"))
       await choose("task_launch",{confirm:true,revision});
   };
@@ -632,6 +649,7 @@
   $("pick").onclick = () => setPicking(!picking);
   $("relocate").onclick = () => {
     setPicking(false);
+    if (state.map.running) return choose("relocate_stop");
     if (state.map.mode === "blank") return loadMap("blank");
     choose("relocate");
   };

@@ -91,10 +91,15 @@ class Renderer:
         self.sequence = 0
         self.gpu = ""
         self.source = None
+        self.next_watch = 0.0
         self.selected = dict(id=0, mode="live")
+        self.loaded = None
+        self.command = 0
+        self.lifecycle = queue.SimpleQueue()
         self.sent = None
 
     def load_map(self, config):
+        self.command = 0
         self.selected = dict(config, id=self.selected["id"] + 1)
 
     def current(self, profile):
@@ -106,16 +111,28 @@ class Renderer:
         ):
             return pic
 
-    def relocate(self, profile, pose):
+    def relocate(self, profile, pose, task=False):
         if not self.current(profile) or self.source != profile:
             raise ValueError("请等待当前地图加载完成")
         raw = json.dumps(
-            dict(id=self.selected["id"], pose=pose), allow_nan=False
+            dict(
+                id=self.selected["id"], pose=pose, task=task, command=self.command + 1
+            ),
+            allow_nan=False,
         ).encode()
         try:
             self.actions.put_nowait((profile, b"P", raw))
+            self.command += 1
         except queue.Full:
             raise ValueError("视图更新中") from None
+
+    def localization_action(self, profile, action, task=False):
+        # Stop and handoff must remain available even during a queue of camera pans.
+        self.command += 1
+        raw = json.dumps(
+            dict(id=self.selected["id"], action=action, task=task, command=self.command)
+        ).encode()
+        self.lifecycle.put((profile, b"P", raw))
 
     def fresh(self, profile, now):
         pic = self.current(profile)
@@ -139,6 +156,16 @@ class Renderer:
             ),
             None,
         )
+
+    def watch(self, profile, now):
+        # The desktop uses the GPU directly. Only an observing web page
+        # needs a periodic framebuffer readback, JPEG encode and pipe write.
+        if now >= self.next_watch:
+            try:
+                self.actions.put_nowait((profile, b"V", b"watch"))
+            except queue.Full:
+                return
+            self.next_watch = now + 0.4
 
     def camera(self, profile, payload):
         mode = payload.get("mode")
@@ -196,15 +223,19 @@ class Renderer:
     def send_local(self, dest, profile):
         config = self.selected
         if self.sent != config["id"]:
+            if self.loaded == config["id"]:
+                # Restoring RViz after a crash never reissues a previous localization.
+                config = dict(config, resume=True)
             raw = json.dumps(config, allow_nan=False, separators=(",", ":")).encode()
             dest.write(struct.pack(">cI", b"L", len(raw)) + raw)
             dest.flush()
-            self.sent = config["id"]
-        while not self.actions.empty():
-            source, kind, raw = self.actions.get_nowait()
-            if source == profile:
-                dest.write(struct.pack(">cI", kind, len(raw)) + raw)
-                dest.flush()
+            self.sent = self.loaded = config["id"]
+        for commands in (self.lifecycle, self.actions):
+            while not commands.empty():
+                source, kind, raw = commands.get_nowait()
+                if source == profile:
+                    dest.write(struct.pack(">cI", kind, len(raw)) + raw)
+                    dest.flush()
 
     def pump(self, src, dest, profile, active):
         while active():

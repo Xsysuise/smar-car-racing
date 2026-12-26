@@ -13,6 +13,7 @@ from math import atan2, cos, hypot, sin
 import numpy as np
 import rospy
 import tf2_ros
+from amcl import Matcher
 from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
 from nav_msgs.msg import OccupancyGrid
 from scipy.ndimage import distance_transform_edt
@@ -69,6 +70,10 @@ class Localization:
         self.lock = threading.RLock()
         self.display = display
         self.survey = None
+        self.matcher = Matcher()
+        self.task = False
+        self.verified = False
+        self.command = 0
         self.live = self.grid = self.offset = self.seed = self.scan = self.pose = None
         self.epoch = self.count = self.attempt = 0
         self.mode = "live"
@@ -83,7 +88,7 @@ class Localization:
             "/race/amcl_map", OccupancyGrid, queue_size=1, latch=True
         )
         self.seed_pub = rospy.Publisher(
-            "/race/seed", PoseWithCovarianceStamped, queue_size=1, latch=True
+            "/race/seed", PoseWithCovarianceStamped, queue_size=1, latch=False
         )
         self.subs = [
             rospy.Subscriber("/scan", LaserScan, self.on_scan, queue_size=2),
@@ -134,6 +139,10 @@ class Localization:
             if self.survey:
                 self.survey.close()
                 self.survey = None
+            self.matcher.finish("idle")
+            self.command = 0
+            self.verified = False
+            self.task = cfg.get("task", False)
             self.epoch = cfg["id"]
             self.mode = cfg["mode"]
             self.note = ""
@@ -148,11 +157,11 @@ class Localization:
                     empty.header.frame_id = "odom"
                     self.display.publish(empty)
                 return
-            self.prepare(make_grid(cfg), cfg.get("seed"))
+            self.prepare(make_grid(cfg), cfg.get("seed"), cfg.get("resume", False))
             if self.mode == "mapping":
                 self.survey = Survey(self, cfg["session"])
 
-    def prepare(self, grid, seed):
+    def prepare(self, grid, seed, resume=False):
         self.grid = grid
         grid.header.frame_id = "local_map"
         grid.header.stamp = rospy.Time.now()
@@ -187,9 +196,11 @@ class Localization:
             ]
             self.reset(seed, waiting=True)
         else:
-            self.reset(seed)
+            self.reset(seed, resume=resume)
 
-    def reset(self, seed, waiting=False):
+    def reset(self, seed, waiting=False, resume=False):
+        self.matcher.finish("idle")
+        self.verified = False
         self.attempt += 1
         self.seed = seed
         self.pose = self.offset = None
@@ -201,6 +212,15 @@ class Localization:
         self.note = ""
         self.started = rospy.Time.now()
         self.seed_sent = False
+        if self.mode in ("blank", "mapping") or waiting:
+            return
+        if resume:
+            self.matcher.finish("interrupted")
+        elif not self.free(seed):
+            self.note = "occupied"
+            self.waiting = True
+        else:
+            self.matcher.start(self.attempt, self.task)
 
     def on_initial(self, msg):
         p = msg.pose.pose
@@ -223,6 +243,22 @@ class Localization:
         with self.lock:
             if self.survey or request["id"] != self.epoch:
                 return
+            if "command" in request:
+                if request["command"] <= self.command:
+                    return
+                self.command = request["command"]
+            action = request.get("action")
+            if action == "stop":
+                if self.matcher.running:
+                    self.matcher.finish("cancelled")
+                self.task = request.get("task", False)
+                self.note = ""
+                return
+            if action == "track":
+                self.matcher.track()
+                return
+            if "task" in request:
+                self.task = request["task"]
             seed = request.get("pose")
             if self.mode == "live":
                 if not self.live:
@@ -235,14 +271,13 @@ class Localization:
                     return
                 self.mode = "snapshot"
                 self.prepare(grid, seed)
-            else:
-                seed = seed or self.pose or self.seed
-            if self.mode not in ("blank", "mapping") and not self.free(seed):
-                self.note = "occupied"
-                if self.mode == "snapshot" and self.offset is None:
-                    self.waiting = True
                 return
-            self.reset(seed)
+            if self.waiting and seed is None:
+                self.note = "no_pose"
+                return
+            anchored = self.verified and seed is None and self.pose is not None
+            self.reset(seed or self.pose or self.seed)
+            self.verified = anchored and not self.waiting
 
     def publish_seed(self):
         msg = PoseWithCovarianceStamped()
@@ -287,14 +322,18 @@ class Localization:
     def on_estimate(self, msg):
         with self.lock:
             scan = self.scan
+            sample_age = (rospy.Time.now() - msg.header.stamp).to_sec()
             if (
-                self.mode in ("blank", "live", "mapping")
+                not self.matcher.running
+                or self.mode in ("blank", "live", "mapping")
                 or self.waiting
                 or not self.seed_sent
+                or (msg._connection_header or {}).get("callerid")
+                != "/race_amcl_" + str(self.attempt)
                 or not scan
                 or msg.header.stamp <= self.started
                 or abs((msg.header.stamp - scan.header.stamp).to_sec()) > 0.25
-                or not 0 <= (rospy.Time.now() - msg.header.stamp).to_sec() < 1.2
+                or not 0 <= sample_age < 1.2
             ):
                 return
             odom = self.base(stamp=msg.header.stamp)
@@ -323,9 +362,11 @@ class Localization:
                 self.count = 0
                 return
             self.count += 1
-            self.last_match = time.monotonic()
+            self.last_match = time.monotonic() - sample_age
             if self.count >= 3:
                 self.offset = compose(odom, inverse(estimate))
+                self.matcher.matched()
+                self.verified = self.matcher.state in ("done", "matched")
 
     def tick(self):
         now = time.monotonic()
@@ -334,7 +375,12 @@ class Localization:
         self.last_tick = now
         with self.lock:
             data = dict(
-                id=self.epoch, mode=self.mode, attempt=self.attempt, note=self.note
+                id=self.epoch,
+                mode=self.mode,
+                attempt=self.attempt,
+                note=self.note,
+                command=self.command,
+                **self.matcher.status(),
             )
             if self.mode != "live":
                 odom = self.base()
@@ -357,20 +403,23 @@ class Localization:
                         self.broadcaster.sendTransform(tf)
                         self.last_tf_stamp = tf.header.stamp
                     if (
-                        not self.seed_sent
+                        self.matcher.running
+                        and not self.seed_sent
                         and not self.waiting
                         and self.mode not in ("blank", "mapping")
                         and self.seed_pub.get_num_connections()
                         and (rospy.Time.now() - self.started).to_sec() > 0.35
                     ):
                         self.publish_seed()
-                if now - self.last_match > 2.0:
+                if now - self.last_match > 1.2:
                     self.count = 0
                 state = (
                     "odom"
                     if self.mode == "blank"
                     else "pick"
                     if self.waiting
+                    else self.matcher.state
+                    if not self.matcher.running
                     else "matched"
                     if self.count >= 3
                     else "weak"
@@ -380,11 +429,18 @@ class Localization:
                 data.update(
                     state=state,
                     extent=self.extent,
+                    verified=self.verified,
+                    matchAge=round(max(0, now - self.last_match), 3)
+                    if self.last_match
+                    else None,
                     pose=self.pose or self.seed,
                     quality=round(self.quality * 100)
-                    if self.quality is not None and now - self.last_score < 2
+                    if self.quality is not None
+                    and (now - self.last_score < 2 or state == "done")
                     else None,
                 )
+            else:
+                data["state"] = "live"
             if self.survey:
                 data.update(self.survey.status())
             self.status.publish(

@@ -64,6 +64,10 @@ class Operations(TestCase):
             id=r.selected["id"],
             mode=r.selected["mode"],
             state="matched",
+            running=True,
+            purpose="prepare",
+            matchAge=0.04,
+            command=r.command,
             pose=START,
             attempt=1,
         )

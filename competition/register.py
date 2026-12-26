@@ -6,7 +6,7 @@ from math import cos, pi, sin
 from pathlib import Path
 
 from . import check_map
-from .course import Leg, Pose, overlaps, preview_curve, traces
+from .course import RAMP_LANE_Y, Leg, Pose, overlaps, preview_curve, traces
 
 REFERENCE = "bd6ef4f7c6fc138a911cbb2619d7f871f8136c249e3fa182e713390c316304ae"
 KEYS = [
@@ -95,10 +95,12 @@ def compare(old, points):
 
     bay = poses["BAY"]
     approach = Pose(bay.x + 1.25 * cos(bay.yaw), bay.y + 1.25 * sin(bay.yaw), bay.yaw)
+    ramp = traces("B")[2]
     paths = {
+        "lane_center": [Pose(p.x, RAMP_LANE_Y, p.yaw) for p in ramp],
         "reference_ramp": straight(poses["ENTRY"], poses["EXIT"]),
         "reference_reverse": straight(approach, bay),
-        "course_ramp": traces("B")[2],
+        "course_ramp": ramp,
         "course_B": traces("B")[10],
         "course_A": traces("A")[10],
     }

@@ -17,14 +17,8 @@ for i in {1..50}; do
     sleep .1
 done
 rosparam set /use_sim_time true >&2
-/opt/ros/noetic/lib/amcl/amcl _use_map_topic:=true _tf_broadcast:=false \
-    _global_frame_id:=local_map _odom_frame_id:=odom _base_frame_id:=base_footprint \
-    _min_particles:=250 _max_particles:=1600 _resample_interval:=1 _update_min_d:=-1.0 \
-    _update_min_a:=-1.0 _laser_max_beams:=100 _save_pose_rate:=-1.0 \
-    map:=/race/amcl_map initialpose:=/race/seed </dev/null >&2 &
-amcl=$!
 python3 -u /renderer/render.py <&0 >&2 &
 relay=$!
 /build/viewport </dev/null &
 viewer=$!
-wait -n "$viewer" "$relay" "$amcl"
+wait -n "$viewer" "$relay"

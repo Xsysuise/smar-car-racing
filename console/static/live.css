@@ -1029,3 +1029,5 @@ dialog p {
   .operation {padding:15px 18px}
   .scene {min-height:clamp(415px,calc(100dvh - 525px),750px)}
 }
+
+#relocate.matching { background:#fff1df; border-color:#dd9254; color:#863b08 }

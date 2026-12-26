@@ -149,12 +149,21 @@ int main(int argc, char** argv) {
           }
         }
       });
+  // Heartbeats come only from visible web clients. The desktop can
+  // continue rendering on the GPU with no export to system memory.
+  ros::SteadyTime exportUntil;
+  auto exporting = [&]() { return ros::SteadyTime::now() < exportUntil; };
   auto commands = node.subscribe<std_msgs::String>(
       "/race/view", 10, [&](const std_msgs::String::ConstPtr& msg) {
         std::istringstream in(msg->data);
         std::string action;
         double a = 0, b = 0;
-        in >> action >> a >> b;
+        in >> action;
+        if (action == "watch") {
+          exportUntil = ros::SteadyTime::now() + ros::WallDuration(1.25);
+          return;
+        }
+        in >> a >> b;
         if (action == "fit") {
           fitMap(localization);
           return;
@@ -223,7 +232,7 @@ int main(int argc, char** argv) {
                                    : QString("%1  %2 s")
                                          .arg(lag > 2 ? "Scan stalled" : "Scan age")
                                          .arg(lag, 0, 'f', 2)));
-    manager->queueRender();
+    if (exporting()) manager->queueRender();
   });
   timer.start(80);
   auto copyImage = [&](Ogre::RenderTarget* target, Ogre::RenderTarget::FrameBuffer buffer) {
@@ -280,7 +289,7 @@ int main(int argc, char** argv) {
         return;
       }
     }
-    if (hidden()) return;
+    if (!exporting() || hidden()) return;
     auto* target = panel->getRenderWindow();
     auto* dpy = glXGetCurrentDisplay();
     auto drawable = glXGetCurrentDrawable();
@@ -298,7 +307,7 @@ int main(int argc, char** argv) {
   Ogre::TexturePtr texture;
   QTimer offscreen;
   QObject::connect(&offscreen, &QTimer::timeout, [&]() {
-    if (!hidden() || gpu.empty()) return;
+    if (!exporting() || !hidden() || gpu.empty()) return;
     auto* view = panel->getRenderWindow()->getViewport(0);
     if (!view || !view->getCamera()) return;
     if (texture.isNull()) {

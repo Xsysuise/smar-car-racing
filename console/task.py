@@ -36,6 +36,11 @@ class Task:
         if (
             meta.get("mode") != "race"
             or meta.get("state") != "matched"
+            or meta.get("running") is not True
+            or meta.get("purpose") != "prepare"
+            or meta.get("command", 0) != live.renderer.command
+            or meta.get("matchAge") is None
+            or not 0 <= meta["matchAge"] + now - pic.received <= 0.75
             or not at_start(meta.get("pose"))
             or not live.renderer.fresh(live.profile, now)
         ):

@@ -65,7 +65,8 @@ class Operations(TestCase):
             mode=r.selected["mode"],
             state="matched",
             running=True,
-            purpose="prepare",
+            purpose="tracking" if self.live.task.key else "prepare",
+            verified=True,
             matchAge=0.04,
             command=r.command,
             pose=START,
@@ -107,6 +108,8 @@ class Operations(TestCase):
     def test_manual_cannot_overlap_automation(self):
         self.begin()
         self.call("task_launch", confirm=True)
+        self.assertNotIn("mission", self.live.control(self.now))
+        self.feed()
         req = self.live.control(self.now)["mission"]
         self.assertTrue(req["launch"])
         self.live.task.sent = True
@@ -126,6 +129,108 @@ class Operations(TestCase):
         self.call("stop")
         self.assertFalse(self.live.task.active)
         self.assertNotIn("mission", self.live.control(self.now))
+
+    def test_prepare_and_blocked_keep_manual_authority(self):
+        token = self.call("arm", confirm="team")["token"]
+        self.feed(connected=True)
+        with patch("console.live.maps.selection", return_value=dict(mode="race")):
+            state = self.call("task_start", token=token)
+        self.assertTrue(state["armed"])
+        self.assertEqual(state["mode"], "manual")
+        self.feed(connected=True, planner=False)
+        with self.assertRaises(ValueError):
+            self.call("task_launch", confirm=True)
+        blocked = self.call("task_launch", confirm=True, token=token)
+        self.assertEqual(blocked["task"]["state"], "BLOCKED")
+        self.assertNotIn("owner", blocked)
+        self.assertTrue(blocked["armed"])
+        self.call("drive", token=token, n=1, key="w", frame=self.live.count)
+        self.assertEqual(self.live.control(self.now)["key"], "w")
+        self.call("disarm", token=token)
+        self.assertTrue(self.live.task.preparing)
+        with self.assertRaises(ValueError):
+            self.call("task_launch", confirm=True, token=token)
+        self.assertIn("token", self.call("arm", confirm="team"))
+
+    @patch.object(course, "CALIBRATED", True)
+    def test_one_owner_until_vehicle_ack_and_same_map_after_stop(self):
+        self.begin()
+        token = self.call("arm", confirm="team")["token"]
+        self.feed(connected=True)
+        self.call("drive", token=token, n=1, key="w", frame=self.live.count)
+        with self.assertRaises(ValueError):
+            self.call("task_launch", confirm=True, token=token)
+        self.call("drive", token=token, n=2, key="", frame=self.live.count)
+        result = self.call("task_launch", confirm=True, token=token)
+        self.assertEqual((result["mode"], result["armed"]), ("auto", False))
+        owner = result["owner"]
+        self.assertNotEqual(owner, self.live.task.key)
+        tracking = json.loads(self.live.renderer.lifecycle.get_nowait()[2])
+        self.assertEqual((tracking["action"], tracking["attempt"]), ("track", 1))
+        self.assertNotIn("mission", self.live.control(self.now))
+        self.feed()
+        request = self.live.control(self.now)["mission"]
+        self.live.task.sent = True
+        self.assertNotIn("owner", self.call("watch"))
+        self.assertTrue(self.call("watch", owner=owner)["autoOwned"])
+        self.call("disarm", token=token)
+        self.assertEqual(self.live.task.mode, "auto")
+        for _ in range(5):
+            self.now += 0.19
+            self.feed(mission=dict(id=request["id"], state="NAVIGATING"))
+            view = self.call("watch", owner=request["id"])
+            self.assertFalse(view["autoOwned"])
+        self.assertEqual(view["mode"], "stopping")
+        self.assertNotIn("mission", self.live.control(self.now))
+        self.assertFalse(self.call("watch", owner=owner)["autoOwned"])
+        self.feed(mission=dict(id=request["id"], state="ABORTED"))
+        self.assertEqual(self.live.task.mode, "manual")
+        self.assertEqual(result["map"]["id"], self.call("watch")["map"]["id"])
+        self.assertIn("token", self.call("arm", confirm="team"))
+
+    @patch.object(course, "CALIBRATED", True)
+    def test_tracking_must_ack_and_recheck_scan_before_launch(self):
+        self.begin()
+        self.call("task_launch", confirm=True)
+        self.feed(scan_age=1.2)
+        self.assertNotIn("mission", self.live.control(self.now))
+        self.assertEqual(self.live.task.mode, "manual")
+        self.assertEqual(self.live.task.status["state"], "BLOCKED")
+        self.feed()
+        self.assertNotIn("mission", self.live.control(self.now))
+
+    def test_stale_arm_and_launch_after_stop(self):
+        self.begin()
+        revision = self.live.revision
+        self.call("stop")
+        for action, confirm in (("arm", "team"), ("task_launch", True)):
+            with self.assertRaises(ValueError):
+                self.live.command(
+                    dict(action=action, confirm=confirm, revision=revision)
+                )
+
+    def test_unconfirmed_stop_needs_measured_rest_and_review_for_same_run(self):
+        pending = dict(unconfirmed="first", can_ack_stop=False, conflict=True)
+        self.feed(**pending)
+        self.assertEqual(self.call("watch")["mode"], "unconfirmed")
+        with self.assertRaises(ValueError):
+            self.call("arm", confirm="team", ackStop=True)
+        pending.update(can_ack_stop=True)
+        for _ in range(4):
+            self.now += 0.11
+            self.feed(**pending)
+        with self.assertRaises(ValueError):
+            self.call("arm", confirm="team")
+        token = self.call("arm", confirm="team", ackStop=True)["token"]
+        self.live.accept(frame(**pending), self.now, current_session=False)
+        packet = self.live.control(self.now)
+        self.assertEqual(packet, dict(manual=True, key="", ackStop="first"))
+        self.feed(connected=True)
+        self.assertNotIn("ackStop", self.live.control(self.now))
+        self.assertTrue(self.call("watch", token=token)["owned"])
+        self.feed(**dict(pending, unconfirmed="second"))
+        self.assertFalse(self.live.token)
+        self.assertEqual(self.live.task.mode, "unconfirmed")
 
     def test_car_double_checks_calibration(self):
         planner = Mock()

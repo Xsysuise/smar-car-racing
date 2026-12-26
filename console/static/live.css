@@ -477,6 +477,7 @@ canvas {
   position: relative;
   height: 42px;
   touch-action: none;
+  user-select: none;
   color: var(--mute);
   font: 12px var(--mono);
   padding: 0;
@@ -981,6 +982,7 @@ dialog p {
 .operation > div:last-child {display:flex;gap:7px;}
 .operation > div:last-child button:first-child {flex:1}
 .operation button {font-weight:600;height:36px}
+#begin.launch {color:#241802; background:var(--amber); border-color:var(--amber)}
 .rates label {display:grid;grid-template-columns:auto 1fr 80px;align-items:center;gap:8px}
 .rates output {text-align:right; font:13px var(--mono); color:var(--text)}
 .rates input {width:100%; min-width:0; margin:0; accent-color:var(--mint); cursor:pointer}

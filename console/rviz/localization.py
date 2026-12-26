@@ -249,13 +249,27 @@ class Localization:
                 self.command = request["command"]
             action = request.get("action")
             if action == "stop":
+                # id + attempt also identify the RViz view. Retain the grid,
+                # scans and last verified odom offset, never a launch match.
                 if self.matcher.running:
-                    self.matcher.finish("cancelled")
+                    self.matcher.finish("cancelled", background=True)
+                self.count = 0
+                self.last_match = self.last_score = 0
+                self.quality = None
                 self.task = request.get("task", False)
                 self.note = ""
                 return
             if action == "track":
-                self.matcher.track()
+                # A native RViz seed can change the attempt after web confirmation.
+                if (
+                    self.task
+                    and self.mode == "race"
+                    and request.get("attempt") == self.attempt
+                    and self.verified
+                    and self.count >= 3
+                    and 0 <= time.monotonic() - self.last_match <= 0.75
+                ):
+                    self.matcher.track()
                 return
             if "task" in request:
                 self.task = request["task"]
@@ -364,9 +378,11 @@ class Localization:
             self.count += 1
             self.last_match = time.monotonic() - sample_age
             if self.count >= 3:
-                self.offset = compose(odom, inverse(estimate))
                 self.matcher.matched()
-                self.verified = self.matcher.state in ("done", "matched")
+                # The process may have exited or timed out while scoring.
+                if self.matcher.state in ("done", "matched"):
+                    self.offset = compose(odom, inverse(estimate))
+                    self.verified = True
 
     def tick(self):
         now = time.monotonic()

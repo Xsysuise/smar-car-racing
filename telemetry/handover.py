@@ -6,6 +6,14 @@ import math
 import threading
 import time
 
+SERVICE_ERRORS = (
+    OSError,
+    http.client.HTTPException,
+    ValueError,
+    KeyError,
+    TypeError,
+)
+
 
 def speeds(linear=0.10, angular=0.24):
     if not all(
@@ -43,8 +51,8 @@ class Handover:
         self.reason = "等待共享遥控服务"
 
     def observe(self, v, w):
-        # The shared service also emits zero velocity while at rest. During
-        # motion we separately compare its exact target via /api/state.
+        # Disabled web_teleop goes silent after its final braking command.
+        # /api/state also checks ownership, including an enabled zero target.
         if not math.isfinite(v) or not math.isfinite(w):
             return False
         if v == 0 and w == 0:
@@ -54,6 +62,14 @@ class Handover:
             and abs(v) <= 0.2001
             and abs(w) <= 0.6001
         )
+
+    def idle(self):
+        with self.lock:
+            return (
+                not self.reason
+                and self.target is None
+                and self.clock() >= self.cooldown
+            )
 
     def check(self):
         with self.lock:
@@ -67,18 +83,15 @@ class Handover:
                         self.target = None
                         self.reason = "共享遥控目标已被改变，请重新交接"
                         return False
-                elif target != (0, 0) or not self.observe(s["linear"], s["angular"]):
+                elif s["enabled"] is not False or target != (0, 0):
                     self.reason = "共享遥控正在驱动，等待交接"
+                    return False
+                if not self.observe(s["linear"], s["angular"]):
+                    self.reason = "共享遥控输出异常，等待停车"
                     return False
                 self.reason = ""
                 return True
-            except (
-                OSError,
-                http.client.HTTPException,
-                ValueError,
-                KeyError,
-                TypeError,
-            ):
+            except SERVICE_ERRORS:
                 self.reason = "共享遥控服务或底盘未就绪"
                 return False
 
@@ -87,13 +100,16 @@ class Handover:
             if not v and not w:
                 if self.target is None:
                     return
-                # Never cancel another operator's changed target.
-                self.check()
-                if self.target is None:
-                    return
-                self.call("/api/stop", {})
-                self.cooldown = self.clock() + 0.38
-                self.target = None
+                # Only stop a verified target. If the API is unavailable, the
+                # car's command timeout remains in effect; keep the watchdog alive.
+                try:
+                    if self.check():
+                        self.call("/api/stop", {})
+                        self.cooldown = self.clock() + 0.45
+                except SERVICE_ERRORS:
+                    self.reason = "共享遥控停车未确认"
+                finally:
+                    self.target = None
                 return
             speeds(abs(v), abs(w) if w else 0.24)
             if not self.check():
@@ -101,8 +117,7 @@ class Handover:
             self.target = (v, w)
             reply = self.call("/api/cmd", dict(linear=v, angular=w, active=True))
             if (
-                reply.get("enabled") is not True
-                or (reply.get("target_linear"), reply.get("target_angular"))
-                != self.target
+                reply["enabled"] is not True
+                or (reply["target_linear"], reply["target_angular"]) != self.target
             ):
                 raise ValueError("共享遥控未确认指令")

@@ -3,6 +3,7 @@
 import math
 import signal
 import subprocess
+import threading
 import time
 
 
@@ -11,6 +12,7 @@ class Matcher:
         self.clock = clock
         self.launch = launch
         self.child = None
+        self.reaper = None
         self.state = "idle"
         self.deadline = 0.0
         self.purpose = "once"
@@ -21,6 +23,10 @@ class Matcher:
 
     def start(self, attempt, task):
         self.finish("idle")
+        if self.reaper is not None:
+            # Never let the previous AMCL subscriber consume the next seed.
+            self.reaper.join()
+            self.reaper = None
         self.purpose = "prepare" if task else "once"
         self.deadline = self.clock() + 12.0
         try:
@@ -48,20 +54,31 @@ class Matcher:
             )
             self.state = "seeding"
         except OSError:
-            self.state = "failed"
+            self.finish("failed")
 
-    def finish(self, state):
+    @staticmethod
+    def reap(child):
+        try:
+            child.wait(timeout=0.65)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+    def finish(self, state, *, background=False):
         child, self.child = self.child, None
         self.state = state
+        self.deadline = 0.0
+        self.purpose = "once"
         if child is not None:
             if child.poll() is None:
                 # Let roscpp unregister subscriptions and publishers from the master.
                 child.send_signal(signal.SIGINT)
-            try:
-                child.wait(timeout=0.65)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.wait()
+            if background:
+                # The mirror forwards /scan and /tf on the stop caller's thread.
+                self.reaper = threading.Thread(target=self.reap, args=(child,))
+                self.reaper.start()
+            else:
+                self.reap(child)
 
     def matched(self):
         self.poll()
@@ -90,11 +107,11 @@ class Matcher:
 
     def status(self):
         self.poll()
-        return dict(
-            state=self.state,
-            running=self.running,
-            purpose=self.purpose,
-            remaining=max(0, math.ceil(self.deadline - self.clock()))
+        return {
+            "state": self.state,
+            "running": self.running,
+            "purpose": self.purpose,
+            "remaining": max(0, math.ceil(self.deadline - self.clock()))
             if self.running and self.deadline is not None
             else None,
-        )
+        }

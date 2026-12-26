@@ -14,8 +14,9 @@ from console.recording import Recorder
 from console.renderer import Renderer
 from console.task import Task
 from telemetry.handover import speeds
+from telemetry.navigation import stopped
 from telemetry.storage import PROFILES
-from telemetry.view import KEYS, ready
+from telemetry.view import KEYS, manual_ready
 
 
 def close_child(proc):
@@ -55,6 +56,7 @@ class Live:
         self.renderer = Renderer(desktop)
         self.recorder = Recorder(self.ip, key)
         self.task = Task()
+        self.still_since = None
         self.survey = dict(state="idle")
         self.view = None
         self.map_attempt = None
@@ -67,6 +69,8 @@ class Live:
     def release(self):
         self.linear, self.angular = speeds()
         self.token = None
+        self.connected = False
+        self.ack_stop = None
         self.direction = ""
         self.number = -1
         self.until = self.pressed = 0
@@ -75,6 +79,7 @@ class Live:
         if self.task.key:
             self.renderer.localization_action(self.profile, "stop")
         self.task.disconnected()
+        self.still_since = None
         if not keep_view:
             self.view = None
         self.release()
@@ -83,65 +88,86 @@ class Live:
         self.received = -1e9
         self.revision += 1
 
-    def reason(self, now):
+    def reason(self, now, *, acknowledging=False):
         f = self.frame
         if not self.manual:
             return "未配置实车接管地址"
         if not f or now - self.received > 0.28:
-            return "等待实时数据"
-        if not f["bridge"]:
-            return (
+            return "等待车端实时回执"
+        if not f.get("bridge"):
+            return f.get("conflict_reason") or (
                 "共享遥控接口或底盘未就绪"
                 if self.profile == "shared"
                 else "未发现底盘转向节点"
             )
-        if f["conflict"]:
+        if f.get("unconfirmed"):
+            # can_ack_stop excludes all other conflicts and requires measured rest.
+            if (
+                not (acknowledging or self.ack_stop == f["unconfirmed"])
+                or f.get("can_ack_stop") is not True
+            ):
+                return f.get("conflict_reason") or "车端未确认停车"
+            f = dict(f, conflict=False)
+        if f.get("conflict"):
             return f.get("conflict_reason") or "其他控制源活动中"
-        if not self.renderer.fresh(self.profile, now):
-            return "等待 RViz 实时扫描"
-        if (
-            not ready(f)
-            or f["scan_age"] + now - self.received > 0.75
-            or f["odom_age"] + now - self.received > 0.4
-        ):
-            return "等待新鲜扫描、安装变换和里程计"
+        if not manual_ready(f) or f["odom_age"] + now - self.received > 0.4:
+            return "等待新鲜里程计"
         return ""
 
+    def stop_task(self):
+        if self.task.active and self.task.mode != "stopping":
+            self.renderer.localization_action(self.profile, "stop")
+        self.task.stop()
+
     def control(self, now):
-        reason = self.reason(now)
-        # A short G6 gap while at rest can pause an idle handover, but never
-        # permits a key or a velocity command to survive the gap.
-        paused = bool(
-            self.token
-            and not self.direction
-            and self.frame
-            and self.frame.get("route") == "shared"
-            and not self.frame.get("driving")
-            and reason in ("等待 RViz 实时扫描", "等待新鲜扫描、安装变换和里程计")
-            and self.frame["odom"]
-            and self.frame["odom_age"] + now - self.received <= 0.4
-            and self.frame["scan_age"] + now - self.received <= 2.0
-            and abs(self.frame["v"]) <= 0.015
-            and abs(self.frame["w"]) <= 0.05
-        )
-        if (
+        if self.task.key:
+            # Only a confirmed launch can reach this branch. A second browser
+            # watching the map must never prolong an abandoned run.
+            if now - self.task.heartbeat > 0.8 or now - self.received > 0.45:
+                self.stop_task()
+            elif not self.task.sent and not self.task.tracking(self, now):
+                if not self.task.key:
+                    self.renderer.localization_action(self.profile, "stop")
+                return dict(manual=False, key="")
+            request = self.task.command(self.observer.bay)
+            if request:
+                return dict(manual=False, key="", mission=request)
+        if self.token and (
             now >= self.until
-            or (reason and not paused)
+            or self.task.mode != "manual"
+            or self.reason(now)
             or (self.direction and now - self.pressed > 0.24)
         ):
             self.release()
-        control = dict(manual=bool(self.token) and not paused, key=self.direction)
-        if control["manual"] and self.direction:
-            control.update(linear=self.linear, angular=self.angular)
-        if self.task.key:
-            if now - self.watched > 0.8 or now - self.received > 0.45:
-                self.task.stop()
-            request = self.task.command(self.observer.bay)
-            if request:
-                control.update(mission=request)
-        if control["manual"] and self.profile == "shared":
-            control["handover"] = True
+        control = dict(manual=bool(self.token), key=self.direction)
+        if self.token:
+            if self.ack_stop:
+                control.update(ackStop=self.ack_stop, key="")
+            elif self.direction:
+                control.update(linear=self.linear, angular=self.angular)
+            if self.profile == "shared":
+                control["handover"] = True
         return control
+
+    def arm(self, p, now):
+        if p.get("confirm") != self.profile or self.token:
+            raise ValueError("接管确认无效或已有页面接管")
+        if self.profile == "shared" and p.get("handover") is not True:
+            raise ValueError("需明确确认共享遥控交接")
+        review = self.task.mode == "unconfirmed"
+        if review and p.get("ackStop") is not True:
+            raise ValueError("须现场核实自动驾驶已停车")
+        reason = self.reason(now, acknowledging=review)
+        if reason or not stopped(self.frame):
+            raise ValueError(reason or "请先停稳车辆")
+        if review:
+            if self.still_since is None or self.received - self.still_since < 0.3:
+                raise ValueError("请等待里程计连续确认停车")
+            self.ack_stop = self.frame.get("unconfirmed")
+            self.task = Task()
+        self.token = secrets.token_urlsafe(24)
+        self.until = now + 15
+        return {"token": self.token, "frame": self.count}
 
     def command(self, p):
         # Parsing an image must not hold the manual-control lock.
@@ -159,14 +185,25 @@ class Live:
             if action == "watch":
                 self.watched = now
                 self.renderer.watch(self.profile, now)
-                return self.state()
+                owned = bool(self.token and p.get("token") == self.token)
+                auto_owned = bool(self.task.owner and p.get("owner") == self.task.owner)
+                if owned:
+                    self.until = now + 15
+                if auto_owned:
+                    self.task.heartbeat = now
+                return dict(self.state(), owned=owned, autoOwned=auto_owned)
             if action == "stop":
-                if self.task.active:
-                    self.renderer.localization_action(self.profile, "stop")
-                self.task.stop()
+                self.stop_task()
                 self.release()
+                self.revision += 1  # Invalidate any arm or launch still in flight.
                 return {"ok": True}
-            if p.get("revision") != self.revision:
+            if action == "disarm":
+                if self.token and p.get("token") == self.token:
+                    self.release()
+                return {"ok": True}
+            # The token is invalidated on source changes. Camera/map revisions
+            # cannot race a valid key-up or interrupt steering.
+            if action != "drive" and p.get("revision") != self.revision:
                 raise ValueError("观测来源已更新，请重试")
             if action in ("record_start", "record_stop", "record_status"):
                 if action == "record_start" and not self.manual:
@@ -187,12 +224,12 @@ class Live:
                     raise ValueError("方向无效")
                 if key and (
                     self.reason(now)
-                    or not self.frame["connected"]
+                    or not self.connected
                     or type(p.get("frame")) != int
                     or not 0 <= self.count - p["frame"] <= 3
                 ):
                     self.release()
-                    raise ValueError("画面滞后，已解除接管")
+                    raise ValueError("车端回执滞后，已解除接管")
                 try:
                     self.linear, self.angular = speeds(
                         p.get("linear", 0.1), p.get("angular", 0.24)
@@ -203,13 +240,22 @@ class Live:
                 self.number, self.direction, self.pressed = n, key, now
                 self.until = now + 15
                 return {"ok": True}
-            if self.token:
-                raise ValueError("请先解除实车接管")
-            mapping = self.survey["state"] == "mapping"
-            if mapping and action not in ("survey_stop", "survey_cancel", "arm"):
-                raise ValueError("请先结束建图")
             if self.task.key:
                 raise ValueError("请先停止本轮任务并等待停车确认")
+            if action == "arm":
+                return self.arm(p, now)
+            if self.task.mode == "unconfirmed":
+                raise ValueError("请先现场核实停车并接管")
+            if p.get("token") != self.token:
+                raise ValueError("手动会话已变化，请在接管页面重新确认")
+            if self.token:
+                if action in ("profile", "clear", "align"):
+                    raise ValueError("请先解除实车接管")
+                if self.direction or not self.connected or not stopped(self.frame):
+                    raise ValueError("请先松开按键并等待车辆停稳")
+            mapping = self.survey["state"] == "mapping"
+            if mapping and action not in ("survey_stop", "survey_cancel"):
+                raise ValueError("请先结束建图")
             if self.task.preparing and action not in (
                 "task_launch",
                 "relocate",
@@ -226,13 +272,18 @@ class Live:
                 return self.state()
             if action == "task_launch" and p.get("confirm") is True:
                 self.task.launch(self, now)
-                self.renderer.localization_action(
-                    self.profile,
-                    "track" if self.task.key else "stop",
-                    task=self.task.preparing,
-                )
+                if self.task.key:
+                    self.release()
+                    self.renderer.localization_action(
+                        self.profile, "track", attempt=self.map_attempt[1]
+                    )
+                else:
+                    self.renderer.localization_action(self.profile, "stop", task=True)
                 self.revision += 1
-                return self.state()
+                status = self.state()
+                if self.task.owner:
+                    status["owner"] = self.task.owner
+                return status
             if action in (
                 "task_start",
                 "task_reset",
@@ -264,7 +315,6 @@ class Live:
             if (
                 action in ("map", "profile", "bay", "clear", "align")
                 and not self.task.active
-                and self.task.status["state"] != "UNCONFIRMED"
             ):
                 self.task = Task()
             if action in ("map", "relocate"):
@@ -301,19 +351,6 @@ class Live:
                 self.revision += 1
             elif action == "clear":
                 self.reset()
-            elif action == "arm" and p.get("confirm") == self.profile:
-                if self.profile == "shared" and p.get("handover") is not True:
-                    raise ValueError("需明确确认共享遥控交接")
-                reason = self.reason(now)
-                if (
-                    reason
-                    or abs(self.frame["v"]) > 0.015
-                    or abs(self.frame["w"]) > 0.05
-                ):
-                    raise ValueError(reason or "请先停稳车辆")
-                self.token = secrets.token_urlsafe(24)
-                self.until = now + 15
-                return {"token": self.token}
             else:
                 raise ValueError("操作无效")
             return self.state()
@@ -374,6 +411,7 @@ class Live:
                 message="" if f else self.error or "数据中断，重连中",
                 blocked=self.reason(now),
                 armed=bool(self.token),
+                mode=self.task.mode,
                 task=dict(
                     self.task.status,
                     active=self.task.active,
@@ -382,7 +420,12 @@ class Live:
                 recording=self.recorder.status(),
                 survey=self.survey,
                 frame=self.count,
-                sample=dict(f, scan=scan, scan_age=round(f["scan_age"] + lag, 3))
+                sample=dict(
+                    f,
+                    connected=self.connected,
+                    scan=scan,
+                    scan_age=round(f["scan_age"] + lag, 3),
+                )
                 if f
                 else None,
                 location=pos,
@@ -399,24 +442,43 @@ class Live:
                 display=display,
             )
 
-    def accept(self, f, now):
+    def accept(self, f, now, *, current_session=True):
         self.error = ""
         self.count += 1
+        if now - self.received > 0.28:
+            self.release()
+            self.still_since = None
         self.received = now
         self.frame = f
-        was_active = bool(self.task.key)
+        if self.reason(now, acknowledging=True) or not stopped(f):
+            self.still_since = None
+        elif self.still_since is None:
+            self.still_since = now
+        was_tracking = self.task.mode == "auto"
         self.task.accept(f)
-        if was_active and not self.task.key:
+        # An idle reply can arrive after the browser has just claimed control.
+        # It cannot acknowledge or reject the new handover.
+        awaiting_review = (
+            not current_session
+            and self.ack_stop
+            and self.ack_stop == f.get("unconfirmed")
+            and f.get("can_ack_stop") is True
+        )
+        if f.get("unconfirmed") and not awaiting_review:
+            self.task.disconnected()
+            self.task.status = dict(
+                state="UNCONFIRMED", detail="请现场核实停车后再接管"
+            )
+            self.release()
+        if was_tracking and self.task.mode != "auto":
             self.renderer.localization_action(self.profile, "stop")
         pic = self.renderer.current(self.profile)
         meta = (pic.meta or {}) if pic and now - pic.received < 0.6 else {}
         attempt = (meta.get("id"), meta.get("attempt"))
         if meta and attempt != self.map_attempt:
             # Native RViz can receive a new seed independently of the web UI.
-            if self.map_attempt is not None:
-                self.release()
-                if self.task.key:
-                    self.task.stop()
+            if self.map_attempt is not None and self.task.key:
+                self.stop_task()
             self.map_attempt = attempt
             self.observer = Observer(self.digest, self.observer.bay)
         mode = meta.get("mode", self.renderer.selected["mode"])
@@ -431,7 +493,8 @@ class Live:
                 and (meta.get("state") == "matched" or coasting)
                 and meta.get("command", 0) == self.renderer.command
                 and f["odom"]
-                and self.renderer.fresh(self.profile, now)
+                and f["odom_age"] <= 0.4
+                and (coasting or self.renderer.fresh(self.profile, now))
             )
             observed = dict(
                 f,
@@ -444,8 +507,12 @@ class Live:
             self.location["info"] = (
                 "起点估计，等待激光匹配" if mode == "race" else "当前为非赛道地图"
             )
-        if self.token and self.direction and not f["connected"]:
-            self.release()
+        if self.token and current_session:
+            self.ack_stop = None
+            if f.get("connected"):
+                self.connected = True
+            elif self.connected:
+                self.release()
         self.control(now)
         scan = f["scan"]
         if (
@@ -512,6 +579,7 @@ class Live:
                 sent = self.clock()
                 with self.lock:
                     cmd = self.control(sent)
+                    session = self.token
                     if cmd.get("mission"):
                         self.task.sent = True
                 proc.stdin.write((json.dumps(cmd) + "\n").encode())
@@ -535,7 +603,7 @@ class Live:
                 with self.lock:
                     if self.profile != profile:
                         break
-                    self.accept(f, now)
+                    self.accept(f, now, current_session=session == self.token)
                 self.shutdown.wait(
                     max(
                         0.0, (0.075 if cmd["manual"] else 0.105) - (self.clock() - sent)

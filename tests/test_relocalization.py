@@ -122,6 +122,7 @@ class IntegrationTests(TestCase):
             mode="race",
             state="matched",
             purpose="prepare",
+            verified=True,
             running=True,
             matchAge=0.03,
             command=0,
@@ -159,6 +160,10 @@ class IntegrationTests(TestCase):
         self.feed(state="done", running=False, purpose="once")
         self.assertEqual(self.live.location["source"], "DR")
         self.feed(state="cancelled", running=False, purpose="once")
+        self.r.picture = self.r.picture._replace(beams=0, scanned=None)
+        self.live.accept(dict(self.frame, scan=None, scan_age=99.0), 1.0)
+        self.assertEqual(self.live.location["source"], "DR")
+        self.feed(state="cancelled", running=False, purpose="once", verified=False)
         self.assertIsNone(self.live.location["pose"])
 
     @patch.object(course, "CALIBRATED", True)
@@ -166,6 +171,8 @@ class IntegrationTests(TestCase):
         self.live.task.begin()
         for flags in (
             dict(state="done"),
+            dict(verified=False),
+            dict(attempt=None),
             dict(running=False),
             dict(matchAge=1),
             dict(purpose="once"),

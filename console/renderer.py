@@ -126,12 +126,15 @@ class Renderer:
         except queue.Full:
             raise ValueError("视图更新中") from None
 
-    def localization_action(self, profile, action, task=False):
+    def localization_action(self, profile, action, task=False, attempt=None):
         # Stop and handoff must remain available even during a queue of camera pans.
         self.command += 1
-        raw = json.dumps(
-            dict(id=self.selected["id"], action=action, task=task, command=self.command)
-        ).encode()
+        request = dict(
+            id=self.selected["id"], action=action, task=task, command=self.command
+        )
+        if action == "track":
+            request["attempt"] = attempt
+        raw = json.dumps(request).encode()
         self.lifecycle.put((profile, b"P", raw))
 
     def fresh(self, profile, now):

@@ -7,6 +7,7 @@
   let state,
     plan,
     token,
+    owner,
     serial = 0,
     latest = 0,
     imageProfile, imageMap, picking = false, seedDrag, lastNote = "",
@@ -18,10 +19,11 @@
   let held = "",
     pointer = null,
     keys = new Set(),
-    timer,
+    timer, pendingTimer, keyDeadline = 0,
     flash,
-    claim = 0, pendingClaim = 0,
-    armFrame = 0;
+    claim = 0, pendingClaim = 0, stopped = 0, stopping = false, transitioning = false,
+    connected = false, armFrame = 0;
+  const WATCH_LIMIT = 260, FIRST_KEY_LIMIT = 400;
   const controls = all("[data-key]"),
     bays = all("[data-bay]");
   const mint = "#51ebca",
@@ -112,7 +114,7 @@
       xy = ([u, v]) => [w / 2 + (125 - v) * scale, h / 2 + (u - 175) * scale];
     const bay = state?.bay || "A",
       loc = state?.location,
-      legs = plan.routes[bay];
+      legs = plan.routes[bay] || [];
     c.lineCap = "round";
     c.lineJoin = "round";
     for (const [rows, color] of [
@@ -223,15 +225,16 @@
     if (m.note && m.note !== lastNote) notify(notes[m.note] || m.note);
     lastNote = m.note || "";
     $("mapChoice").value = m.mode;
-    $("mapChoice").disabled = state.armed;
+    const locked = setupLocked();
+    $("mapChoice").disabled = locked;
     text("customName", m.name || "自选地图");
     $("mapChoice").title = m.name || "加载地图";
     $("fitMap").hidden = !m.extent;
     $("resetStart").hidden = m.mode !== "race";
-    $("resetStart").disabled = state.armed || !seen;
-    $("pick").disabled = state.armed || !seen || !m.basis;
+    $("resetStart").disabled = locked || !seen;
+    $("pick").disabled = locked || !seen || !m.basis;
     const matching = m.running && m.purpose !== "tracking";
-    $("relocate").disabled = state.armed || (!matching && (!seen || m.state === "pick" || (live && !state.sample?.grid)));
+    $("relocate").disabled = locked || (!matching && (!seen || m.state === "pick" || (live && !state.sample?.grid)));
     $("relocate").classList.toggle("matching", !!matching);
     $("relocate").title = matching ? "结束本机 AMCL，保留当前地图和里程计观察" :
       m.mode === "blank" ? "以当前位置为里程计原点" : "从当前位姿匹配一次，12 秒内未匹配会自动停止";
@@ -276,7 +279,7 @@
       different = state.map.mode !== "live" || f?.grid === "different",
       leg = plan?.routes[state.bay]?.[state.task.active ? state.task.index : loc?.index];
     $("profile").value = state.profile;
-    $("profile").disabled = state.armed;
+    $("profile").disabled = setupLocked() || state.armed;
     mark("status", f ? "实车在线" : "未连接", f ? "good" : "warn");
     text("speed", fmt(f?.v));
     text("turn", fmt(f?.w));
@@ -294,7 +297,7 @@
     });
     bays.forEach((b) => {
       b.setAttribute("aria-pressed", b.dataset.bay === state.bay);
-      b.disabled = state.armed || !f;
+      b.disabled = setupLocked() || !f;
     });
     const dr = loc?.source === "DR",
       xy = loc?.pose;
@@ -314,7 +317,7 @@
     );
     text("align", dr ? "清除对齐" : loc?.canAlign && !different ? "起点对齐" : "加载期末图");
     $("align").hidden = race || (!!xy && !dr);
-    $("align").disabled = state.armed;
+    $("align").disabled = setupLocked() || (state.armed && (dr || (loc?.canAlign && !different)));
     text(
       "info",
       state.message ||
@@ -332,26 +335,16 @@
           .filter(Boolean)
           .join("  ·  "),
     );
-    if (token && !state.armed && state.frame >= armFrame) drop(false);
-    const mine = !!token && state.armed;
-    viewportStatus();
-    const current = bitmap && performance.now() - decodedAt < 600;
-    const waitingForScan = state.profile === "shared" && f?.route === "shared" && f?.odom &&
-      f?.scan_age < 2 && ["等待 RViz 实时扫描","等待新鲜扫描、安装变换和里程计"].includes(state.blocked);
-    $("arm").disabled = !!pendingClaim || (state.armed && !mine) || (!mine && !state.task.active && (!current || (!!state.blocked && !waitingForScan)));
-    $("stop").disabled = !pendingClaim && !state.armed && !token && !state.task.active;
-    mark(
-      "authority",
-      mine ? (state.blocked ? "已暂停" : f?.connected ? "已接管" : "等待底盘") : state.armed ? "其他页面已接管" : "只读观察",
-      state.armed ? "warn" : "",
-    );
-    text("arm", pendingClaim ? "等待交接" : mine ? "退出手动控制" : "手动控制");
-    text("route", f?.route === "shared" ? "共享遥控 · 需确认交接" : f?.route === "team" ? "本组遥控 · 独立 ROS" : "");
-    text("hint", state.task.active ? "手动控制将先结束本轮任务" : state.blocked || (mine ? "按住行驶，松开停车 · "+fmt(+$("linear").value)+" m/s" : "在下方选择手动控制后可使用方向键"));
-    operations(mine);
-    controls.forEach((b) => (b.disabled = !mine || !f?.connected || !!state.blocked || !current));
-    drawTrack();
-    picture();
+    renderManual();
+    try {
+      viewportStatus();
+      drawTrack();
+      picture();
+    } catch (error) {
+      text("scanStatus", "视口暂不可用");
+      console.error(error);
+    }
+    operations();
   }
   const details = (id, value) => {
     if ($(id).textContent !== value) text(id, value);
@@ -365,27 +358,27 @@
     const t = Math.max(0, Math.floor(Date.now()/1000 - start));
     return Math.floor(t/60) + " 分 " + String(t%60).padStart(2,"0") + " 秒";
   }
-  function operations(mine) {
+  function operations() {
     const t = state.task, r = state.recording, s = state.survey;
-    const mapping = s.state === "mapping", driving = t.active && !t.preparing;
+    const mapping = s.state === "mapping", driving = state.mode === "auto" || state.mode === "stopping";
     const busy = t.active || mapping;
     if (busy) {
       $("profile").disabled = $("mapChoice").disabled = $("align").disabled = true;
       bays.forEach(b => b.disabled = true);
       if (!t.preparing) $("relocate").disabled = $("pick").disabled = $("resetStart").disabled = true;
     }
-    text("phaseLabel",t.active ? "任务执行阶段" : "赛道阶段估计");
+    text("phaseLabel",driving ? "任务执行阶段" : t.preparing ? "定位准备 · 手动" : "赛道阶段估计");
     const label = {IDLE:"待命",LOCALIZING:"起点定位",BLOCKED:"未放行",STOPPING:"停车核验",ABORTED:"已取消",
       UNCONFIRMED:"核查停车",FAILED:"失败",FINISHED:"已完成"}[t.state] || "执行中";
     flag("taskFlag",label,["UNCONFIRMED","BLOCKED","FAILED"].includes(t.state) ? "warn" : t.active ? "good" : "");
     const retry = retryLocalization();
     details("taskDetail",t.state==="LOCALIZING" ? (retry ? "定位已结束，请重新定位并核对起点" :
       state.map.state==="matched" ? "已匹配，请核对起点和车头方向" : "正在起点定位，可在 RViz 指定位姿") :
-      t.detail || "加载期末图，确认起点定位后执行 " + state.bay + " 库路线");
-    text("begin",driving ? "停止任务" : retry ? "重新定位起点" : t.preparing ? "结束定位并启动" : "开始任务");
-    $("begin").disabled = mapping || state.armed || t.state==="STOPPING" || !!pendingClaim;
+      t.detail || "先定位，保持手动。确认自动驾驶后执行 " + state.bay + " 库路线");
+    text("begin",driving ? "停止任务" : retry ? "重新定位起点" : t.preparing ? "确认自动驾驶" : "准备起点定位");
+    $("begin").classList.toggle("launch", t.preparing && !retry);
+    $("begin").disabled = driving ? state.mode === "stopping" : mapping || setupLocked();
     $("abortTask").hidden = !t.preparing;
-    flag("driveFlag",mine ? "已接管" : pendingClaim ? "交接中" : "未接管",mine ? "good" : "");
     const recorder = {idle:"待机",starting:"连接相机",recording:"录制中",closing:"封装中",transferring:"传输中",
       saved:"已保存",interrupted:"待核实",retry:"传输失败",checking:"查询中",error:"录制失败"};
     flag("recFlag",r.state==="recording" ? "● "+duration(r.started) : recorder[r.state],r.state==="recording"?"recording":r.detail?"warn":"");
@@ -398,9 +391,9 @@
       r.state==="recording" ? "车端录像中，结束前不传输视频" : "车端录制，结束后传至本机 run/recordings"));
     flag("surveyFlag",mapping ? duration(s.started) : s.file ? "已保存" : "待机",mapping ? "good" : "");
     text("survey",mapping ? "结束建图并保存" : "绘制地图");
-    $("survey").disabled = t.active || state.armed || !!pendingClaim;
+    $("survey").disabled = t.active || state.armed || setupLocked();
     $("discard").hidden = !mapping;
-    $("discard").disabled = state.armed;
+    $("discard").disabled = state.armed || setupLocked();
     details("surveyDetail",mapping ? state.armed ? "请先退出手动控制，再保存地图" : state.map.note || (state.map.updates ? "地图已更新 "+state.map.updates+" 次，可手动驾驶探索" : "等待首张激光栅格图") :
       s.file ? "run/maps/"+s.file : "从空白图开始，手动探索后保存到 run/maps");
   }
@@ -414,8 +407,11 @@
     if (!t.active) return choose("task_start");
     if (!t.preparing) return $("stop").click();
     if (retryLocalization()) return choose("task_reset");
-    if (await ask("结束定位并启动任务", "目标为 "+state.bay+" 库。检查通过后小车会立即行驶，请确认起点和车头方向正确、赛道已清空，并已取得控制权。","确认并检查"))
+    if (await ask("确认开启期末自动驾驶", "目标为 "+state.bay+" 库。请核对起点和车头方向，确认已停稳、赛道已清空且已取得控制权。检查通过后，状态机将接管并立即发车。","确认自动驾驶")) {
+      if (!focused() || setupLocked() || state.revision !== revision || !state.task.preparing)
+        return notify("状态已变化，请重新核对发车条件");
       await choose("task_launch",{confirm:true,revision});
+    }
   };
   $("abortTask").onclick = () => $("stop").click();
   $("record").onclick = () => choose(["recording","interrupted","retry"].includes(state.recording.state) ? "record_stop" : "record_start");
@@ -428,15 +424,32 @@
     const revision = state.revision;
     if (await ask("取消本次建图","退出建图并回到车端实时图，本次地图不会归档。","取消建图")) choose("survey_cancel",{revision});
   };
-  for (const id of ["linear","angular"]) $(id).oninput = () => {
-    text(id+"Value",fmt(+$(id).value)+(id==="linear"?" m/s":" rad/s"));
-  };
+  for (const id of ["linear","angular"]) {
+    $(id).oninput = () => text(id+"Value",fmt(+$(id).value)+(id==="linear"?" m/s":" rad/s"));
+    // Do not leave arrow keys bound to a slider after a pointer adjustment.
+    $(id).onpointerup = () => $(id).blur();
+  }
   async function choose(action, extra = {}) {
+    const setup = !action.startsWith("record_"), before = stopped;
+    if (setup && setupLocked()) return notify("请先停车并等待手动控制就绪");
+    if (setup) {
+      transitioning = true;
+      clearInput();
+      renderManual();
+    }
     try {
-      state = await post(action, extra);
-      render();
+      const next = await post(action, { token, ...extra });
+      if (before !== stopped) return;
+      if (action === "task_launch" && next.owner) {
+        owner = next.owner;
+        drop(false);
+      }
+      if (next.revision > state.revision || (next.revision === state.revision && next.frame >= state.frame)) state = next;
     } catch (e) {
       notify(e.message);
+    } finally {
+      if (setup) transitioning = false;
+      render();
     }
   }
   $("profile").onchange = (e) => choose("profile", { profile: e.target.value });
@@ -454,105 +467,173 @@
     )
       choose("align", { confirm: true, revision });
   };
-  function drop(send = true) {
-    const active = !!token;
-    token = null;
-    claim++;
-    pendingClaim = 0;
+  const focused = () => !document.hidden && document.hasFocus();
+  const fresh = () => !!state?.sample && !state.blocked && performance.now() - latest <= WATCH_LIMIT;
+  function setupLocked() {
+    return transitioning || !!held || !!pendingClaim || stopping ||
+      state.mode !== "manual" || (state.armed && !token);
+  }
+  function canInput() {
+    return (token || pendingClaim) && !transitioning && !$("dialog").open && focused() && fresh() &&
+      (state.mode === "manual" || (!connected && state.mode === "unconfirmed"));
+  }
+  function renderManual() {
+    const auto = state.mode === "auto", waiting = stopping || state.mode === "stopping",
+      unconfirmed = state.mode === "unconfirmed", other = !pendingClaim && !token && state.armed;
+    const status = waiting ? "核验停车" : auto ? "自动驾驶" : pendingClaim ? "正在交接" :
+      token ? (connected ? "手动已接管" : "连接底盘") : other ? "其他页面已接管" :
+      unconfirmed ? "待核实停车" : "手动待命";
+    mark("authority", status, connected ? "good" : waiting || unconfirmed || other ? "warn" : "");
+    flag("driveFlag", status, connected ? "good" : "");
+    $("arm").disabled = waiting || !!pendingClaim || transitioning || other ||
+      (!token && !auto && (!state.sample || (!!state.blocked && !unconfirmed)));
+    $("stop").disabled = !pendingClaim && !state.armed && !token && !state.task.active && !transitioning;
+    text("arm", waiting ? "等待停车" : auto ? "停止任务，切回手动" : pendingClaim ? "正在交接" :
+      token ? "解除手动接管" : unconfirmed ? "核实停车并接管" : "确认手动接管");
+    text("route", state.profile === "shared" ? "共享遥控 · " + (token ? "已确认交接" : "需确认交接") : "本组遥控 · 独立 ROS");
+    text("hint", waiting ? "等待车端撤销导航目标并停稳" : auto ? "切回手动将结束任务，保留地图和感知" :
+      unconfirmed ? (state.blocked || "请在现场核实车辆已停稳") : state.blocked || (connected ?
+      "按住 WASD 或方向键行驶，松开停车" : pendingClaim || token ? "等待底盘连接，超时请松开重按" :
+      other ? "请先在控制页面解除手动接管" : "在下方确认手动接管后可使用方向键"));
+    const enabled = canInput();
+    controls.forEach((b) => b.disabled = !enabled);
+  }
+  function clearInput() {
+    clearInterval(timer);
+    clearTimeout(pendingTimer);
+    keyDeadline = 0;
     held = "";
     pointer = null;
     keys.clear();
-    clearInterval(timer);
-    controls.forEach((b) => {
-      b.classList.remove("pressed");
-      b.disabled = true;
-    });
-    if (send && active) post("stop", {}, true).catch(() => notify("未确认停止，请检查车辆"));
+    controls.forEach((b) => b.classList.remove("pressed"));
+  }
+  function disarm(session) {
+    post("disarm", {token:session}, true).catch(() => notify("未确认解除接管，请检查车辆"));
+  }
+  function drop(send = true) {
+    const session = token;
+    claim++;
+    pendingClaim = 0;
+    token = undefined;
+    connected = false;
+    clearInput();
+    controls.forEach((b) => b.disabled = true);
+    // A late blur or arm reply may only release its own manual session.
+    if (send && session) disarm(session);
   }
   $("arm").onclick = async () => {
     setPicking(false);
     if (token) return drop();
-    if (state.task.active) {
+    const id = ++claim;
+    if (state.mode === "auto") {
+      stopping = true;
+      renderManual();
       try {
         await post("stop");
         const until = performance.now()+4500;
-        while (state.task.active && performance.now()<until) await new Promise(resolve=>setTimeout(resolve,80));
-        if (state.task.active || state.task.state==="UNCONFIRMED") return notify("尚未确认停车，请现场核实");
-      } catch(e) {return notify(e.message);}
+        while (id === claim && ["auto","stopping"].includes(state.mode) && performance.now()<until)
+          await new Promise(resolve=>setTimeout(resolve,80));
+        if (id !== claim) return;
+        if (!["manual","unconfirmed"].includes(state.mode)) return notify("尚未确认停车，请现场核实");
+      } catch(e) {
+        return notify(e.message);
+      } finally {
+        stopping = false;
+        renderManual();
+      }
     }
-    const profile = state.profile,
-      revision = state.revision;
-    if (
-      !(await ask(
-        "接管实车遥控",
-        "当前来源为" +
-          (profile === "shared" ? "共享 ROS 11311，将复用车端现有遥控接口" : "本组 ROS 11321") +
-          "。请确认已完成交接、其他控制器已停止、周围安全且可立即现场停车。按住方向键会移动实车，松开停车，空格解除接管。",
-        "已交接，接管",
-      ))
-    )
-      return;
-    const id = ++claim;
+    const {profile, revision, mode} = state;
+    const ackStop = mode === "unconfirmed";
+    if (!(await ask(
+      ackStop ? "现场核实停车并接管" : "接管实车遥控",
+      (ackStop ? "上轮停车未获确认，请先在现场确认车辆已停稳、导航已退出。" : "") +
+        (profile === "shared" ? "共享 ROS 11311 将复用车端现有遥控接口。" : "当前使用本组 ROS 11321。") +
+        "请确认已交接、其他控制器已停止、周围安全且可现场停车。按住方向键移动实车，松开停车，空格解除接管。",
+      ackStop ? "已停稳并完成交接" : "已交接，接管",
+    ))) return;
+    if (id !== claim || !focused() || state.mode !== mode || state.revision !== revision || state.armed)
+      return notify("状态已变化，请重新确认交接");
+    pendingClaim = id;
+    renderManual();
     try {
-      pendingClaim = id;
-      const deadline = performance.now() + 1800;
-      while (state.blocked && performance.now() < deadline &&
-             ["等待 RViz 实时扫描","等待新鲜扫描、安装变换和里程计"].includes(state.blocked)) {
-        if (id !== claim || document.hidden || !document.hasFocus()) return;
-        await new Promise(resolve => setTimeout(resolve, 60));
-      }
-      if (id !== claim || document.hidden || !document.hasFocus()) return;
-      if (state.blocked || !bitmap || performance.now()-decodedAt>600) throw Error(state.blocked || "等待实时画面，请重试");
-      const ans = await post("arm", { confirm: profile, handover: profile === "shared", revision });
-      if (id !== claim || document.hidden || !document.hasFocus()) {
-        await post("stop");
-        return;
-      }
+      const ans = await post("arm", {confirm:profile, handover:profile === "shared", ackStop, revision});
+      if (id !== claim || !focused()) return disarm(ans.token);
       token = ans.token;
-      armFrame = state.frame + 1;
+      armFrame = (ans.frame ?? state.frame) + 1;
     } catch (e) {
+      clearInput();
       notify(e.message);
     } finally {
       if (pendingClaim === id) pendingClaim = 0;
+      renderManual();
     }
   };
   $("stop").onclick = () => {
-    if (token || pendingClaim) drop();
-    else post("stop").catch(() => notify("未确认停止，请检查车辆"));
+    if ($("dialog").open) $("dialog").close();
+    stopped++;
+    drop(false);
+    owner = undefined;
+    post("stop", {}, true).catch(() => notify("未确认停止，请检查车辆"));
   };
+
+  // Only a watch started with this token can establish the first connection.
+  // A subsequent loss always ends the session and discards physical input.
+  function syncManual(watchedToken) {
+    if (!token && !pendingClaim) return;
+    if (token && token === watchedToken && (!state.armed || !state.owned || state.mode !== "manual"))
+      return drop(false);
+    if (!focused() || !fresh()) return drop();
+    if (!token || token !== watchedToken) return;
+    if (connected && !state.sample.connected) return drop();
+    if (connected || state.frame < armFrame || !state.sample.connected) return;
+    connected = true;
+    if (!keyDeadline) return;
+    if (performance.now() >= keyDeadline || !canInput()) return expireInput();
+    clearTimeout(pendingTimer);
+    keyDeadline = 0;
+    if (held) startPulses();
+  }
+  function expireInput() {
+    clearInput();
+    notify("连接等待超时，请松开后重新按键");
+  }
   function pulse() {
-    if (
-      !token ||
-      !state.armed ||
-      performance.now() - latest > 260 ||
-      !bitmap || performance.now() - decodedAt > 600 ||
-      document.hidden ||
-      !document.hasFocus()
-    ) {
+    if (!token || !connected || !canInput() || !state.armed || !state.sample.connected) {
       drop();
       return;
     }
-    const key = held,
-      n = ++serial;
-    post("drive", { token, n, key, frame: state.frame, linear:+$("linear").value,angular:+$("angular").value }).catch((e) => {
-      if (n === serial && token) {
+    const key = held, n = ++serial, session = token;
+    post("drive", { token, n, key, frame: state.frame, linear:+$("linear").value,angular:+$("angular").value }, !key).catch((e) => {
+      if (n === serial && token === session) {
         drop();
         notify(e.message);
       }
     });
   }
+  function startPulses() {
+    pulse();
+    if (held) timer = setInterval(pulse, 85);
+  }
   function move(key) {
-    if (!token || !state.sample?.connected || !state.armed || held === key) return;
+    if (!canInput()) return drop();
+    if (!connected) {
+      // Retain a first press only while physically held, for one short window.
+      if (pointer === null && !keys.size) return clearInput();
+      if (!keyDeadline) {
+        keyDeadline = performance.now() + FIRST_KEY_LIMIT;
+        pendingTimer = setTimeout(expireInput, FIRST_KEY_LIMIT);
+      }
+    }
+    if (held === key) return;
     clearInterval(timer);
     held = key;
-    pulse();
     controls.forEach((b) => b.classList.toggle("pressed", b.dataset.key === held));
-    if (held) timer = setInterval(pulse, 85);
+    if (connected) startPulses();
   }
   controls.forEach((b) => {
     b.oncontextmenu = (e) => e.preventDefault();
     b.onpointerdown = (e) => {
-      if (!e.isPrimary || e.button !== 0 || pointer !== null || keys.size || b.disabled) return;
+      if (!e.isPrimary || e.button !== 0 || pointer !== null || keys.size || b.disabled || !canInput()) return;
       e.preventDefault();
       b.setPointerCapture(e.pointerId);
       pointer = e.pointerId;
@@ -568,13 +649,16 @@
           }
         };
   });
+  const directions = new Set(["KeyW","KeyA","KeyS","KeyD","ArrowUp","ArrowLeft","ArrowDown","ArrowRight"]);
   function steering() {
-    const direction = keys.has("w") === keys.has("s") ? "" : keys.has("w") ? "w" : "s";
-    const turn = keys.has("a") === keys.has("d") ? "" : keys.has("a") ? "a" : "d";
+    const forward = keys.has("KeyW") || keys.has("ArrowUp"), reverse = keys.has("KeyS") || keys.has("ArrowDown");
+    const left = keys.has("KeyA") || keys.has("ArrowLeft"), right = keys.has("KeyD") || keys.has("ArrowRight");
+    const direction = forward === reverse ? "" : forward ? "w" : "s";
+    const turn = left === right ? "" : left ? "a" : "d";
     move(direction ? direction + turn : "");
   }
   function keyboard(e) {
-    if (e.code === "Space" && (state?.armed || state?.task.active || token || pendingClaim)) {
+    if (e.code === "Space" && (state?.armed || state?.task.active || token || pendingClaim || transitioning)) {
       e.preventDefault();
       if (!e.repeat && e.type === "keydown") $("stop").click();
       return;
@@ -582,28 +666,21 @@
     if (e.key === "Escape") {
       if (picking) setPicking(false);
       document.querySelector(".expanded")?.classList.remove("expanded");
-      if (token) drop();
+      if (token || pendingClaim) drop();
       return;
     }
-    if (!token || pointer !== null || e.repeat || (e.target.type==="range" && e.code.startsWith("Arrow") && e.type==="keydown")) return;
+    if ((!token && !pendingClaim) || pointer !== null) return;
     if (e.type === "keydown" && (e.metaKey || e.ctrlKey || e.altKey)) {
-      drop();
+      if (keys.size) drop();
       return;
     }
-    const key = {
-      KeyW: "w",
-      KeyS: "s",
-      KeyA: "a",
-      KeyD: "d",
-      ArrowUp: "w",
-      ArrowDown: "s",
-      ArrowLeft: "a",
-      ArrowRight: "d",
-    }[e.code];
-    if (!key) return;
+    if (!directions.has(e.code)) return;
+    if (e.type === "keydown") {
+      if (e.repeat || !canInput()) return;
+      if (e.target.type === "range" && e.code.startsWith("Arrow")) return;
+      keys.add(e.code);
+    } else if (!keys.delete(e.code)) return;
     e.preventDefault();
-    if (e.type === "keydown") keys.add(key);
-    else keys.delete(key);
     steering();
   }
   window.addEventListener("keydown", keyboard);
@@ -764,14 +841,19 @@
   }
   async function watch() {
     if (!document.hidden) {
+      const baseline = state, watchedToken = token, watchedOwner = owner, started = performance.now();
       try {
-        const reply = await post("watch");
-        if (!state || !state.sample || reply.revision >= state.revision || reply.frame < state.frame) {
+        const reply = await post("watch", {token:watchedToken, owner:watchedOwner});
+        // A setup response can overtake a watch that started before the change.
+        if (state === baseline || reply.revision > state.revision ||
+          (reply.revision === state.revision && reply.frame >= state.frame)) {
           if (reply.frame < state?.frame || reply.revision !== state?.revision) {
             imageId = null;
           }
           state = reply;
-          latest = performance.now();
+          latest = started;
+          if (owner && owner === watchedOwner && !reply.autoOwned) owner = undefined;
+          syncManual(watchedToken);
           render();
         }
       } catch {

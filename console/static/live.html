@@ -123,17 +123,17 @@
                   <path d="M3 11h7m4 0h7m-9 3v7M5 7h14" /></svg
                 >手动遥控
               </h2>
-              <span id="authority" class="right dot">只读观察</span>
+              <span id="authority" class="right dot" aria-live="polite">手动待命</span>
             </div>
-            <div class="pad">
-              <button data-key="wa" aria-label="左前"><b>↖</b>WA</button>
-              <button data-key="w" aria-label="前进"><b>↑</b>W</button>
-              <button data-key="wd" aria-label="右前"><b>↗</b>WD</button>
-              <button data-key="sa" aria-label="左后"><b>↙</b>SA</button>
-              <button data-key="s" aria-label="后退"><b>↓</b>S</button>
-              <button data-key="sd" aria-label="右后"><b>↘</b>SD</button>
+            <div class="pad" role="group" aria-label="按住行驶，松开停车">
+              <button disabled data-key="wa" aria-label="左前"><b>↖</b>WA</button>
+              <button disabled data-key="w" aria-label="前进"><b>↑</b>W</button>
+              <button disabled data-key="wd" aria-label="右前"><b>↗</b>WD</button>
+              <button disabled data-key="sa" aria-label="左后"><b>↙</b>SA</button>
+              <button disabled data-key="s" aria-label="后退"><b>↓</b>S</button>
+              <button disabled data-key="sd" aria-label="右后"><b>↘</b>SD</button>
             </div>
-            <p id="route"></p><p id="hint">按住行驶，松开停车 · 0.10 m/s</p>
+            <p id="route"></p><p id="hint">确认遥控交接后，按住行驶，松开停车</p>
             <div class="buttons">
               <button id="stop" disabled>
                 <svg viewBox="0 0 24 24">
@@ -147,16 +147,16 @@
       <section class="operations" aria-label="实车操作">
         <section class="panel operation">
           <h2><svg viewBox="0 0 24 24"><path d="M5 21V4m0 1c6-6 8 4 15-1v10c-7 5-9-5-15 1"/></svg>期末任务<span id="taskFlag">待命</span></h2>
-          <p id="taskDetail">加载期末地图，在起点定位</p>
-          <div><button class="primary" id="begin" disabled>开始任务</button><button id="abortTask" hidden>取消</button></div>
+          <p id="taskDetail">加载期末图并定位，确认自动驾驶后才发车</p>
+          <div><button class="primary" id="begin" disabled>准备起点定位</button><button id="abortTask" hidden>取消</button></div>
         </section>
         <section class="panel operation">
-          <h2><svg viewBox="0 0 24 24"><path d="M4 7h4m4 0h8M4 17h9m4 0h3"/><circle cx="10" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></svg>遥控速度<span id="driveFlag">未接管</span></h2>
+          <h2><svg viewBox="0 0 24 24"><path d="M4 7h4m4 0h8M4 17h9m4 0h3"/><circle cx="10" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></svg>手动控制<span id="driveFlag">手动待命</span></h2>
           <div class="rates">
             <label>直行<input type="range" id="linear" min="0.04" max="0.20" step="0.01" value="0.10"><output for="linear" id="linearValue">0.10 m/s</output></label>
             <label>转弯<input type="range" id="angular" min="0.10" max="0.60" step="0.02" value="0.24"><output for="angular" id="angularValue">0.24 rad/s</output></label>
           </div>
-          <div><button id="arm" disabled>手动控制</button></div>
+          <div><button id="arm" disabled>确认手动接管</button></div>
         </section>
         <section class="panel operation">
           <h2><svg viewBox="0 0 24 24"><rect x="2" y="6" width="14" height="12" rx="2"/><path d="m16 10 6-4v12l-6-4"/></svg>车载摄像头<span id="recFlag">待机</span></h2>

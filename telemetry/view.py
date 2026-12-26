@@ -9,11 +9,12 @@ import sys
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 
 from .agent import master_pid
-from .handover import Handover, speeds
-from .navigation import TEB, Run, course
+from .handover import SERVICE_ERRORS, Handover, speeds
+from .navigation import TEB, Run, course, stopped
 from .signals import orientation
 from .storage import PROFILES
 
@@ -26,6 +27,10 @@ KEYS = {
     "sa": (-1, 1),
     "sd": (-1, -1),
 }
+CONVERTER = "/cmd_vel_to_ackermann_cmd_node"
+DRIVER = "/scorpio_base_driver"
+WEB = "/web_teleop"
+PLANNER = "/move_base"
 
 
 def pose(p, q):
@@ -87,6 +92,8 @@ class Reader:
         self.last_scan = self.odom = self.amcl = self.grid = None
         self.stamps = deque(maxlen=200)
         self.shared = None
+        self.last_web = self.last_status = -math.inf
+        self.planner_idle = False
         self.conflict_reason = "正在确认控制权"
         self.conflict_until = time.monotonic() + 1
         self.seq = 0
@@ -156,12 +163,12 @@ class Reader:
 
     def command(self, msg):
         source = msg._connection_header.get("callerid")
-        if source == self.ros.get_name() or (
-            source == "/move_base" and self.run.owns()
-        ):
+        if source == WEB:
+            self.last_web = time.monotonic()
+        if source == self.ros.get_name() or (source == PLANNER and self.run.owns()):
             return
         if (
-            source == "/web_teleop"
+            source == WEB
             and self.shared
             and self.shared.observe(msg.linear.x, msg.angular.z)
         ):
@@ -169,11 +176,26 @@ class Reader:
         self.conflict_reason = "其他控制源活动中 · " + str(source)
         self.conflict_until = max(self.conflict_until, time.monotonic() + 1.0)
 
+    def steering(self, msg):
+        source = msg._connection_header.get("callerid")
+        if source != CONVERTER:
+            self.conflict_reason = "其他转向控制源 · " + str(source)
+            self.conflict_until = max(self.conflict_until, time.monotonic() + 1.0)
+
+    def goal(self, msg):
+        # Catch a new external action before the next periodic status array.
+        if msg._connection_header.get("callerid") != self.ros.get_name():
+            self.conflict_reason = "其他控制源下发了导航目标"
+            self.conflict_until = max(self.conflict_until, time.monotonic() + 2.0)
+
     def nav(self, msg):
+        active = [x for x in msg.status_list if x.status in (0, 1, 6, 7)]
+        if getattr(msg, "_connection_header", {}).get("callerid") == PLANNER:
+            self.planner_idle = not active
+            self.last_status = time.monotonic()
         if any(
-            x.status in (0, 1, 6, 7)
-            and not self.run.owns(getattr(getattr(x, "goal_id", None), "id", ""))
-            for x in msg.status_list
+            not self.run.owns(getattr(getattr(x, "goal_id", None), "id", ""))
+            for x in active
         ):
             self.conflict_reason = "导航目标正在执行"
             self.conflict_until = time.monotonic() + 2.0
@@ -191,7 +213,7 @@ class Reader:
         scan, odom, amcl = self.last_scan, self.odom, self.amcl
         sa, oa = age(scan), age(odom)
         points = None
-        # A late frame is useful for observation only. ready() independently gates motion.
+        # Display timing is independent of both motion gates.
         if sa <= 3.0:
             mount, _ = self.transform("base_footprint", scan[0].frame_id.strip("/"))
             points = dict(scan[2], mount=mount)
@@ -220,17 +242,273 @@ class Reader:
         )
 
 
-def ready(frame):
-    s = frame["scan"]
+def odometry_ready(frame):
+    odom = frame.get("odom")
     return bool(
-        s
-        and s["mount"]
-        and any(s["mm"])
-        and frame["scan_age"] <= 0.75
-        and frame["odom"]
-        and frame["odom_age"] <= 0.4
-        and not frame["conflict"]
+        isinstance(odom, (list, tuple))
+        and len(odom) == 3
+        and type(frame.get("odom_age")) in (int, float)
+        and 0 <= frame.get("odom_age", 99) <= 0.4
+        and all(
+            type(x) in (float, int) and math.isfinite(x)
+            for x in (*odom, frame.get("v"), frame.get("w"))
+        )
+        and frame.get("conflict") is False
     )
+
+
+def manual_ready(frame):
+    """Permission to request the manual route, before a publisher is connected."""
+    return frame.get("bridge") is True and odometry_ready(frame)
+
+
+def ready(frame):
+    """Autonomy still requires current lidar in the vehicle frame."""
+    scan = frame.get("scan")
+    return bool(
+        odometry_ready(frame)
+        and scan
+        and scan.get("mount")
+        and any(scan.get("mm", ()))
+        and 0 <= frame.get("scan_age", 99) <= 0.75
+    )
+
+
+@dataclass(frozen=True)
+class Topology:
+    bridge: bool = False
+    planner: bool = False
+    teb: bool = False
+    exclusive: bool = False
+    web: bool = False
+    problem: str = ""
+
+
+def topology(ros, shared, local_publisher=False):
+    """Check both halves of the command path, independent of the display topics."""
+    code, _, state = ros.get_master().getSystemState()
+    if code != 1:
+        return Topology(problem="无法核实底盘连接")
+    pubs, subs, services = map(dict, state)
+    sources = set(pubs.get("/cmd_vel", ()))
+    steering = set(pubs.get("/ackermann_cmd", ()))
+    statuses = set(pubs.get("/move_base/status", ()))
+    chain = (
+        CONVERTER in subs.get("/cmd_vel", ())
+        and CONVERTER in steering
+        and DRIVER in subs.get("/ackermann_cmd", ())
+    )
+    planner = statuses == {PLANNER} and PLANNER in subs.get("/move_base/goal", ())
+    teb = (
+        planner
+        and TEB + "/set_parameters" in services
+        and ros.get_param("/move_base/base_local_planner", "")
+        == "teb_local_planner/TebLocalPlannerROS"
+    )
+    web = WEB in sources
+    allowed = {PLANNER}
+    if shared:
+        allowed.add(WEB)
+    elif local_publisher:
+        allowed.add(ros.get_name())
+    other = (sources - allowed) | (steering - {CONVERTER}) | (statuses - {PLANNER})
+    problem = ""
+    if other:
+        problem = "其他控制源已注册 · " + "、".join(sorted(other))
+    elif (PLANNER in sources or statuses) and not planner:
+        problem = "无法核实 move_base 目标"
+    elif shared and web:
+        timeout = ros.get_param(WEB + "/command_timeout", None)
+        if not (
+            ros.get_param(WEB + "/port", None) == 8080
+            and ros.get_param(WEB + "/bind_host", "") == "127.0.0.1"
+            and type(timeout) in (float, int)
+            and 0 < timeout <= 0.5
+        ):
+            problem = "共享遥控配置不符"
+    return Topology(
+        bridge=chain and (not shared or web),
+        planner=planner,
+        teb=teb,
+        exclusive=chain and planner and PLANNER in sources and not problem,
+        web=web,
+        problem=problem,
+    )
+
+
+class Controller:
+    """One vehicle-side arbiter. A mode switch never tears down the Reader."""
+
+    def __init__(self, reader, enabled, make_publisher, twist):
+        self.reader, self.enabled = reader, enabled
+        self.shared = reader.shared
+        self.make_publisher, self.twist = make_publisher, twist
+        self.publisher = None
+        self.drive = Manual(self.shared.send if self.shared else self.send)
+        self.graph = Topology()
+        self.refresh = 0
+        self.last = -math.inf
+        self.armed = False
+        self.interrupted = False
+        self.pending = self.stationary_since = None
+        self.locked_at = 0
+
+    def send(self, linear, angular):
+        msg = self.twist()
+        msg.linear.x, msg.angular.z = linear, angular
+        self.publisher.publish(msg)
+
+    def release(self):
+        self.drive.update()
+        self.armed = False
+        if self.publisher is not None:
+            time.sleep(0.04)  # Flush the release before disconnecting.
+            self.publisher.unregister()
+            self.publisher = None
+            self.refresh = 0
+
+    def sample(self, refresh):
+        r = self.reader
+        if self.enabled and (refresh or time.monotonic() >= self.refresh):
+            self.graph = topology(r.ros, bool(self.shared), self.publisher is not None)
+            self.refresh = time.monotonic() + 0.5
+        g = self.graph
+        problem = g.problem
+        web = self.shared and g.web
+        if web and not problem and not self.shared.check():
+            problem = self.shared.reason
+        frame = r.snapshot()
+        now = time.monotonic()
+        if g.planner and now - r.last_status > 1.0:
+            problem = "等待 move_base 目标状态"
+        if problem:
+            frame.update(conflict=True, conflict_reason=problem)
+        # Registration alone does not mean web_teleop is driving. A new
+        # command (even zero) while move_base runs revokes its exclusivity.
+        quiet = not web or (self.shared.idle() and now - r.last_web > 0.5)
+        frame.update(
+            route="shared" if self.shared else "team" if self.enabled else "off",
+            bridge=g.bridge,
+            planner=g.planner,
+            teb=g.teb,
+            exclusive=g.exclusive
+            and quiet
+            and not self.drive.active
+            and not frame["conflict"],
+        )
+        return frame
+
+    def review_stop(self, frame, cmd, manual, fresh, now):
+        """Require a new idle planner status and stable odometry after a failed cancel."""
+        r = self.reader
+        pending = r.run.status["id"] if r.run.unconfirmed else None
+        ack = cmd.get("ackStop")
+        if pending != self.pending:
+            self.pending, self.locked_at, self.stationary_since = pending, now, None
+        frame.update(unconfirmed=pending, can_ack_stop=False)
+        if not pending:
+            if ack is not None:
+                frame.update(conflict=True, conflict_reason="停车复核任务不匹配")
+            return
+        safe = (
+            fresh
+            and manual_ready(frame)
+            and frame["odom_age"] <= 0.25
+            and stopped(frame)
+            and (
+                not self.graph.planner
+                or (r.planner_idle and r.last_status > self.locked_at)
+            )
+            and (not self.shared or (self.shared.idle() and now - r.last_web > 0.5))
+        )
+        if not safe:
+            self.stationary_since = None
+        elif self.stationary_since is None:
+            self.stationary_since = now
+        elif now - self.stationary_since >= 0.3:
+            frame["can_ack_stop"] = True
+            if (
+                manual
+                and cmd.get("key", "") == ""
+                and ack == pending
+                and r.run.acknowledge(ack)
+            ):
+                frame.update(unconfirmed=None, can_ack_stop=False, mission=r.run.status)
+                return
+        if not frame["conflict"]:
+            frame.update(
+                conflict=True, conflict_reason="自动驾驶停车未确认，请现场核查"
+            )
+        frame["exclusive"] = False
+
+    def step(self, cmd):
+        r = self.reader
+        request = cmd.get("mission")
+        manual = (
+            self.enabled
+            and not request
+            and r.run.mission is None
+            and cmd.get("manual") is True
+            and (not self.shared or cmd.get("handover") is True)
+        )
+        # Release first, including when an ill-timed launch arrives mid-press.
+        moving = self.drive.active
+        if not manual:
+            self.release()
+            self.interrupted = False
+        elif cmd.get("key") not in KEYS:
+            self.drive.update()
+            self.interrupted = False
+        frame = self.sample(
+            (manual and not self.armed) or (request and request.get("launch"))
+        )
+        now = time.monotonic()
+        fresh = 0 <= now - self.last < 0.28
+        self.last = now
+        if manual and (not fresh or self.interrupted):
+            frame.update(
+                conflict=True, conflict_reason="手动控制中断，请松键后重新接管"
+            )
+        frame["mission"] = r.run.step(
+            request,
+            frame,
+            r.travel,
+            self.enabled
+            and cmd.get("manual") is False
+            and cmd.get("ackStop") is None
+            and not moving
+            and fresh
+            and ready(frame),
+        )
+        self.review_stop(frame, cmd, manual, fresh, now)
+        connected = False
+        if manual and fresh and manual_ready(frame) and (self.armed or stopped(frame)):
+            self.armed = True
+            if not self.shared and self.publisher is None:
+                self.publisher = self.make_publisher(
+                    "/cmd_vel", self.twist, queue_size=1
+                )
+            connected = bool(self.shared or self.publisher.get_num_connections())
+            try:
+                self.drive.update(
+                    cmd.get("key", ""),
+                    connected,
+                    cmd.get("linear", 0.10),
+                    cmd.get("angular", 0.24),
+                )
+            except SERVICE_ERRORS:
+                self.release()
+                connected = False
+                frame.update(
+                    conflict=True, conflict_reason="遥控指令未确认，请检查控制权"
+                )
+        else:
+            self.release()
+        if manual and not self.armed and cmd.get("key") in KEYS:
+            # Recovery of a sensor or SSH alone must not replay a held key.
+            self.interrupted = True
+        frame.update(connected=connected, driving=self.drive.active)
+        return frame
 
 
 def main(profile, allow_manual=False):
@@ -271,6 +549,8 @@ def main(profile, allow_manual=False):
             ("/amcl_pose", PoseWithCovarianceStamped, reader.localize),
             ("/map", OccupancyGrid, lambda msg: setattr(reader, "grid", grid_id(msg))),
             ("/cmd_vel", Twist, reader.command),
+            ("/ackermann_cmd", rospy.AnyMsg, reader.steering),
+            ("/move_base/goal", rospy.AnyMsg, reader.goal),
             ("/move_base/status", GoalStatusArray, reader.nav),
             (
                 "/move_base/local_costmap/costmap",
@@ -285,24 +565,16 @@ def main(profile, allow_manual=False):
             ),
         )
     ]
-    publisher = None
-
-    def send(linear, angular):
-        msg = Twist()
-        msg.linear.x, msg.angular.z = linear, angular
-        publisher.publish(msg)
-
-    drive = Manual(shared.send if shared else send)
+    controls = Controller(reader, allow_manual, rospy.Publisher, Twist)
 
     def monitor():
         while not rospy.is_shutdown():
-            drive.watchdog()
+            controls.drive.watchdog()
             reader.run.watchdog()
             time.sleep(0.025)
 
     threading.Thread(target=monitor, daemon=True).start()
-    last = check = 0
-    bridge = planner = teb = exclusive = False
+    check = 0
     try:
         while not rospy.is_shutdown() and select.select([sys.stdin], [], [], 2)[0]:
             line = sys.stdin.readline(512)
@@ -312,92 +584,14 @@ def main(profile, allow_manual=False):
             if time.monotonic() > check:
                 if master_pid(uri) != owner:
                     break
-                if allow_manual:
-                    # An observer of /cmd_vel is not proof of a connected vehicle.
-                    code, _, state = rospy.get_master().getSystemState()
-                    bridge = code == 1 and "/cmd_vel_to_ackermann_cmd_node" in dict(
-                        state[1]
-                    ).get("/cmd_vel", [])
-                    pubs = dict(state[0])
-                    sources = pubs.get("/cmd_vel", [])
-                    planner = (
-                        code == 1
-                        and "/move_base" in pubs.get("/move_base/status", [])
-                        and "/move_base" in dict(state[1]).get("/move_base/goal", [])
-                    )
-                    teb = (
-                        planner
-                        and TEB + "/set_parameters" in dict(state[2])
-                        and rospy.get_param("/move_base/base_local_planner", "")
-                        == "teb_local_planner/TebLocalPlannerROS"
-                    )
-                    exclusive = bridge and set(sources) == {"/move_base"}
-                    if shared:
-                        bridge = bool(
-                            bridge
-                            and "/web_teleop" in sources
-                            and rospy.get_param("/web_teleop/port", None) == 8080
-                            and rospy.get_param("/web_teleop/bind_host", "")
-                            == "127.0.0.1"
-                            and 0
-                            < rospy.get_param("/web_teleop/command_timeout", 0)
-                            <= 0.5
-                        )
                 check = time.monotonic() + 1.0
-            valid = not shared or exclusive or (bridge and shared.check())
-            frame = reader.snapshot()
-            frame["route"] = "shared" if shared else "team" if allow_manual else "off"
-            if shared and not valid:
-                frame.update(
-                    conflict=True, conflict_reason=shared.reason or "共享遥控配置不符"
-                )
-
-            frame.update(bridge=bridge, planner=planner, teb=teb, exclusive=exclusive)
-            request = cmd.get("mission")
-            frame["mission"] = reader.run.step(
-                request,
-                frame,
-                reader.travel,
-                allow_manual
-                and not cmd.get("manual")
-                and ready(frame)
-                and time.monotonic() - last < 0.28,
-            )
-            requested = (
-                allow_manual
-                and bridge
-                and not request
-                and reader.run.mission is None
-                and cmd.get("manual") is True
-                and (not shared or cmd.get("handover") is True)
-                and ready(frame)
-                and time.monotonic() - last < 0.28
-            )
-            if not shared and requested and publisher is None:
-                publisher = rospy.Publisher("/cmd_vel", Twist, queue_size=1)
-            connected = bool(requested and (shared or publisher.get_num_connections()))
-            drive.update(
-                cmd.get("key", ""),
-                connected,
-                cmd.get("linear", 0.10),
-                cmd.get("angular", 0.24),
-            )
-            if publisher is not None and not requested:
-                # Flush the release before disconnecting.
-                time.sleep(0.04)
-                publisher.unregister()
-                publisher = None
-            last = time.monotonic()
+            frame = controls.step(cmd)
             print(
-                json.dumps(
-                    dict(frame, connected=connected, driving=drive.active),
-                    allow_nan=False,
-                    separators=(",", ":"),
-                ),
+                json.dumps(frame, allow_nan=False, separators=(",", ":")),
                 flush=True,
             )
     finally:
-        drive.update()
+        controls.release()
         reader.run.close()
         time.sleep(0.055)
         rospy.signal_shutdown("view closed")

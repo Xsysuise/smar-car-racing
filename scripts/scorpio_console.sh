@@ -48,7 +48,7 @@ fi
 echo "Scorpio 控制台: http://${HOST}:${PORT}/"
 echo "离线演练: http://${HOST}:${PORT}/race"
 echo "实车日志: http://${HOST}:${PORT}/telemetry"
-echo "设备与遥控: http://${HOST}:${PORT}/tools"
+echo "设备工具: http://${HOST}:${PORT}/tools"
 echo "本组说明: http://${HOST}:${PORT}/api/docs/old"
 echo "按 Ctrl-C 停止。"
 exec python3 "$ROOT/console/server.py" --host "$HOST" --port "$PORT" "${OPEN_ARGS[@]}" "${RVIZ_ARGS[@]}"

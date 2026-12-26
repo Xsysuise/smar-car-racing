@@ -1,0 +1,313 @@
+// Run with node tests/test_manual_ui.cjs. No browser, ROS or network.
+"use strict";
+const {test} = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const script = fs.readFileSync(path.join(__dirname, "../console/static/live.js"), "utf8");
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+class Element extends EventTarget {
+  classList = {toggle(){}, remove(){}, add(){}};
+  dataset = {};
+  setAttribute(){}
+  setPointerCapture(){}
+  getBoundingClientRect() {return {width:0, height:0};}
+  getContext() {return {setTransform(){}, clearRect(){}};}
+  click() {if (!this.disabled) return this.onclick();}
+  showModal() {this.open = true;}
+  close(value) {
+    this.open = false;
+    this.returnValue = value;
+    this.dispatchEvent(new Event("close"));
+  }
+}
+
+async function desk() {
+  const nodes = {}, $ = id => nodes[id] ??= new Element();
+  $("linear").value = "0.10";
+  $("angular").value = "0.24";
+  const pad = $("pad");
+  pad.dataset.key = "wa";
+  const window = new EventTarget();
+  const document = Object.assign(new EventTarget(), {
+    getElementById:$, querySelector:$, querySelectorAll:s => s === "[data-key]" ? [pad] : [],
+    hasFocus:() => true,
+  });
+  const timers = new Set();
+  let now = 0;
+  const timer = (fn, delay, repeat) => {
+    const t = {fn, at:now+delay, repeat};
+    timers.add(t);
+    return t;
+  };
+  const tick = async (ms = 100) => {
+    const end = now + ms;
+    for (;;) {
+      const t = [...timers].sort((a,b) => a.at - b.at)[0];
+      if (!t || t.at > end) break;
+      now = t.at;
+      if (t.repeat) t.at += t.repeat;
+      else timers.delete(t);
+      // The next pulse can run while a watch is still in flight.
+      t.fn();
+      await flush();
+    }
+    now = end;
+  };
+  const state = {
+    profile:"shared", mode:"manual", armed:false, frame:1, revision:1, bay:"B", blocked:"",
+    sample:{connected:false, scan:null, scan_age:90, route:"shared"},
+    image:null, map:{mode:"live",state:"loading"}, task:{state:"IDLE"},
+    recording:{state:"idle"}, survey:{state:"idle"},
+  };
+  const requests = [];
+  const calls = action => requests.filter(p => p.action === action);
+  const drive = () => calls("drive").map(p => p.key);
+  const backend = {
+    watch(p) {
+      state.frame++;
+      return {...state, owned:state.armed && p.token === "manual", autoOwned:state.mode === "auto" && p.owner === "mission"};
+    },
+    arm() {state.armed = true; return {token:"manual", frame:state.frame};},
+    disarm() {state.armed = false;},
+    stop() {
+      state.armed = false;
+      state.mode = "manual";
+      state.task = {state:"ABORTED"};
+    },
+  };
+  async function fetch(url, opts) {
+    if (url === "/api/race/course") return {json:() => ({routes:{},stages:[]})};
+    assert.equal(url, "/api/live");
+    const p = JSON.parse(opts.body);
+    requests.push(p);
+    const result = structuredClone(await backend[p.action]?.(p) ?? {ok:true});
+    return {ok:true, json:() => result};
+  }
+  vm.runInNewContext(script, {
+    document, window, fetch, AbortSignal, devicePixelRatio:1, ResizeObserver:class {observe(){}},
+    performance:{now:() => now}, setTimeout:(fn,n) => timer(fn,n), setInterval:(fn,n) => timer(fn,n,n),
+    clearTimeout:t => timers.delete(t), clearInterval:t => timers.delete(t),
+  });
+  await flush();
+  function key(code, down = true, repeat = false) {
+    const e = new Event(down ? "keydown" : "keyup");
+    Object.assign(e, {code, repeat});
+    window.dispatchEvent(e);
+  }
+  async function confirm(id, ok = true) {
+    $(id).click();
+    assert.equal($("dialog").open, true);
+    $("dialog").close(ok ? "ok" : "cancel");
+    await flush();
+  }
+  return {state,$,pad,window,document,backend,calls,drive,tick,key,confirm};
+}
+
+test("handover is explicit, first held key survives the arm and connection delay without RViz or scans", async () => {
+  const {$,state,backend,calls,drive,key,confirm,tick} = await desk();
+  assert.equal($("authority").textContent,"手动待命");
+  key("KeyW");
+  await confirm("arm", false);
+  assert.equal(calls("arm").length,0);
+  let finish;
+  const arm = backend.arm;
+  backend.arm = () => new Promise(resolve => finish = () => resolve(arm()));
+  await confirm("arm");
+  assert.equal(calls("arm")[0].handover, true);
+  key("KeyW");
+  finish();
+  await flush();
+  await tick();
+  assert.deepEqual(drive(),[]);
+  state.sample.connected = true;
+  await tick();
+  assert.deepEqual(drive(),["w"]);
+  key("ArrowUp");
+  key("KeyW",false);
+  key("KeyD");
+  await tick(85);
+  key("ArrowUp",false);
+  assert.deepEqual(drive(),["w","wd","wd",""]);
+  assert.deepEqual(calls("drive").map(p => p.n), [1,2,3,4]);
+  await tick(400);
+  assert.equal(drive().length,4);
+});
+
+for (const reason of ["release","expiry","blur","lost link","conflict"]) {
+  test("a pending press is discarded on " + reason, async () => {
+    const {state,window,key,confirm,tick,drive} = await desk();
+    await confirm("arm");
+    key("KeyW");
+    if (reason === "release") key("KeyW",false);
+    if (reason === "expiry") await tick(450);
+    if (reason === "blur") window.dispatchEvent(new Event("blur"));
+    if (reason === "lost link") {
+      const sample = state.sample;
+      state.sample = null;
+      await tick();
+      state.sample = sample;
+    }
+    if (reason === "conflict") {
+      state.blocked = "其他控制源活动中";
+      await tick();
+      state.blocked = "";
+    }
+    state.sample.connected = true;
+    await tick();
+    key("KeyW",true,true);
+    await tick();
+    assert.deepEqual(drive(),[]);
+  });
+}
+
+test("pointer release stops immediately, loss of control cannot replay a held key", async () => {
+  const {state,pad,drive,key,calls,confirm,tick} = await desk();
+  await confirm("arm");
+  const event = {button:0, pointerId:7, isPrimary:true, preventDefault(){}};
+  pad.onpointerdown(event);
+  state.sample.connected = true;
+  await tick();
+  pad.onlostpointercapture(event);
+  assert.deepEqual(drive(), ["wa",""]);
+  key("ArrowDown");
+  state.sample.connected = false;
+  await tick();
+  assert.equal(calls("disarm").at(-1).token,"manual");
+  const before = drive();
+  state.sample.connected = true;
+  await tick();
+  key("ArrowDown",true,true);
+  await tick();
+  assert.deepEqual(drive(),before);
+});
+
+test("a late arm reply after focus loss can only release the original session", async () => {
+  const {backend,window,key,confirm,drive,calls} = await desk();
+  let finish;
+  backend.arm = () => new Promise(resolve => finish = resolve);
+  await confirm("arm");
+  key("KeyW");
+  window.dispatchEvent(new Event("blur"));
+  finish({token:"late"});
+  await flush();
+  assert.deepEqual(drive(), []);
+  assert.equal(calls("disarm").at(-1).token,"late");
+  assert.equal(calls("stop").length,0);
+});
+
+test("a stalled watch cannot keep a held command alive or resume it after reconnect", async () => {
+  const {state,backend,key,confirm,tick,drive,calls} = await desk();
+  await confirm("arm");
+  state.sample.connected = true;
+  await tick();
+  const watch = backend.watch;
+  let finish;
+  backend.watch = p => new Promise(resolve => finish = () => resolve(watch(p)));
+  key("KeyW");
+  await tick(350);
+  assert.equal(calls("disarm").at(-1).token,"manual");
+  const before = drive();
+  backend.watch = watch;
+  finish();
+  await flush();
+  key("KeyW",true,true);
+  await tick(200);
+  assert.deepEqual(drive(),before);
+});
+
+test("an observer cannot steer or renew another page's control", async () => {
+  const {state,$,key,tick,drive,calls} = await desk();
+  state.armed = true;
+  state.sample.connected = true;
+  await tick();
+  assert.equal($("arm").disabled,true);
+  key("KeyW");
+  await tick();
+  assert.deepEqual(drive(),[]);
+  assert.equal(calls("watch").at(-1).token,undefined);
+  state.armed = false;
+  state.mode = "auto";
+  state.task = {active:true,state:"STARTING"};
+  await tick(200);
+  assert.equal(calls("watch").at(-1).owner,undefined);
+});
+
+test("unconfirmed parking requires separate physical acknowledgement", async () => {
+  const {state,$,calls,confirm,tick} = await desk();
+  state.mode = "unconfirmed";
+  state.task = {state:"UNCONFIRMED"};
+  await tick();
+  await confirm("arm",false);
+  assert.equal(calls("arm").length,0);
+  await confirm("arm");
+  assert.match($("title").textContent, /核实停车/);
+  assert.equal(calls("arm").at(-1).ackStop,true);
+});
+
+test("space overrides a late launch reply and does not keep it alive", async () => {
+  const {backend,state,key,confirm,tick,calls} = await desk();
+  state.task = {state:"LOCALIZING",active:true,preparing:true};
+  await tick();
+  let finish;
+  backend.task_launch = () => new Promise(resolve => finish = resolve);
+  await confirm("begin");
+  key("Space");
+  finish({...state,mode:"auto",owner:"late"});
+  await flush();
+  await tick();
+  assert.equal(calls("stop").length,1);
+  assert.equal(calls("watch").at(-1).owner,undefined);
+});
+
+test("preparation and blocked launch stay manual, successful launch alone transfers ownership", async () => {
+  const {state,$,backend,drive,key,calls,confirm,tick} = await desk();
+  await confirm("arm");
+  state.sample.connected = true;
+  await tick();
+  backend.task_start = backend.task_reset = () => {
+    state.map = {id:5,mode:"race",state:"matched"};
+    state.task = {state:"LOCALIZING",active:true,preparing:true};
+    return state;
+  };
+  await $("begin").click();
+  assert.equal(calls("task_start")[0].token, "manual");
+  assert.equal(calls("task_launch").length,0);
+  await confirm("begin",false);
+  assert.equal(calls("task_launch").length,0);
+  backend.task_launch = () => {
+    state.task.state = "BLOCKED";
+    return state;
+  };
+  await confirm("begin");
+  key("KeyW");
+  key("KeyW",false);
+  assert.deepEqual(drive(),["w",""]);
+  assert.equal(calls("stop").length,0);
+  await $("begin").click();
+  backend.task_launch = () => {
+    state.mode = "auto";
+    state.armed = false;
+    state.task = {state:"STARTING",active:true};
+    return {...state,owner:"mission"};
+  };
+  await confirm("begin");
+  assert.equal(calls("task_launch").at(-1).confirm, true);
+  await tick();
+  assert.equal(calls("watch").at(-1).owner, "mission");
+  key("KeyW");
+  assert.deepEqual(drive(),["w",""]);
+  const takeover = $("arm").click();
+  await flush();
+  await tick(200);
+  assert.equal(calls("stop").length,1);
+  assert.equal(calls("arm").length,1);
+  $("dialog").close("ok");
+  await takeover;
+  await tick();
+  assert.equal(calls("arm").length,2);
+  assert.equal(calls("map").length,0);
+  assert.equal($("mapChoice").value,"race");
+});

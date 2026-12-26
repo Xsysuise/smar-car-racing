@@ -132,11 +132,11 @@ class ControlTests(TestCase):
         self.app.manual = True
         for f in (
             sample(conflict=True),
-            sample(scan=None),
+            sample(odom_age=0.55),
             sample(bridge=False),
             sample(v=0.1),
             sample(odom=None),
-            sample(scan_age=1),
+            sample(w=float("nan")),
         ):
             self.app.accept(f, self.now)
             with self.assertRaises(ValueError):
@@ -197,28 +197,26 @@ class ControlTests(TestCase):
         self.assertEqual(s["image"], 1)
         self.assertIsNone(s["sample"]["scan"])
         self.assertFalse(s["armed"])
-        with self.assertRaises(ValueError):
-            self.arm()
+        self.arm()  # Fresh odometry allows a new claim even during a lidar gap.
         self.now += 1.4
         self.assertEqual(self.app.state()["display"]["status"], "lost")
         self.now += 11
         self.assertIsNone(self.app.state()["display"])
         self.assertIsNone(self.app.state()["image"])
 
-    def test_late_new_frame_displays_but_cannot_arm(self):
+    def test_late_scan_only_blocks_automation(self):
         f = sample(scan_age=1.15)
         f["scan"].update(seq=13, mm=[1300])
         self.app.accept(f, self.now)
         self.assertFalse(ready(f))
         self.assertEqual(self.app.state()["display"]["scan"]["mm"], [1300])
-        with self.assertRaises(ValueError):
-            self.arm()
+        self.arm()
         self.now += 0.2
         f = sample()
         f["scan"]["seq"] = 14
         self.app.accept(f, self.now)
         self.assertEqual(self.app.state()["display"]["status"], "live")
-        self.assertFalse(self.app.state()["armed"])
+        self.assertTrue(self.app.state()["armed"])
 
     def test_cached_images_tolerate_race_but_never_mix_profiles(self):
         r = self.app.renderer
@@ -249,19 +247,55 @@ class ControlTests(TestCase):
             d.update(key, True)
         self.assertEqual(sent, [(0.1, 0.24), (0.1, -0.24), (-0.1, -0.24), (-0.1, 0.24)])
 
-    def test_rviz_independent_of_scan_but_never_authorizes_stale_motion(self):
-        self.arm()
-        self.now += 3
-        self.app.renderer.picture = self.picture(seq=24)._replace(scanned=self.now - 3)
-        self.app.accept(sample(), self.now)
-        self.assertFalse(self.app.state()["armed"])
+    def test_manual_survives_missing_rviz_lidar_and_new_pose(self):
+        self.app.renderer.picture = None
+        self.app.accept(sample(scan=None, scan_age=99), self.now)
+        token = self.arm()
+        self.app.accept(sample(connected=True, scan=None, scan_age=99), self.now)
+        self.send("drive", token=token, n=1, key="w", frame=self.app.count)
+        for attempt in (1, 2):
+            self.now += 0.09
+            self.app.renderer.picture = self.picture(seq=24)._replace(
+                scanned=self.now - 3, meta=dict(id=0, attempt=attempt)
+            )
+            self.app.accept(sample(connected=True, scan=None, scan_age=99), self.now)
+            self.assertEqual(self.app.control(self.now)["key"], "w")
         self.assertEqual(self.app.state()["image"], 24)
         self.assertEqual(self.app.state()["scanAge"], 3)
-        with self.assertRaises(ValueError):
-            self.arm()
-        self.app.renderer.picture = None
-        with self.assertRaises(ValueError):
-            self.arm()
+        self.app.accept(sample(connected=True, odom_age=1), self.now)
+        self.assertFalse(self.app.state()["armed"])
+
+    def test_owner_only_renews_idle_not_motion(self):
+        token = self.arm()
+        for _ in range(80):
+            self.now += 0.2
+            self.app.accept(sample(connected=True), self.now)
+            self.assertTrue(self.send("watch", token=token)["owned"])
+        self.send("drive", token=token, key="wa", frame=self.app.count, n=1)
+        self.now += 0.25
+        self.app.accept(sample(connected=True), self.now)
+        self.assertFalse(self.send("watch", token=token)["owned"])
+        self.assertFalse(self.app.control(self.now)["key"])
+        self.arm()
+        for _ in range(76):
+            self.now += 0.2
+            self.app.accept(sample(connected=True), self.now)
+            self.assertFalse(self.send("watch", token=token)["owned"])
+        self.assertFalse(self.app.state()["armed"])
+
+    def test_idle_disconnect_and_other_pages(self):
+        old = self.arm()
+        self.app.accept(sample(connected=True), self.now)
+        self.app.accept(sample(), self.now)
+        self.assertFalse(self.app.state()["armed"])
+        token = self.arm()
+        self.app.accept(sample(connected=True), self.now, current_session=False)
+        self.assertFalse(self.send("watch", token=token)["sample"]["connected"])
+        self.send("disarm", token=old)
+        self.app.accept(sample(connected=True), self.now)
+        self.assertTrue(self.send("watch", token=token)["owned"])
+        self.app.accept(sample(connected=True, conflict=True), self.now)
+        self.assertFalse(self.app.state()["armed"])
 
     def test_camera_is_local_and_validated(self):
         renderer = self.app.renderer
@@ -314,7 +348,7 @@ class ControlTests(TestCase):
         self.send("profile", profile="team")
         self.assertEqual(r.selected["mode"], "live")
 
-    def test_handover_is_explicit_and_idle_gap_never_drives(self):
+    def test_handover_needs_token_and_vehicle_connection(self):
         with self.assertRaises(ValueError):
             self.send("arm", confirm="shared")
         token = self.arm()
@@ -324,7 +358,9 @@ class ControlTests(TestCase):
                 self.send(action, mode="blank")
         self.app.accept(sample(route="shared", scan_age=1), self.now)
         self.assertTrue(self.app.state()["armed"])
-        self.assertEqual(self.app.control(self.now), dict(manual=False, key=""))
+        self.assertEqual(
+            self.app.control(self.now), dict(manual=True, key="", handover=True)
+        )
         with self.assertRaises(ValueError):
             self.send("drive", token=token, n=1, key="w", frame=self.app.count)
         self.assertFalse(self.app.state()["armed"])
@@ -358,7 +394,7 @@ class NativeRvizTests(TestCase):
             renderer.watch("shared", t)
         renderer.send_local(stream, "shared")
         self.assertEqual(stream.getvalue().count(b"watch"), 2)
-        renderer.watch("shared",2.0)
+        renderer.watch("shared", 2.0)
         renderer.send_local(stream, "team")
         self.assertEqual(stream.getvalue().count(b"watch"), 2)
 

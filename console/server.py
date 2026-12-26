@@ -8,7 +8,6 @@ Default: http://127.0.0.1:8091
 """
 import argparse
 import ipaddress
-import math
 import base64
 import json
 import os
@@ -248,7 +247,11 @@ echo "MAP=$MAP"
 
 
 def remote_web_json(ip, path, payload=None, timeout=4.0):
-    """Call car-local web_teleop over SSH (no direct 8180 connection needed)."""
+    """Device tools may inspect 8180, request a stop or save its map."""
+    if (path, payload is None) not in {
+        ("/api/state", True), ("/api/stop", False), ("/api/save_map", False)
+    }:
+        raise ValueError("请通过赛道操作台接管车辆")
     if payload is None:
         script = "curl -sS --max-time 2 http://127.0.0.1:8180%s" % path
     else:
@@ -1004,19 +1007,8 @@ class Handler(BaseHTTPRequestHandler):
             if parsed.path == "/api/race":
                 return self._json(DESK.command(payload))
             if parsed.path == "/api/teleop/cmd":
-                try:
-                    linear = float(payload.get("linear", 0.0))
-                    angular = float(payload.get("angular", 0.0))
-                except (TypeError, ValueError):
-                    raise ValueError("linear/angular must be numbers")
-                if not math.isfinite(linear) or not math.isfinite(angular):
-                    raise ValueError("invalid speed")
-                linear = max(-0.25, min(0.25, linear))
-                angular = max(-0.80, min(0.80, angular))
-                return self._json(teleop_post("/api/cmd", {
-                    "linear": linear, "angular": angular,
-                    "active": bool(payload.get("active", False)),
-                }))
+                # An old tab can keep polling this route with active=true.
+                return self._json({"error": "旧遥控接口已关闭，请前往赛道操作台接管车辆"}, 410)
             if parsed.path == "/api/teleop/stop":
                 return self._json(teleop_post("/api/stop", {}))
             if parsed.path == "/api/teleop/save_map":

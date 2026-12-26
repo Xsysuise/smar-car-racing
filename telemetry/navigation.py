@@ -20,6 +20,13 @@ def at_start(xyt):
     return p.distance(course.START) <= 0.12 and p.error(course.START) <= 0.20
 
 
+def stopped(frame):
+    return all(
+        type(frame.get(k)) in (int, float) and abs(frame[k]) <= limit
+        for k, limit in (("v", 0.015), ("w", 0.05))
+    )
+
+
 def blockers(frame, starting=True):
     errors = []
     if not course.CALIBRATED or not frame.get("calibrated"):
@@ -38,9 +45,7 @@ def blockers(frame, starting=True):
         errors.append("车端偏离起点")
     if frame.get("conflict"):
         errors.append("其他控制源活动中")
-    if starting and (
-        frame.get("v") is None or abs(frame["v"]) > 0.015 or abs(frame["w"]) > 0.05
-    ):
+    if starting and not stopped(frame):
         errors.append("等待停稳")
     return errors
 
@@ -106,12 +111,27 @@ class Run:
         self.key = None
 
     def owns(self, goal=None):
-        if not self.mission or not self.mission.active:
+        mission, planner = self.mission, self.planner
+        if not mission or not mission.active or not planner:
             return False
         if goal is None:
             return True
-        handle = self.planner.client.gh
-        return bool(handle and handle.comm_state_machine.action_goal.goal_id.id == goal)
+        handle = planner.client.gh
+        return bool(
+            goal and handle and handle.comm_state_machine.action_goal.goal_id.id == goal
+        )
+
+    @property
+    def unconfirmed(self):
+        return self.status.get("state") == "UNCONFIRMED"
+
+    def acknowledge(self, key):
+        """Close only the reviewed run. Never resend it, even on a repeated launch."""
+        with self.lock:
+            if not self.unconfirmed or self.mission or key != self.status["id"]:
+                return False
+            self.status = dict(self.status, state="ABORTED", detail="现场已复核停车")
+            return True
 
     def cancel(self, why):
         with self.lock:
@@ -129,13 +149,20 @@ class Run:
 
     def step(self, request, frame, travel, allowed):
         with self.lock:
+            if self.unconfirmed:
+                return self.status
             key = request.get("id") if request else None
             now = time.monotonic()
-            new = key and self.key != key and self.mission is None
+            new = (
+                isinstance(key, str)
+                and key.strip()
+                and self.key != key
+                and self.mission is None
+            )
             if new:
                 self.key = key
                 self.status = dict(id=key, state="FAILED", detail="车端预检未通过")
-                if not allowed or blockers(frame) or not request.get("launch"):
+                if not allowed or blockers(frame) or request.get("launch") is not True:
                     return self.status
                 try:
                     self.planner = self.factory()
@@ -157,6 +184,14 @@ class Run:
             if not m:
                 return self.status
             self.deadline = now + 0.45
+            # A missing velocity cannot count as zero during cancellation.
+            odom_age = (
+                frame["odom_age"]
+                if frame.get("odom")
+                and frame.get("v") is not None
+                and frame.get("w") is not None
+                else 99.0
+            )
             r = Reading(
                 course.Pose(*(frame.get("mapped") or [0.0, 0.0, 0.0])),
                 frame.get("v") or 0.0,
@@ -164,7 +199,7 @@ class Run:
                 travel,
                 frame.get("pose_age", 99),
                 frame["scan_age"],
-                frame["odom_age"],
+                odom_age,
                 allowed and not blockers(frame, False),
                 frame["grid"] == GRID,
                 frame["costmap"],

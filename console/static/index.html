@@ -49,47 +49,20 @@
   <section class="card teleop-card" id="teleop">
     <div class="teleop-head">
       <div>
-        <div class="card-head"><h2>键盘遥控</h2><span class="pill" id="teleop-status">等待车端</span></div>
-        <div class="muted">点击“使能”后保持可操作，直到手动点“结束”/STOP；按住 W/A/S/D 或 Q/E/Z/C 移动，松开即零速。</div>
+        <div class="card-head"><h2>本组遥控服务 · 8180</h2><span class="pill" id="teleop-status">等待车端</span></div>
+        <div class="muted">请在赛道操作台接管车辆或停止任务。此处 STOP 仅停止 8180 遥控。</div>
       </div>
       <div class="teleop-actions">
-        <button class="btn primary" id="teleop-enable" disabled>使能</button>
-        <button class="btn danger" id="teleop-stop">STOP</button>
+        <a class="btn primary" href="/">进入赛道操作台</a>
         <button class="btn" id="teleop-save" disabled>保存地图</button>
-        <a class="btn ghost hidden" id="teleop-web-link" href="#" target="_blank">原网页</a>
+        <button class="btn danger" id="teleop-stop">STOP · 8180</button>
       </div>
     </div>
-    <div class="teleop-grid">
-      <div class="teleop-keypad" id="teleop-keypad">
-        <div class="tkey" data-teleop-key="q"><b>Q</b><span>左前</span></div>
-        <div class="tkey" data-teleop-key="w"><b>W</b><span>前进</span></div>
-        <div class="tkey" data-teleop-key="e"><b>E</b><span>右前</span></div>
-        <div class="tkey" data-teleop-key="a"><b>A</b><span>左转</span></div>
-        <div class="tkey empty"></div>
-        <div class="tkey" data-teleop-key="d"><b>D</b><span>右转</span></div>
-        <div class="tkey" data-teleop-key="z"><b>Z</b><span>左后</span></div>
-        <div class="tkey" data-teleop-key="s"><b>S</b><span>后退</span></div>
-        <div class="tkey" data-teleop-key="c"><b>C</b><span>右后</span></div>
-      </div>
-      <div class="teleop-side">
-        <div class="slider-field">
-          <div class="slider-head"><span>线速度</span><b id="teleop-linear-val">0.12 m/s</b></div>
-          <input id="teleop-linear" type="range" min="0.02" max="0.25" step="0.01" value="0.12">
-          <div class="slider-sub"><span>0.02</span><span>硬上限 0.25 m/s</span></div>
-        </div>
-        <div class="slider-field">
-          <div class="slider-head"><span>角速度</span><b id="teleop-angular-val">0.40 rad/s</b></div>
-          <input id="teleop-angular" type="range" min="0.10" max="0.80" step="0.05" value="0.40">
-          <div class="slider-sub"><span>0.10</span><span>硬上限 0.80 rad/s</span></div>
-        </div>
-        <div class="teleop-metrics">
-          <div><span>当前</span><b id="teleop-current">0.00 / 0.00</b></div>
-          <div><span>目标</span><b id="teleop-target">0.00 / 0.00</b></div>
-          <div><span>底盘</span><b id="teleop-base">—</b></div>
-          <div><span>保存</span><b id="teleop-save-state">—</b></div>
-        </div>
-        <div class="hint">仅连接本组遥控。STOP 只停止键盘遥控，不能取消导航目标。</div>
-      </div>
+    <div class="teleop-metrics">
+      <div><span>当前线速度 / 角速度</span><b id="teleop-current">—</b></div>
+      <div><span>目标线速度 / 角速度</span><b id="teleop-target">—</b></div>
+      <div><span>底盘</span><b id="teleop-base">—</b></div>
+      <div><span>地图保存</span><b id="teleop-save-state">—</b></div>
     </div>
   </section>
 
@@ -103,7 +76,6 @@
       <div class="kv"><span>负载 / 温度</span><strong id="car-load">—</strong></div>
       <div class="kv"><span>磁盘</span><strong id="car-disk">—</strong></div>
       <div class="mini" id="car-procs"></div>
-      <div class="mini"><a id="web-link" href="#" target="_blank" class="link hidden">打开网页遥控</a></div>
     </article>
 
     <article class="card stat-card">

@@ -7,9 +7,15 @@ frames, not independent trials. axis_blocks counts the covariance rejections
 that would have stopped the controller. The truth trajectory continues through
 them to expose errors. No planner, actuation, wheel slip, roll or pitch is
 simulated. Rays use the same 2D map as the estimator, with no motion distortion.
+
+Optional --g6-mask FILE.raw reuses only observed angular availability, cycling
+in acquisition order. All ranges, timestamps and odometry stay synthetic.
+A private AMCL sees even rejected masks for diagnosis. These experimental
+observations must never be sent to the vehicle or used to permit navigation.
 """
 
 import argparse
+from collections import Counter
 from functools import lru_cache
 import json
 import math
@@ -83,13 +89,36 @@ class World:
         return np.where(hits.any(axis=0), d[hits.argmax(axis=0), 0] - 0.005, np.inf)
 
 
+def g6_masks(path):
+    """Decode complete turns. Use UART serialization only for the splitter clock."""
+    import g6_partial as g6
+
+    if path != Path("/g6.raw") or not path.is_file() or path.is_symlink() or BEAMS != g6.BEAMS:
+        raise ValueError("Expected the read-only /g6.raw capture and matching angular grid")
+    raw = bytearray(path.read_bytes())
+    size = len(raw)
+    turns = g6.Turns()
+    masks = []
+    for first, span, values in g6.packets(raw):
+        end = (size - len(raw)) * 10 / g6.BAUD
+        for ranges, _, _, _ in turns.feed(first, span, values, end):
+            masks.append(np.asarray(ranges) > 0)
+    if not masks:
+        raise ValueError("No complete G6 turns in mask capture")
+    return np.stack(masks)
+
+
 class Trial:
-    def __init__(self):
+    def __init__(self, masks=None):
+        self.masks = masks
+        self.mask_count = 0
+        self.reasons = Counter()
         self.world = World()
         self.seconds = 100.0
         self.clock = rospy.Publisher("/clock", Clock, queue_size=1, latch=True)
         self.scans = rospy.Publisher("/scan", LaserScan, queue_size=2)
-        self.usable = rospy.Publisher("/fusion/scan", LaserScan, queue_size=2)
+        topic = "/offline/g6_mask/scan" if masks is not None else "/fusion/scan"
+        self.usable = rospy.Publisher(topic, LaserScan, queue_size=2)
         self.quality = ScanQuality()
         self.odometry = rospy.Publisher("/odometry/filtered", Odometry, queue_size=2)
         self.initial = rospy.Publisher("/initialpose", PoseWithCovarianceStamped, queue_size=1)
@@ -110,7 +139,7 @@ class Trial:
         ]
         self.tick()
         self.mount.sendTransform(tf("base_footprint", "laser_frame", rospy.Time.now(), MOUNT, 0, 0))
-        for name, args in (("map_server", [str(check_map.MAP_DIR / "map.yaml")]), ("amcl", ["scan:=/fusion/scan"])):
+        for name, args in (("map_server", [str(check_map.MAP_DIR / "map.yaml")]), ("amcl", ["scan:=" + topic])):
             subprocess.Popen(
                 ["stdbuf","-oL","-eL","/opt/ros/noetic/lib/" + name + "/" + name, "__name:=" + name, *args],
                 stdout=open("/tmp/" + name + ".log", "w"), stderr=subprocess.STDOUT,
@@ -133,6 +162,9 @@ class Trial:
     def scan(self, truth, odom_x, yaw, speed, *, force=False):
         ranges = self.world.ranges(truth) + self.rng.normal(0, 0.008, BEAMS)
         ranges[self.rng.rand(BEAMS) < 0.03] = np.inf
+        if self.masks is not None:
+            ranges[~self.masks[self.mask_count % len(self.masks)]] = np.inf
+            self.mask_count += 1
         now = self.tick()
         base = tf("odom", "base_footprint", now, odom_x, 0, yaw)
         # Give the TF message filter both brackets of the acquisition stamp.
@@ -156,7 +188,12 @@ class Trial:
         self.r.scan(scan)
         self.scans.publish(scan)
         decision = self.quality.observe(now.to_sec(), scan)
-        if decision.allowed:
+        if self.masks is not None:
+            # Test the missing directions independently of packet timing. Even
+            # with ideal ray timing, production coverage checks still run here.
+            self.reasons[decision.reason or "accepted"] += 1
+            self.usable.publish(scan)
+        elif decision.allowed:
             self.usable.publish(scan)
         elif force or self.r.run.busy:
             raise RuntimeError(f"scan rejected: {decision}")
@@ -235,7 +272,8 @@ class Trial:
         return dict(case=name, first_three=first, seed=fixed, axis_blocks=axis_blocks,
                     motion_frames=steps,
                     moving_p95=np.percentile(moving, 95, axis=0).round(2).tolist(),
-                    stop_final=held[-1], max_amcl_age_s=max(ages), updates=updates,
+                    stop_final=held[-1], held_p95=np.percentile(held, 95, axis=0).round(2).tolist(),
+                    max_amcl_age_s=max(ages), updates=updates,
                     issues=sorted(issues))
 
 
@@ -249,10 +287,13 @@ def error(truth, estimate):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--repeats", type=int, default=1)
+    parser.add_argument("--g6-mask", type=Path,
+                        help="Offline diagnostic only. Replay observed return masks on synthetic ranges.")
     parser.add_argument("--candidate", action="store_true",
                         help="Compare a narrower hit model with more particles, offline only")
     args = parser.parse_args()
     if (os.getenv("ROS_MASTER_URI") != "http://127.0.0.1:11347"
+            or os.getenv("ROS_HOSTNAME") != "127.0.0.1" or set(os.listdir("/sys/class/net")) != {"lo"}
             or not Path("/.dockerenv").exists() or not rospy.get_param("/use_sim_time")):
         raise SystemExit("Use the private offline_amcl.sh container")
     rospy.init_node("offline_amcl", disable_rosout=True)
@@ -261,7 +302,13 @@ def main():
         params.update(laser_sigma_hit=0.065, laser_max_beams=120, min_particles=700)
     print(json.dumps(dict(candidate=args.candidate, metrics=["position_cm", "yaw_deg", "lateral_cm"])))
     rospy.set_param("/amcl", params)
-    trial = Trial()
+    masks = g6_masks(args.g6_mask) if args.g6_mask else None
+    if masks is not None:
+        print(json.dumps(dict(mode="offline_mask_only", mask_turns=len(masks),
+                              mask_coverage=float(masks.mean()), autonomous_allowed=False,
+                              note="独立 AMCL 仅用于离线诊断。真实单圈扫描会被生产门限拦截。",
+                              synthetic_timing=True, sequential_cycling=True), ensure_ascii=False))
+    trial = Trial(masks)
     ramp = course.course("B")[1].target
     cases = [("start", course.START, 0.60, 0.12), ("ramp", ramp, 1.26, 0.14)]
     for bay in ("A", "B"):
@@ -270,6 +317,10 @@ def main():
         for j, case in enumerate(cases):
             row = trial.case(*case, i * len(cases) + j)
             print(json.dumps(dict(trial=i + 1, **row), ensure_ascii=False))
+    if masks is not None:
+        print(json.dumps(dict(masked_frames=trial.mask_count,
+                              scan_gate_with_synthetic_timing=dict(trial.reasons),
+                              autonomous_allowed=False), ensure_ascii=False))
 
 
 if __name__ == "__main__":

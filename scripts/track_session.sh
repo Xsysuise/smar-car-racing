@@ -5,12 +5,10 @@ umask 077
 cd "$(dirname "$0")/.."
 [[ "$(pwd -P)" == "$HOME/xsysuise_racing/repo" ]] || exit 2
 case "$#:${1:-}:${2:-}" in
-    2:--hardware-handover:--preview|2:--hardware-handover:--onboard) ;;
-    *) echo "需要现场交接。底盘会通电。用法 track_session.sh --hardware-handover --preview|--onboard" >&2; exit 2 ;;
+    2:--hardware-handover:--preview|2:--hardware-handover:--trial|2:--hardware-handover:--onboard) ;;
+    *) echo "需要现场交接。底盘会通电。用法 track_session.sh --hardware-handover --preview|--trial|--onboard" >&2; exit 2 ;;
 esac
 mode=$2
-preview_arg=preview:=false
-if [[ "$mode" == --preview ]]; then preview_arg=preview:=true; fi
 set --
 source scripts/team_env.bash
 [[ "$ROS_MASTER_URI" == http://127.0.0.1:11321 && "$ROS_HOSTNAME" == 127.0.0.1 ]]
@@ -24,6 +22,10 @@ if [[ -z "$INVOCATION_ID" || "$SCORPIO_TRACK_SESSION" != local ]]; then
 fi
 exec 8>"$TEAM_ROOT/run/hardware.lock"
 flock -n 8 || exit 1
+session_mode=$mode
+if [[ "$mode" == --trial ]]; then mode=--preview; fi
+preview_arg=preview:=false
+if [[ "$mode" == --preview ]]; then preview_arg=preview:=true; fi
 degraded="$TEAM_ROOT/run/navigation-degraded"
 retry="$TEAM_ROOT/run/retry-navigation"
 rm -f -- "$degraded" "$retry"
@@ -99,18 +101,39 @@ for dev in Path("/dev").glob("video[0-9]*"):
 PY
 # The driver launch owns its local master. Navigation is optional only in
 # isolated preview. Never respawn a driver or retry a failed launch here.
-roslaunch -p 11321 scorpio_web_teleop driver_fusion.launch "$preview_arg" &
-drivers=$!
+drivers=
 nav=
+marker="$TEAM_ROOT/run/segmented-trial"
+owned_marker=
 cleanup() {
     trap - EXIT INT TERM
+    if [[ -n "$owned_marker" ]]; then
+        # Only remove our exact inode, and only while it still contains our ID.
+        if [[ ! -L "$marker" && "$owned_marker" -ef "$marker" ]] &&
+                printf '%s\n' "$INVOCATION_ID" | cmp -s - "$marker"; then
+            rm -f -- "$marker"
+        fi
+        rm -f -- "$owned_marker"
+    fi
     rm -f -- "$degraded" "$retry"
     if [[ -n "$nav" ]]; then kill -TERM "$nav" 2>/dev/null || true; fi
-    kill -TERM "$drivers" 2>/dev/null || true
+    if [[ -n "$drivers" ]]; then kill -TERM "$drivers" 2>/dev/null || true; fi
     wait || true
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM
+if [[ "$session_mode" == --trial ]]; then
+    [[ "$INVOCATION_ID" =~ ^[0-9a-f]{32}$ ]] || exit 2
+    owned_marker=$(mktemp "$TEAM_ROOT/run/.segmented-trial.XXXXXXXX")
+    printf '%s\n' "$INVOCATION_ID" > "$owned_marker"
+    # Publish without overwriting any pre-existing path, including a symlink.
+    ln -T -- "$owned_marker" "$marker" || {
+        echo "试车标记已存在，请先核查归属，未启动硬件" >&2
+        exit 1
+    }
+fi
+roslaunch -p 11321 scorpio_web_teleop driver_fusion.launch "$preview_arg" &
+drivers=$!
 timeout 28s python3 -B - "$mode" <<'PYREADY'
 import sys, time
 import rosgraph

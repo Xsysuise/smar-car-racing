@@ -6,7 +6,7 @@ import threading
 import time
 
 from competition import course
-from competition.mission import LIMIT, TERMINAL, Mission, Reading
+from competition.mission import TERMINAL, Mission, Reading, route
 from competition.move_base import MoveBase
 
 from .quality import axis_issue, corridor_clear
@@ -16,7 +16,7 @@ GRID = "7a9d66baec89a928064c71ec849630146915b070a9d495dfda43e83d91f91144"
 TEB = "/move_base/TebLocalPlannerROS"
 GLOBAL = "/move_base/GlobalPlanner"
 DWELL_LEGS = ("unload", "park")
-EDITABLE = ("NAVIGATING", "VERIFY", "RETRY", "SCAN_HOLD")
+EDITABLE = ("NAVIGATING", "VERIFY", "RETRY", "SCAN_HOLD", "AWAITING")
 
 
 def dwell_settings(legs):
@@ -60,7 +60,7 @@ def scan_lapse(frame):
 
 def blockers(frame, starting=True, *, holding=False):
     errors = []
-    if not course.CALIBRATED or not frame.get("calibrated"):
+    if frame.get("trial") is not True and (not course.CALIBRATED or not frame.get("calibrated")):
         errors.append("赛道标定待实车复核")
     if not frame.get("planner"):
         errors.append("move_base 未连接")
@@ -162,8 +162,9 @@ class Planner:
 class Warmup:
     """Open action and configuration clients off the control thread, once per launch."""
 
-    def __init__(self, factory, bay, deadline):
+    def __init__(self, factory, bay, deadline, *, trial=False):
         self.bay, self.deadline = bay, deadline
+        self.trial = trial
         self.result = Future()
 
         def connect():
@@ -194,6 +195,7 @@ class Run:
         self.key = None
         self.background = False
         self.resident = False
+        self.continuation = None
         self.pending = None
         self.revoked = False
         self.emergency = None
@@ -243,6 +245,19 @@ class Run:
         self.status = dict(self.status, bay=pending.bay, state="ABORTED", detail=reason)
         pending.discard()
 
+    def continue_trial(self, run_id, index):
+        """Authorize one next-leg check. Only the next fresh vehicle tick can dispatch."""
+        with self.lock:
+            m, now = self.mission, time.monotonic()
+            if (not self.resident or not m or not m.trial or m.state != "AWAITING"
+                    or m.active or self.revoked or self.unconfirmed or self.continuation
+                    or not isinstance(run_id, str) or not run_id or run_id != self.key
+                    or type(index) is not int or index != m.index or index + 1 >= len(m.legs)
+                    or not self.authorized(run_id) or now >= self.deadline):
+                return "拒绝继续，任务编号、已完成路段或停车授权已变化"
+            self.continuation = (run_id, index, now)
+            return "已接受本段确认，等待车端复核停稳与下一段安全条件"
+
     def change_dwell(self, run_id, change):
         """Only change a future dwell in this resident run. Keep all deadlines."""
         with self.lock:
@@ -251,7 +266,7 @@ class Run:
                 return "拒绝调整停车时长，任务编号不匹配"
             if (not self.resident or not m or self.revoked or m.state not in EDITABLE
                     or not self.authorized(run_id) or self.unconfirmed
-                    or now >= min(self.deadline, m.deadline, m.started + LIMIT)):
+                    or self.continuation or now >= min(self.deadline, m.deadline, m.started + m.paused + m.limit)):
                 return "拒绝调整停车时长，任务未在运行或已撤权"
             if not isinstance(change, dict) or set(change) != {"leg", "seconds"}:
                 return "拒绝调整停车时长，参数无效"
@@ -275,7 +290,7 @@ class Run:
                 return False, "拒绝换库，任务编号不匹配"
             if bay not in ("A", "B"):
                 return False, "拒绝换库，库位无效"
-            if (not self.busy or self.unconfirmed or self.revoked
+            if (not self.busy or self.unconfirmed or self.revoked or self.continuation
                     or time.monotonic() >= self.deadline or not self.authorized(run_id)):
                 return False, "拒绝换库，任务未在运行或已撤权"
             if self.status.get("bay") == bay:
@@ -291,7 +306,7 @@ class Run:
                 dwell = dwell_settings(m.legs)
                 future = tuple(
                     replace(leg, dwell=dwell[leg.key]) if leg.key in dwell else leg
-                    for leg in course.course(bay)
+                    for leg in route(bay, trial=m.trial)
                 )
                 keep = m.index + 1
                 if m.legs[:keep] != future[:keep]:
@@ -356,29 +371,37 @@ class Run:
             )
             if new:
                 self.key = key
+                self.continuation = None
                 self.emergency = None
                 self.revoked = False
+                trial = request.get("trial") is True
                 self.status = dict(
                     id=key, bay=request.get("bay"), dwell=dict.fromkeys(DWELL_LEGS, 2),
                     state="FAILED", detail="车端预检未通过",
                 )
                 if (
                     not allowed or blockers(frame) or request.get("launch") is not True
+                    or type(request.get("trial", False)) is not bool
+                    or trial != (frame.get("trial") is True) or (trial and not self.resident)
                     or request.get("bay") not in ("A", "B")
                     or not 0 <= now - received < 0.28 or not self.authorized(key)
                 ):
                     return self.status
                 self.deadline = received + 0.45
+                if trial:
+                    self.status["trial"] = True
                 if self.background:
-                    self.pending = Warmup(self.factory, request["bay"], now + 2.0)
+                    self.pending = Warmup(self.factory, request["bay"], now + 2.0, trial=trial)
                     self.status = dict(self.status, state="STARTING", detail="连接规划器并复核起点")
                     return self.status
             if self.pending:
                 p = self.pending
+                trial = p.trial
                 if (
                     key != self.key or not allowed or self.revoked
                     or now >= min(p.deadline, self.deadline)
                     or request.get("bay") != p.bay or blockers(frame)
+                    or trial != (frame.get("trial") is True) or request.get("trial", trial) is not trial
                     or not self.authorized(self.key)
                 ):
                     self.abort_warmup("启动授权过期或车辆状态改变")
@@ -394,7 +417,8 @@ class Run:
                 try:
                     self.planner = pending.result.result() if pending else self.factory()
                     self.planner.nav.permitted = self.permitted
-                    self.mission = Mission(request["bay"], self.planner.nav)
+                    self.planner.nav.trial = trial
+                    self.mission = Mission(request["bay"], self.planner.nav, trial=trial)
                     self.pending = None
                 except Exception as exc:
                     self.pending = None
@@ -419,9 +443,21 @@ class Run:
                 self.revoked = True
             if key == self.key and not self.revoked:
                 self.deadline = received + 0.45
-            allowed = allowed and not self.revoked and self.authorized(self.key)
+            allowed = (allowed and not self.revoked and self.authorized(self.key)
+                       and (frame.get("trial") is True) == m.trial
+                       and (not m.trial or self.resident)
+                       and (request or {}).get("trial", m.trial) is m.trial)
+            confirmed, self.continuation = self.continuation, None
+            advance = bool(confirmed and m.trial and m.state == "AWAITING"
+                           and confirmed[:2] == (key, m.index) and 0 <= now - confirmed[2] < .28)
             lapse = self.resident and not new and scan_lapse(frame)
             issue = frame.get("localization_issue") or segment_issue(frame, m.leg)
+            if advance and not issue:
+                next_leg = m.legs[m.index + 1]
+                issue = segment_issue(frame, next_leg)
+                clearance = "rear_clear" if next_leg.speed < 0 else "front_clear"
+                if not issue and frame.get(clearance) is not True:
+                    issue = "下一段净空未确认"
             if not issue and not lapse:
                 issue = ("激光断流超时" if frame.get("scan_age", 99) >= 3.0
                          else frame.get("scan_issue"))
@@ -460,7 +496,7 @@ class Run:
             if new:
                 m.start(now, r)
             else:
-                m.tick(now, r, abort=key != self.key or not allowed)
+                m.tick(now, r, abort=key != self.key or not allowed, continue_trial=advance)
             self.status = dict(
                 id=self.key,
                 bay=m.bay,
@@ -470,6 +506,10 @@ class Run:
                 detail=m.events[-1]["message"],
                 elapsed=round(m.elapsed, 1),
             )
+            if m.trial:
+                self.status["trial"] = True
+                if m.state == "AWAITING":
+                    self.status["next_name"] = m.legs[m.index + 1].name
             if m.state in TERMINAL:
                 try:
                     self.planner.close()

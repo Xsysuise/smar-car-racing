@@ -1,16 +1,29 @@
 """Single-owner competition state machine. All times are monotonic seconds."""
 
-from dataclasses import dataclass
-from math import cos, isfinite, sin
+from dataclasses import dataclass, replace
+from math import ceil, cos, isfinite, sin
 from typing import Optional, Protocol
 
 from .course import START, Pose, course
 
 LIMIT = 300
+TRIAL_LIMIT = 600  # The low-speed route needs about 385 s before operator pauses.
 TERMINAL = {"FINISHED", "FAILED", "ABORTED", "UNCONFIRMED"}
 SCAN_HOLD_SECONDS = 3.0
 SCAN_RETRY_LEGS = {"load", "unload", "outer", "island", "inner", "gate", "home"}
 STALE_SCAN = "激光数据过期"
+
+
+def route(bay, *, trial=False):
+    """Apply the same trial limits at launch and after a bay change."""
+    legs = course(bay)
+    if not trial:
+        return legs
+    limited = []
+    for leg in legs:
+        speed = max(-0.05, min(0.08, leg.speed))
+        limited.append(replace(leg, speed=speed, timeout=ceil(leg.timeout * abs(leg.speed / speed))))
+    return tuple(limited)
 
 
 class Navigation(Protocol):
@@ -71,9 +84,12 @@ class Reading:
 
 
 class Mission:
-    def __init__(self, bay, navigator: Navigation):
+    def __init__(self, bay, navigator: Navigation, *, trial=False):
         self.bay, self.nav = bay, navigator
-        self.legs = course(bay)
+        self.trial = trial is True
+        self.legs = route(bay, trial=self.trial)
+        self.limit = TRIAL_LIMIT if self.trial else LIMIT
+        self.paused = 0.0
         self.index = 0
         self.state = "IDLE"
         self.events = []
@@ -91,7 +107,7 @@ class Mission:
 
     @property
     def elapsed(self):
-        return self.last - self.started
+        return self.last - self.started - self.paused
 
     def transition(self, state, message):
         self.state, self.since = state, None
@@ -238,12 +254,16 @@ class Mission:
             return self.fail(why + "，无可用重试")
         self.transition("RETRY", why + "，停车后重新规划")
 
-    def tick(self, now, r, abort=False):
+    def tick(self, now, r, abort=False, *, continue_trial=False):
         if self.state == "IDLE" or self.state in TERMINAL:
             return
         if not isfinite(now) or now < self.last:
             return self.fail("时钟异常")
         dt, self.last = now - self.last, now
+        waiting = self.trial and self.state == "AWAITING"
+        if waiting:
+            self.paused += dt
+            self.deadline += dt
         if dt > 0.30:
             self.since = None
         if self.state == "STOPPING":
@@ -264,8 +284,8 @@ class Mission:
             return
         if abort:
             return self.fail("人工终止", abort=True)
-        if self.elapsed >= LIMIT:
-            return self.fail("比赛达到 300 秒")
+        if self.elapsed >= self.limit:
+            return self.fail("分段测试达到 600 秒" if self.trial else "比赛达到 300 秒")
         if now >= self.deadline:
             return self.fail("分段超时")
         if dt > 0.75:
@@ -296,6 +316,14 @@ class Mission:
             return self.fail("前进段出现反向运动")
         if r.blocked:
             return self.fail("通道被占用")
+        if waiting:
+            if issue or not r.stopped() or not self.arrived(leg, r):
+                return self.fail(issue or "等待确认期间车辆移动或偏离停车点")
+            if continue_trial is True:
+                self.index += 1
+                self.attempt = 0
+                self.dispatch(r)
+            return
         if self.state == "SCAN_HOLD" or issue == STALE_SCAN:
             return self.scan_hold(r)
         if self.state == "RETRY":
@@ -328,6 +356,9 @@ class Mission:
         self.transition("REACHED", leg.name + "完成")
         if self.index == len(self.legs) - 1:
             self.transition("FINISHED", "返程停稳，整圈完成")
+            return
+        if self.trial:
+            self.transition("AWAITING", leg.name + "已停稳，等待确认下一段")
             return
         self.index += 1
         self.attempt = 0

@@ -21,6 +21,7 @@ from .quality import corridor_clear, map_issue, planar_covariance
 from .runtime import VehicleLoop
 from .signals import orientation
 from .storage import PROFILES
+from .trial import TrialScans, trial_graph, fusion_ok, epoch
 
 # Ackermann vehicle: change steering only in combination with forward/reverse.
 KEYS = {
@@ -97,6 +98,8 @@ class Reader:
         self.last_scan = self.odom = self.amcl = self.grid = None
         self.stamps = deque(maxlen=200)
         self.require_fusion = False
+        self.trial = False
+        self.turns = TrialScans()
         self.fusion = None
         self.shared = None
         self.last_web = self.last_status = -math.inf
@@ -131,7 +134,7 @@ class Reader:
             else 0
             for d in msg.ranges
         ]
-        self.last_scan = (
+        record = (
             msg.header,
             now,
             dict(
@@ -142,6 +145,15 @@ class Reader:
                 issue=g6_issue(msg.scan_time, msg.time_increment, len(mm)),
             ),
         )
+
+        if self.trial:
+            if (msg.header.frame_id.strip("/") == "laser_frame"
+                    and (getattr(msg, "_connection_header", None) or {}).get("callerid") == "/ydlidar_lidar_publisher"
+                    and .07 <= msg.scan_time <= .18):
+                self.turns.push(msg.header.stamp.to_sec(), record[2], self.odom)
+            else:
+                self.turns.turns.clear()
+        self.last_scan = record
 
     def fusion_status(self, msg):
         try:
@@ -318,6 +330,8 @@ class Reader:
         )
         if self.require_fusion:
             self.check_fusion(frame, now, wall)
+            if self.trial:
+                self.turns.qualify(frame, wall, self.run.busy)
         guard = getattr(self, "localization_guard", None)
         if guard and self.run.busy:
             guard(frame)
@@ -377,6 +391,7 @@ class Topology:
     web: bool = False
     via_conflict: bool = False
     problem: str = ""
+    trial: bool = False
 
 
 def topology(ros, shared, local_publisher=False):
@@ -444,6 +459,7 @@ def topology(ros, shared, local_publisher=False):
         global_planner=global_planner,
         preview=preview,
         exclusive=chain and planner and gated and not problem,
+        trial=gated and trial_graph(ros, pubs, subs),
         web=web,
         via_conflict=bool(set(pubs.get(TEB + "/via_points", ())) - {ros.get_name()}),
         problem=problem,
@@ -486,8 +502,9 @@ class Controller:
         run = reader.run
         m = run.mission
         goal = getattr(reader, "active_goal", None)
+        trial = getattr(m, "trial", False) is True
         if (
-            not course.CALIBRATED or not m or m.state != "NAVIGATING"
+            not (course.CALIBRATED or trial) or not m or m.state != "NAVIGATING"
             or not goal or run.revoked or now >= run.deadline
             or not run.authorized(run.key) or not run.owns(goal)
             or now < reader.conflict_until or now - reader.last_status > 0.5
@@ -496,6 +513,8 @@ class Controller:
         ):
             return None
         sampled, frame = self.assessment
+        if trial != (frame.get("trial") is True):
+            return None
         lag = now - sampled
         # A fusion callback may have revoked the scan since the 10 Hz sample.
         # Recheck its receipt and source timestamps on every write/watchdog,
@@ -503,7 +522,12 @@ class Controller:
         if getattr(reader, "require_fusion", False):
             latest = {"scan_issue": ""}
             reader.check_fusion(latest, now, reader.ros.get_time())
-            if latest["scan_issue"] or latest.get("localization_issue"):
+            if trial:
+                fusion = latest.get("fusion")
+                if (not fusion_ok(fusion) or reader.turns.confirmed != epoch(fusion)
+                        or frame.get("scan_age", 99) + lag > .46):
+                    return None
+            elif latest["scan_issue"] or latest.get("localization_issue"):
                 return None
         if (
             not 0 <= lag <= 0.22 or blockers(frame, False)
@@ -533,7 +557,7 @@ class Controller:
         state = self.reader.run.mission.state
         return bool(
             ready(frame) and not blockers(frame, state == "CHECK")
-            and (state != "SCAN_HOLD" or (frame["odom_age"] <= 0.25 and stopped(frame)))
+            and (state not in ("SCAN_HOLD", "AWAITING") or (frame["odom_age"] <= 0.25 and stopped(frame)))
             and frame.get("pose_age", 99) <= 0.5
             and not segment_issue(frame, leg)
         )
@@ -557,6 +581,8 @@ class Controller:
         if self.enabled and (refresh or time.monotonic() >= self.refresh):
             local = self.publisher is not None or bool(self.gate and self.gate.publisher)
             self.graph = topology(r.ros, bool(self.shared), local)
+            if getattr(r, "require_fusion", False) is True:
+                r.trial = self.autonomous and self.graph.trial is True
             self.refresh = time.monotonic() + 0.5
         g = self.graph
         problem = g.problem

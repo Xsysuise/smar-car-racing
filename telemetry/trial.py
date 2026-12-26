@@ -1,0 +1,114 @@
+"""Supervised, low-speed segmented run. No publishers, commands or scan interpolation."""
+
+from collections import deque
+import math
+
+from .gate import PLANNER_INPUT
+from .matching import partial_g6
+
+FLAG = "/move_base/xsysuise_segmented_trial"
+PARTIAL = "/ydlidar_lidar_publisher/partial_scan"
+PARTIAL_REASON = "G6 单圈降级观测，禁止参与融合"
+LOSSES = ("primary_gap", "primary_timeout", "bad_primary", "queue_age", "lost_interval", "invalid_sample")
+
+
+def trial_graph(ros, pub, sub):
+    """Only an isolated raw-scan AMCL with a single armed-by-request velocity gate."""
+    return (
+        pub.get(PLANNER_INPUT) == ["/move_base"] and sub.get(PLANNER_INPUT) == [ros.get_name()]
+        and not pub.get("/xsysuise_racing/preview/cmd_vel")
+        and not sub.get("/xsysuise_racing/preview/cmd_vel")
+        and pub.get("/map") == ["/map_server"] and pub.get("/amcl_pose") == ["/amcl"]
+        and pub.get("/scan") == ["/ydlidar_lidar_publisher"]
+        and pub.get("/odometry/filtered") == ["/race_fusion"]
+        and pub.get("/fusion/status") == ["/race_fusion"]
+        and "/amcl" in sub.get("/scan", ()) and "/amcl" not in sub.get("/fusion/scan", ())
+        and not set(pub.get("/initialpose", ())) - {ros.get_name()}
+        and ros.get_param(FLAG, False) is True and ros.get_param(PARTIAL, False) is True
+    )
+
+
+def epoch(fusion):
+    counts = fusion.get("counts", {})
+    return tuple(counts.get(key, 0) for key in LOSSES)
+
+
+def fusion_ok(fusion):
+    return bool(fusion and fusion.get("ready") is True
+                and type(fusion.get("continuity")) is bool
+                and fusion.get("scan_issue") == PARTIAL_REASON
+                and all(type(fusion.get("counts", {}).get(k)) is int
+                        and fusion["counts"][k] > 0 for k in ("imu", "encoder", "wheel")))
+
+
+class TrialScans:
+    """Observe each real ray. Reproject a short history into the current base frame."""
+
+    def __init__(self):
+        self.turns = deque(maxlen=4)
+        self.confirmed = None
+
+    def push(self, stamp, scan, odom):
+        if not partial_g6(scan) or not odom or not odom[2] or abs(stamp - odom[0].stamp.to_sec()) > .22:
+            self.turns.clear()
+            return
+        if self.turns and not 0 < stamp - self.turns[-1][0] <= .24:
+            self.turns.clear()
+        rays = []
+        for i, mm in enumerate(scan["mm"]):
+            if mm:
+                a = scan["angle"] + i * scan["step"]
+                rays.append((mm * .001 * math.cos(a), mm * .001 * math.sin(a)))
+        self.turns.append((stamp, scan["seq"], odom[2], rays))
+
+    def qualify(self, f, wall, busy):
+        f["trial"] = True
+        raw = f.get("scan")
+        f["raw_scan_issue"] = f.get("scan_issue")
+        f["front_clear"] = f["rear_clear"] = False
+        fusion = f.get("fusion")
+        if not fusion_ok(fusion) or not f.get("odom") or not 0 <= f["odom_age"] <= .25:
+            f["scan_issue"] = "分段试车等待新鲜的编码器、IMU 与 G6 单圈回执"
+            return
+        if busy and self.confirmed != epoch(fusion):
+            f["localization_issue"] = "本轮定位后里程计发生中断，须停稳后重新定位"
+            return
+        # Past faults remain recorded. Only an explicit new fix can bind this
+        # epoch to a run. Recheck the bound epoch at every velocity write.
+        f["localization_issue"] = f["amcl_issue"]
+        turns = [turn for turn in tuple(self.turns) if 0 <= wall - turn[0] <= .52]
+        if (not partial_g6(raw) or not raw.get("mount") or not 0 <= f["scan_age"] <= .38
+                or len(turns) < 2 or turns[-1][1] != raw["seq"] or len(turns[-1][3]) < 300):
+            f["scan_issue"] = "分段试车等待连续有效单圈扫描"
+            return
+        f["scan_issue"] = ""
+        f["front_clear"], f["rear_clear"] = corridors(turns, raw["mount"], f["odom"])
+
+
+def corridors(turns, mount, pose):
+    # Survey a longer section of lane than the original 36 cm bumper slice.
+    # Require all eight 4 cm bins ahead, and veto every near obstacle, even
+    # if it appeared in only one frame. Never synthesize a missing range.
+    mx, my, mt = mount
+    x, y, heading = pose
+    ca, sa = math.cos(heading), math.sin(heading)
+    seen = [0, 0]
+    blocked = [False, False]
+    for _, _, (ox, oy, theta), rays in turns:
+        dh = theta - heading
+        c, s = math.cos(dh), math.sin(dh)
+        sx = ca * (ox-x) + sa * (oy-y) + mx*c - my*s
+        sy = ca * (oy-y) - sa * (ox-x) + mx*s + my*c
+        c, s = math.cos(dh+mt), math.sin(dh+mt)
+        for px, py in rays:
+            dx, dy = c*px - s*py, s*px + c*py
+            end, side = sx + dx, sy + dy
+            back = end < 0
+            if abs(end) < .46 and abs(side) < .18:
+                blocked[back] = True
+            if abs(end) < .60 or abs(dx) < .01:
+                continue
+            lat = sy + ((-.60 if back else .60) - sx) * dy / dx
+            if -.16 <= lat < .16:
+                seen[back] |= 1 << min(7, int((lat + .16) / .04))
+    return tuple(bits == 255 and not obstacle for bits, obstacle in zip(seen, blocked))

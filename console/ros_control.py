@@ -96,8 +96,8 @@ def _mode(unit):
     except (OSError, ValueError, KeyError):
         return "unknown"
     if (cmd[:-1] == ["/bin/bash", str(REPO / "scripts/track_session.sh"), "--hardware-handover"]
-            and cmd[-1] in ("--preview", "--onboard")):
-        return cmd[-1][2:]
+            and cmd[-1] in ("--preview", "--onboard", "--trial")):
+        return "preview" if cmd[-1] == "--trial" else cmd[-1][2:]
     return "unknown"
 
 
@@ -181,7 +181,8 @@ def _graph(report, frame, mode):
     if pubs.get("/cmd_vel"):
         wrong.append("/cmd_vel")
     preview = "/xsysuise_racing/preview/cmd_vel"
-    if subs.get(preview) or (mode == "preview" and pubs.get("/xsysuise_racing/planner/cmd_vel")):
+    trial = mode == "preview" and frame.get("trial") is True and frame.get("exclusive") is True
+    if subs.get(preview) or (mode == "preview" and not trial and pubs.get("/xsysuise_racing/planner/cmd_vel")):
         wrong.append("规划速度通道")
     chain = (pubs.get("/ackermann_cmd") == [CONVERTER] and DRIVER in subs.get("/ackermann_cmd", ())
              and CONVERTER in subs.get("/cmd_vel", ()))
@@ -190,12 +191,14 @@ def _graph(report, frame, mode):
     fusion = frame.get("fusion") or {}
     fresh = fusion.get("ready") is True and 0 <= frame.get("odom_age", 99) <= .4
     if mode == "preview" and fresh and fusion.get("continuity") is False:
-        report("轮速 / IMU / EKF", "warn", "融合已恢复，曾有中断。可停稳后预览定位，禁止发车")
+        report("轮速 / IMU / EKF", "warn", "融合已恢复，需按本轮停稳定位结果判定" if trial else "融合已恢复，曾有中断。可停稳后预览定位，禁止发车")
     else:
         continuous = fresh and fusion.get("continuity") is True
         report("轮速 / IMU / EKF", "ok" if continuous else "error",
                "融合里程计连续" if continuous else "等待新鲜、连续的融合里程计")
     issue = frame.get("scan_issue") or fusion.get("scan_issue")
+    if trial and not frame.get("scan_issue"):
+        issue = "单圈有缺口，分段试车检查运动方向净空"
     hz = frame.get("hz") or 0
     scan = frame.get("scan") and frame.get("scan_age", 99) <= .75
     report("G6 / RF2O", "ok" if scan and not issue and pubs.get("/odom_rf2o") else "warn",
@@ -204,7 +207,7 @@ def _graph(report, frame, mode):
     report("D435 相机", "ok" if camera else "warn", "彩色图像已注册" if camera else "未检测到彩色图像话题")
     nav = bool(frame.get("planner") and frame.get("teb") and frame.get("global_planner")
                and pubs.get("/map") and pubs.get("/amcl_pose")
-               and (frame.get("preview") if mode == "preview" else frame.get("exclusive")))
+               and (trial or (frame.get("preview") if mode == "preview" else frame.get("exclusive"))))
     report("地图 / AMCL / move_base", "ok" if nav else "warn",
            "规划器已加载，定位另行确认" if nav else "导航未就绪，禁止自动驾驶")
     return not wrong and chain, nav
@@ -238,7 +241,7 @@ def _inspect():
     report("车端常驻服务", "ok" if guarded else "error",
            "已连接" if guarded else "请更新或恢复车端常驻服务" if deployed else "未部署本组用户服务")
     report("ROS 11321", "error" if mode == "unknown" else "ok",
-           {"idle":"硬件未启动", "preview":"本组隔离预览", "onboard":"本组自主会话",
+           {"idle":"硬件未启动", "preview":"本组分段试车" if frame.get("trial") else "本组隔离预览", "onboard":"本组自主会话",
             "unknown":"会话归属不明或正在切换，禁止启停"}[mode])
     report("端口和控制权", "error" if foreign else "ok",
            "请先交接端口 " + "、".join(foreign) if foreign else "未发现其他会话占用")

@@ -1,5 +1,10 @@
 """Cross-check the team navigation profile against the mission without ROS."""
 
+import ast
+import os
+import stat
+import subprocess
+from tempfile import TemporaryDirectory
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -38,11 +43,79 @@ class RaceStack(unittest.TestCase):
         self.assertEqual(rules["/scan"].get("unless"), "$(arg enable_drive)")
         self.assertEqual(rules["/fusion/scan"].get("if"), "$(arg enable_drive)")
         planner = group.find("node[@name='move_base']")
-        route = planner.find("remap[@from='/cmd_vel']")
-        self.assertEqual(route.get("unless"), "$(arg enable_drive)")
-        self.assertEqual(route.get("to"), "/xsysuise_racing/preview/cmd_vel")
+        self.assertEqual(launch.find("arg[@name='trial']").get("default"), "false")
+        self.assertEqual(launch.find("arg[@name='segmented']").get("value"),
+                         "$(eval not arg('enable_drive') and arg('trial'))")
+        self.assertEqual(launch.find("arg[@name='use_arbiter']").get("value"),
+                         "$(eval arg('enable_drive') or arg('segmented'))")
+        trial = planner.find("param[@name='xsysuise_segmented_trial']")
+        self.assertEqual((trial.get("type"), trial.get("value")), ("bool", "$(arg segmented)"))
+        routes = {r.get("to"): r for r in planner.findall("remap[@from='/cmd_vel']")}
+        self.assertEqual(set(routes), {"/xsysuise_racing/preview/cmd_vel", "/xsysuise_racing/planner/cmd_vel"})
+        self.assertEqual(routes["/xsysuise_racing/preview/cmd_vel"].get("unless"), "$(arg use_arbiter)")
+        self.assertEqual(routes["/xsysuise_racing/planner/cmd_vel"].get("if"), "$(arg use_arbiter)")
         self.assertIsNotNone(planner.find("remap[@from='/move_base_simple/goal']"))
         self.assertIsNotNone(planner.find("rosparam[@ns='TebLocalPlannerROS']"))
+
+    def test_trial_marker_must_match_current_hardware_session_and_lidar(self):
+        script = (PACKAGE.parents[1] / "scripts/race_stack.sh").read_text()
+        code = script.split('timeout 12s python3 -B - "$mode" <<\'PY\'\n')[1].split("\nPY\n")[0]
+        tree = ast.parse(code)
+        tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "verify_trial"]
+        env = dict(os=os, stat=stat)
+        exec(compile(tree, "race_stack.sh", "exec"), env)
+        check = env["verify_trial"]
+        invocation = "12ab" * 8
+        with TemporaryDirectory() as root:
+            marker = Path(root) / "segmented-trial"
+            with self.assertRaises(SystemExit):
+                check(marker, invocation, True)
+            for value in (invocation, invocation + "\n"):
+                marker.write_text(value)
+                check(marker, invocation, True)
+            for bad in (False, 1, "true", None):
+                with self.assertRaises(SystemExit):
+                    check(marker, invocation, bad)
+            for bad in ("", "3" * 32, invocation + "\n\n", invocation + "\n" + invocation):
+                marker.write_text(bad)
+                with self.assertRaises(SystemExit):
+                    check(marker, invocation, True)
+            marker.write_text(invocation)
+            link = Path(root) / "symlink"
+            link.symlink_to(marker)
+            with self.assertRaises(SystemExit):
+                check(link, invocation, True)
+
+    def test_new_trial_marker_lifetime_without_hardware(self):
+        scripts = PACKAGE.parents[1] / "scripts"
+        track = (scripts / "track_session.sh").read_text()
+        race = (scripts / "race_stack.sh").read_text()
+        # Run only marker setup and teardown in a temporary directory, without
+        # evaluating the system manager, hardware preflight or launch commands.
+        snippet = ("set -eo pipefail\nmode=$1\n"
+                   + track[track.index("session_mode=$mode"):track.index("python3 -B - ")]
+                   + track[track.index("\ndrivers=\n"):track.index("roslaunch -p 11321")]
+                   + race[race.index("trial=false"):race.index("SCORPIO_TRIAL_REQUEST=")]
+                   + 'echo "$mode $preview_arg $trial"\n'
+                   + 'if [[ "$2" == replace ]]; then rm "$marker"; echo replacement > "$marker"; fi\n')
+        with TemporaryDirectory() as root:
+            marker = Path(root) / "run/segmented-trial"
+            marker.parent.mkdir()
+            def simulate(mode, action=""):
+                return subprocess.run(["/bin/bash", "-c", snippet, "test", mode, action],
+                                      capture_output=True, text=True, timeout=3,
+                                      env=dict(PATH="/usr/bin:/bin", TEAM_ROOT=root, INVOCATION_ID="ba" * 16))
+            for _ in range(2):
+                self.assertEqual(simulate("--trial").stdout.strip(), "--preview preview:=true true")
+                self.assertFalse(marker.exists())
+            marker.write_text("7" * 32)
+            self.assertEqual(simulate("--preview").stdout.strip(), "--preview preview:=true false")
+            self.assertNotEqual(simulate("--trial").returncode, 0)
+            self.assertEqual(marker.read_text(), "7" * 32)
+            marker.unlink()
+            self.assertEqual(simulate("--trial", "replace").returncode, 0)
+            self.assertEqual(marker.read_text().strip(), "replacement")
+            self.assertFalse(list(marker.parent.glob(".segmented-trial.*")))
 
     def test_segment_switch_and_restore_both_planners(self):
         p = Planner.__new__(Planner)

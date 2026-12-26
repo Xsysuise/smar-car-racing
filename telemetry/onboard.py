@@ -57,6 +57,10 @@ def operation(cmd):
                 return "relocate"
         if fields == {"change_bay", "run_id"} and cmd["change_bay"] in ("A", "B"):
             return "change_bay"
+        if (fields == {"trial_continue", "run_id"} and type(cmd["trial_continue"]) is int
+                and cmd["trial_continue"] >= 0 and isinstance(cmd["run_id"], str)
+                and cmd["run_id"].isascii() and cmd["run_id"].isalnum() and len(cmd["run_id"]) <= 64):
+            return "trial_continue"
         if fields == {"change_dwell", "run_id"}:
             d = cmd["change_dwell"]
             if (isinstance(d, dict) and set(d) == {"leg", "seconds"}
@@ -65,7 +69,9 @@ def operation(cmd):
                 return "change_dwell"
         if fields == {"mission"} and isinstance(cmd["mission"], dict):
             m = cmd["mission"]
-            if (set(m) == {"id", "launch", "bay"} and m["launch"] is True
+            if ((set(m) == {"id", "launch", "bay"} or
+                 (set(m) == {"id", "launch", "bay", "trial"} and m["trial"] is True))
+                    and m["launch"] is True
                     and m["bay"] in ("A", "B") and isinstance(m["id"], str)
                     and m["id"].isascii() and m["id"].isalnum() and len(m["id"]) <= 64):
                 return "launch"
@@ -104,6 +110,7 @@ class Station:
         self.loop, self.location = runtime, location
         self.lock = threading.Lock()
         self.manual_owner = self.last = None
+        self.trial_owner = None
         self.until = 0.0
         self.mark = directory / "active-run"
         self.recorded = self.mark.exists()
@@ -122,6 +129,9 @@ class Station:
         self.recorded = True
 
     def reconcile(self):
+        if self.trial_owner is not None and not self.loop.run.busy:
+            self.trial_owner = None
+            self.loop.trial_until = None
         # Never clear an interrupted run just because its client vanished.
         if (self.recorded and not self.loop.closed.is_set()
                 and not self.loop.run.busy and not self.loop.run.unconfirmed):
@@ -130,6 +140,9 @@ class Station:
 
     def disconnect(self, session):
         with self.lock:
+            if self.trial_owner is session:
+                self.loop.interrupt()
+                self.trial_owner = None
             if self.manual_owner is session:
                 self.manual_owner = None
                 self.loop.interrupt()
@@ -174,6 +187,13 @@ class Station:
             run = self.loop.run
             now = time.monotonic()
             self.reconcile()
+            if self.trial_owner is session and self.loop.trial_until is not None:
+                if now >= self.loop.trial_until:
+                    self.loop.interrupt()
+                elif 0 <= now - received < .28:
+                    self.loop.trial_until = received + .8
+            if op == "trial_continue" and self.trial_owner is not session:
+                return self.frame(self.loop.exchange(IDLE), "拒绝继续，请使用本轮发车连接")
             if now >= self.until:
                 self.manual_owner = None
             if op == "interrupt":
@@ -213,11 +233,16 @@ class Station:
                 return self.frame(f, self.location.begin(purpose))
             if op == "launch":
                 f = self.frame(self.loop.exchange(IDLE, received))
-                if run.busy or run.unconfirmed or self.recorded or f["preflight"]:
+                trial = cmd["mission"].get("trial") is True
+                if (run.busy or run.unconfirmed or self.recorded or f["preflight"]
+                        or trial != (f.get("trial") is True)):
                     return dict(f, intervention="拒绝发车，请检查车端预检与停车状态")
                 # Each matching attempt can authorize at most one mission. No relaunch on reconnect.
                 self.location.consume()
                 self.remember(cmd["mission"]["id"])
+                if trial:
+                    self.trial_owner = session
+                    self.loop.trial_until = received + .8
             f = self.loop.exchange(cmd, received)
             self.reconcile()
             return self.frame(f)

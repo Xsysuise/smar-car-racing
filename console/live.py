@@ -155,8 +155,20 @@ class Live:
         self.watched = now
         self.revision += 1
 
+    def trial_watchdog(self, now):
+        # Only trial launches have an owner on the resident path. SSH/RViz
+        # can stay alive after a browser vanishes and must not renew this lease.
+        if (self.onboard and self.task.key and self.task.owner
+                and now - self.task.heartbeat >= 1.0):
+            sent = self.task.sent
+            self.task.stop()
+            self.pending = None
+            if sent:
+                self.queue(now, interrupt=True)
+
     def outgoing(self, now):
         """Only the SSH writer may consume a one-shot command."""
+        self.trial_watchdog(now)
         if self.onboard and self.pending:
             cmd, self.pending = self.pending, None
             if not cmd.get("interrupt") and (
@@ -175,6 +187,7 @@ class Live:
         return cmd
 
     def control(self, now):
+        self.trial_watchdog(now)
         if self.onboard and (self.task.key or self.pending or self.awaiting):
             return dict(manual=False, key="")
         if self.task.key:
@@ -230,6 +243,15 @@ class Live:
         self.until = now + 15
         return {"token": self.token, "frame": self.count}
 
+    @staticmethod
+    def trial_waiting(frame, key, index):
+        mission = frame.get("mission") or {}
+        return (frame.get("trial") is True and mission.get("trial") is True
+                and mission.get("id") == key and mission.get("state") == "AWAITING"
+                and type(index) is int and index >= 0 and type(mission.get("index")) is int
+                and mission["index"] == index and bool(mission.get("next_name"))
+                and stopped(frame) and 0 <= frame.get("odom_age", 99) <= 0.25)
+
     def intervene(self, p, now):
         action = p["action"]
         if not self.manual or not self.vehicle_online(now):
@@ -252,6 +274,13 @@ class Live:
             self.task.status = dict(state="LOCALIZING", detail="等待车端起点定位")
             self.release()
             self.queue(now, relocate=True)
+        elif action == "trial_continue":
+            index = p.get("index")
+            if (p.get("confirm") is not True or not self.task.owner or p.get("owner") != self.task.owner
+                    or not self.task.key or p.get("run_id") != self.task.key
+                    or not self.trial_waiting(self.frame, self.task.key, index)):
+                raise ValueError("请在发车页面重新核对本轮试车、停车状态及下一段")
+            self.queue(now, trial_continue=index, run_id=self.task.key)
         elif action == "change_bay":
             if (
                 not self.task.key or p.get("run_id") != self.task.key
@@ -365,7 +394,7 @@ class Live:
             if self.profile == "team" and self.frame is None and action in ("task_start", "task_reset", "task_launch"):
                 raise ValueError("请等待车端上线")
             if self.onboard and action in (
-                "task_start", "task_reset", "change_bay", "change_dwell", "vehicle_relocate"
+                "task_start", "task_reset", "change_bay", "change_dwell", "vehicle_relocate", "trial_continue"
             ):
                 return self.intervene(p, now)
             if self.onboard and (self.pending or self.awaiting):
@@ -402,11 +431,15 @@ class Live:
                 self.revision += 1
                 return self.state()
             if action == "task_launch" and p.get("confirm") is True:
-                self.task.launch(self, now)
+                if "trial" in p and p["trial"] is not True:
+                    raise ValueError("无效分段试车标识")
+                self.task.launch(self, now, trial=p.get("trial", False))
                 if self.onboard:
                     if self.task.key:
                         self.release()
                         self.queue(now, mission=self.task.command(self.observer.bay))
+                        if self.task.owner:
+                            return dict(self.state(), owner=self.task.owner)
                     else:
                         self.revision += 1
                     return self.state()
@@ -614,6 +647,7 @@ class Live:
             if old.get("state") == "READY" and (
                 now - self.received > 0.28 or new.get("state") != "READY"
                 or new.get("purpose") != old.get("purpose")
+                or (self.frame or {}).get("trial") != f.get("trial")
             ):
                 # Do not let a confirmation dialog survive a lost start fix.
                 self.revision += 1
@@ -649,6 +683,10 @@ class Live:
                 if (
                     not self.vehicle_online(now) or f.get("conflict") or f.get("unconfirmed")
                     or (running and running != self.task.key)
+                    or ("trial_continue" in self.pending and
+                        not self.trial_waiting(f, self.task.key, self.pending["trial_continue"]))
+                    or (self.pending.get("mission") and
+                        (self.pending["mission"].get("trial") is True) != (f.get("trial") is True))
                     or (self.task.key and not self.pending.get("mission") and not running)
                 ):
                     self.pending = None

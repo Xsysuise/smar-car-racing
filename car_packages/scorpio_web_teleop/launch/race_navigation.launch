@@ -3,6 +3,9 @@
        a second lidar, GMapping, a static TF, RViz or a navigation goal. -->
   <arg name="map_yaml" default="$(env HOME)/xsysuise_racing/run/maps/competition/map.yaml"/>
   <arg name="enable_drive" default="false" doc="Route planner requests only to the team arbiter. Never drive the chassis directly."/>
+  <arg name="trial" default="false" doc="Explicit segmented trial for this preview session only."/>
+  <arg name="segmented" value="$(eval not arg('enable_drive') and arg('trial'))"/>
+  <arg name="use_arbiter" value="$(eval arg('enable_drive') or arg('segmented'))"/>
   <arg name="config" value="$(find scorpio_web_teleop)/config/race"/>
 
   <!-- Refuse to start any navigation node on the shared ROS master. -->
@@ -14,8 +17,8 @@
 
     <node pkg="amcl" type="amcl" name="amcl" required="true" output="screen">
       <rosparam command="load" file="$(arg config)/amcl.yaml"/>
-      <!-- The isolated preview has no path from the planner to the chassis.
-           The drive-capable graph always uses the qualified scan stream. -->
+      <!-- Normal autonomous missions always use qualified observations.
+           Preview and the separately authorized trial observe raw scans. -->
       <remap from="scan" to="/scan" unless="$(arg enable_drive)"/>
       <remap from="scan" to="/fusion/scan" if="$(arg enable_drive)"/>
     </node>
@@ -25,10 +28,11 @@
       <rosparam command="load" file="$(arg config)/costmap.yaml" ns="local_costmap"/>
       <rosparam command="load" file="$(arg config)/move_base.yaml"/>
       <rosparam command="load" file="$(arg config)/teb.yaml" ns="TebLocalPlannerROS"/>
+      <param name="xsysuise_segmented_trial" type="bool" value="$(arg segmented)"/>
       <!-- No direct RViz goals. The action interface remains /move_base. -->
       <remap from="/move_base_simple/goal" to="/xsysuise_racing/unused/simple_goal"/>
-      <remap from="/cmd_vel" to="/xsysuise_racing/preview/cmd_vel" unless="$(arg enable_drive)"/>
-      <remap from="/cmd_vel" to="/xsysuise_racing/planner/cmd_vel" if="$(arg enable_drive)"/>
+      <remap from="/cmd_vel" to="/xsysuise_racing/preview/cmd_vel" unless="$(arg use_arbiter)"/>
+      <remap from="/cmd_vel" to="/xsysuise_racing/planner/cmd_vel" if="$(arg use_arbiter)"/>
       <remap from="/odom" to="/odometry/filtered"/>
     </node>
   </group>

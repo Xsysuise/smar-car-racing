@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Team car only. No arguments inspect readiness. --preview isolates planner output.
+# Team car only. --preview isolates output unless a session-bound trial was requested.
 set -eo pipefail
 umask 077
 case "$#:${1:-}" in
@@ -25,9 +25,19 @@ if [[ -n "$mode" ]]; then
     exec 9>"$TEAM_ROOT/run/navigation.lock"
     flock -n 9 || { echo "本组导航预览已占用" >&2; exit 1; }
 fi
-timeout 12s python3 -B - "$mode" <<'PY'
+trial=false
+marker="$TEAM_ROOT/run/segmented-trial"
+if [[ "$mode" == --preview && -f "$marker" && ! -L "$marker" &&
+      "${INVOCATION_ID:-}" =~ ^[0-9a-f]{32}$ ]] &&
+        [[ "$(head -c 34 -- "$marker")" == "$INVOCATION_ID" ]]; then
+    # An old marker cannot upgrade or prevent a fresh ordinary preview.
+    # The Python preflight rechecks exact bytes, owner and the live ROS graph.
+    trial=true
+fi
+SCORPIO_TRIAL_REQUEST="$trial" timeout 12s python3 -B - "$mode" <<'PY'
 import json
 import os
+import stat
 import sys
 from hashlib import sha256
 from pathlib import Path
@@ -68,7 +78,24 @@ expected = {**OWNERS, "/scan": "/ydlidar_lidar_publisher",
             "/odom_rf2o": "/rf2o_laser_odometry", "/ackermann_cmd": CONVERTER}
 automatic = sys.argv[1] == "--onboard"
 preview_only = sys.argv[1] == "--preview"
+trial_requested = os.environ["SCORPIO_TRIAL_REQUEST"] == "true"
 last_fusion = -float("inf")
+
+def verify_trial(marker, invocation, partial):
+    # Never let a stale file, symlink, forged multi-line value or switched
+    # sensor silently opt a new preview into the planner's arbiter channel.
+    if (len(invocation) != 32 or any(c not in "0123456789abcdef" for c in invocation)
+            or partial is not True):
+        raise SystemExit("分段试车需要本轮硬件会话与 G6 单圈驱动")
+    try:
+        fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or stream.read(34) not in (invocation.encode(), (invocation + "\n").encode())):
+                raise SystemExit("分段试车标记不属于本轮硬件会话")
+    except OSError as exc:
+        raise SystemExit("无法核实分段试车标记") from exc
 
 def observation_ready(frame):
     # Preview can display degraded raw data. It still needs a real recent scan,
@@ -89,7 +116,7 @@ def fusion_status(msg):
         valid = False
     last_fusion = time.monotonic() if valid else -float("inf")
 
-def inspect_graph():
+def inspect_graph(preview_only=False, trial_requested=False):
     code, _, actual = rospy.get_master().getUri()
     if code != 1 or actual not in (uri, uri + "/"):
         print("当前 master 并非本组 11321")
@@ -97,6 +124,12 @@ def inspect_graph():
     if master_pid(uri) != pid or rospy.get_param("/use_sim_time", False):
         print("本组 master 已改变或正在使用仿真时钟")
         raise SystemExit(65)
+    if trial_requested:
+        if not preview_only or os.environ.get("SCORPIO_TRACK_SESSION") != "local":
+            raise SystemExit("分段试车仅限本组硬件预览会话")
+        verify_trial(Path(os.environ["TEAM_ROOT"]) / "run/segmented-trial",
+                     os.environ.get("INVOCATION_ID", ""),
+                     rospy.get_param("/ydlidar_lidar_publisher/partial_scan", False))
     code, _, graph = rospy.get_master().getSystemState()
     if code != 1:
         raise SystemExit("无法检查本组 ROS 图")
@@ -126,7 +159,7 @@ def inspect_graph():
         raise SystemExit(65)
 
 rospy.init_node("race_preview_check", anonymous=True, disable_rosout=True)
-inspect_graph()
+inspect_graph(preview_only, trial_requested)
 tf = tf2_ros.Buffer(rospy.Duration(4))
 listener = tf2_ros.TransformListener(tf)
 reader = Reader(rospy, tf)
@@ -149,16 +182,18 @@ while time.monotonic() < deadline:
     if (body and laser and reader.last_scan[0].frame_id.strip("/") == "laser_frame"
             and stamp_age(stamp, now) <= 0.4
             and (mount_stamp == 0 or stamp_age(mount_stamp, now) <= 0.4)):
-        inspect_graph()
+        inspect_graph(preview_only, trial_requested)
         if frame.get("scan_issue"):
-            print("仅隔离预览，原始扫描质量告警", frame["scan_issue"])
+            print("原始扫描质量告警", frame["scan_issue"])
+        if trial_requested:
+            print("本轮分段试车接入仲裁器，仍须逐段确认")
         print("本组地图、扫描输入、编码器与 IMU 融合、停车、TF 和控制源检查通过")
         break
 else:
     raise SystemExit("预检未通过，请检查 /scan、/fusion/status、/odometry/filtered、停稳状态和 TF")
 PY
 if [[ "$mode" == --preview ]]; then
-    exec roslaunch --wait scorpio_web_teleop race_navigation.launch enable_drive:=false
+    exec roslaunch --wait scorpio_web_teleop race_navigation.launch enable_drive:=false trial:="$trial"
 elif [[ "$mode" == --onboard ]]; then
     exec roslaunch --wait scorpio_web_teleop race_navigation.launch enable_drive:=true
 fi

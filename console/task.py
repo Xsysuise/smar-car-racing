@@ -108,7 +108,9 @@ class Task:
             issues.insert(0, "请松开行驶键并等待底盘确认")
         return issues
 
-    def launch(self, live, now):
+    def launch(self, live, now, *, trial=False):
+        if trial is not (live.onboard and (live.frame or {}).get("trial") is True):
+            raise ValueError("车端试车模式已变化，请重新确认")
         if not self.preparing:
             raise ValueError("请先开始任务")
         errors = self.preflight(live, now)
@@ -118,7 +120,7 @@ class Task:
             )
             return
         self.key = secrets.token_hex(12)
-        self.owner = None if live.onboard else secrets.token_urlsafe(24)
+        self.owner = None if live.onboard and not trial else secrets.token_urlsafe(24)
         self.heartbeat = now
         self.sent = False
         self.deadline = now + 0.8
@@ -126,6 +128,8 @@ class Task:
             state="STARTING",
             detail="等待车端发车回执" if live.onboard else "正在确认定位跟踪与车端控制权",
         )
+        if trial:
+            self.status.update(trial=True, detail="等待车端分段试车回执")
         live.watched = now
 
     def tracking(self, live, now):
@@ -162,7 +166,10 @@ class Task:
 
     def command(self, bay):
         if self.key and self.status["state"] != "STOPPING":
-            return dict(id=self.key, bay=bay, launch=not self.sent)
+            request = dict(id=self.key, bay=bay, launch=not self.sent)
+            if self.status.get("trial") is True:
+                request["trial"] = True
+            return request
 
     def accept_onboard(self, frame, *, manual=False):
         """Adopt the authoritative run on first connect and every reconnect."""
@@ -190,7 +197,10 @@ class Task:
                 detail = (loc.get("detail") if start else None) or "未获得车端起点定位，请重新定位"
                 self.status = dict(state="BLOCKED", detail=detail)
                 return
-        self.owner = None
+        # Preserve the trial operator only for this exact run, including
+        # AWAITING. A reconnect or a different run never grants ownership.
+        if not active or self.key != response.get("id"):
+            self.owner = None
         self.key = response["id"] if active else None
         self.sent = bool(active)
         self.status = dict(response) if response.get("state") else dict(state="IDLE", detail="")

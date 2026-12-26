@@ -85,8 +85,8 @@ def profile(leg):
 class MoveBase:
     """Requires an exclusive, connected SimpleActionClient and verified TEB writer.
 
-    Activation stays closed until the physical course is calibrated. The caller
-    owns ROS lifecycle, sensor fusion and restoring the original TEB settings.
+    Uncalibrated routes require a separately confirmed, speed-limited trial.
+    The caller owns ROS lifecycle, sensor fusion and restoring TEB settings.
     """
 
     def __init__(self, client, apply_profile, via=None):
@@ -94,10 +94,14 @@ class MoveBase:
         self.apply_profile = apply_profile
         self.via = via
         self.permitted = lambda: True
+        self.trial = False
         self.sent = False
 
     def send(self, leg):
-        if not course.CALIBRATED:
+        if self.trial:
+            if not -0.05 <= leg.speed <= 0.08 or not leg.speed:
+                raise RuntimeError("分段试车速度超限")
+        elif not course.CALIBRATED:
             raise RuntimeError("静态版坐标尚未标定，禁止发送实车目标")
         if self.sent:
             raise RuntimeError("上一目标尚未结束")
